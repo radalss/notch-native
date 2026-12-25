@@ -24,6 +24,7 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Ukuran logis sama dengan Notch Island (panel 494x215, dock 252).
@@ -85,7 +86,7 @@ fn working_set_mb() -> f64 {
 
 impl State {
     fn brush(&self, c: D2D1_COLOR_F) -> ID2D1SolidColorBrush {
-        unsafe { self.rt.CreateSolidColorBrush(&c, None).unwrap() }
+        unsafe { self.rt.cast::<ID2D1RenderTarget>().unwrap().CreateSolidColorBrush(&c, None).unwrap() }
     }
     fn text(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool, c: D2D1_COLOR_F, center: bool) {
         unsafe {
@@ -249,8 +250,8 @@ impl State {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let _ = UpdateLayeredWindow(
-                hwnd, Some(screen), Some(&mut dst), Some(&mut size),
-                Some(self.mem_dc), Some(&mut src), COLORREF(0),
+                hwnd, screen, Some(&mut dst), Some(&mut size),
+                self.mem_dc, Some(&mut src), COLORREF(0),
                 Some(&blend), ULW_ALPHA,
             );
             ReleaseDC(None, screen);
@@ -351,7 +352,7 @@ fn main() -> Result<()> {
         let class = w!("NotchNativePrototype");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
+            hInstance: HINSTANCE(instance.0),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
@@ -369,7 +370,7 @@ fn main() -> Result<()> {
             WIN_H,
             None,
             None,
-            Some(instance.into()),
+            Some(HINSTANCE(instance.0)),
             None,
         )?;
 
@@ -390,7 +391,7 @@ fn main() -> Result<()> {
         let rt = factory.CreateDCRenderTarget(&props)?;
 
         // DIB 32-bit premultiplied untuk UpdateLayeredWindow.
-        let mem_dc = CreateCompatibleDC(None);
+        let mem_dc = CreateCompatibleDC(HDC::default());
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = WIN_W;
@@ -399,7 +400,7 @@ fn main() -> Result<()> {
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
         SelectObject(mem_dc, dib.into());
 
         STATE.with(|s| {
@@ -428,7 +429,7 @@ fn main() -> Result<()> {
             }
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
-        SetTimer(Some(hwnd), 1, 8, None);
+        SetTimer(hwnd, 1, 8, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
