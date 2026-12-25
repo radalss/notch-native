@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use windows::core::{w, Interface, Result};
+use windows_numerics::Vector2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -114,11 +115,11 @@ impl State {
                 if let Ok(geo) = self.factory.CreatePathGeometry() {
                     if let Ok(sink) = geo.Open() {
                         sink.BeginFigure(
-                            D2D1_POINT_2F { x: cx + side * 9.0 * s, y: cy - 6.0 * s },
+                            Vector2 { X: cx + side * 9.0 * s, Y: cy - 6.0 * s },
                             D2D1_FIGURE_BEGIN_HOLLOW,
                         );
-                        sink.AddLine(D2D1_POINT_2F { x: cx + side * 13.0 * s, y: cy - 16.0 * s });
-                        sink.AddLine(D2D1_POINT_2F { x: cx + side * 3.0 * s, y: cy - 12.0 * s });
+                        sink.AddLine(Vector2 { X: cx + side * 13.0 * s, Y: cy - 16.0 * s });
+                        sink.AddLine(Vector2 { X: cx + side * 3.0 * s, Y: cy - 12.0 * s });
                         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                         let _ = sink.Close();
                         self.rt.DrawGeometry(&geo, &pink, 2.2 * s, None);
@@ -126,21 +127,21 @@ impl State {
                 }
             }
             self.rt.DrawEllipse(
-                &D2D1_ELLIPSE { point: D2D1_POINT_2F { x: cx, y: cy }, radiusX: 13.0 * s, radiusY: 11.0 * s },
+                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0 * s, radiusY: 11.0 * s },
                 &pink, 2.2 * s, None,
             );
             for side in [-1.0f32, 1.0] {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: D2D1_POINT_2F { x: cx + side * 5.0 * s, y: cy - 1.0 * s },
+                        point: Vector2 { X: cx + side * 5.0 * s, Y: cy - 1.0 * s },
                         radiusX: 1.8 * s, radiusY: 2.6 * s,
                     },
                     &pink,
                 );
             }
             self.rt.DrawLine(
-                D2D1_POINT_2F { x: cx + 13.0 * s, y: cy + 6.0 * s },
-                D2D1_POINT_2F { x: cx + 20.0 * s, y: cy - 4.0 * s },
+                Vector2 { X: cx + 13.0 * s, Y: cy + 6.0 * s },
+                Vector2 { X: cx + 20.0 * s, Y: cy - 4.0 * s },
                 &pink, 2.2 * s, None,
             );
         }
@@ -220,7 +221,7 @@ impl State {
                     let active = i == self.page;
                     let c = if active { color(0.98, 0.31, 0.42, a) } else { color(0.75, 0.75, 0.78, a) };
                     self.rt.FillEllipse(
-                        &D2D1_ELLIPSE { point: D2D1_POINT_2F { x: cx, y: dy + 14.0 }, radiusX: 5.0, radiusY: 5.0 },
+                        &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: dy + 14.0 }, radiusX: 5.0, radiusY: 5.0 },
                         &self.brush(c),
                     );
                     self.text(label, cx - 40.0, dy + 23.0, 80.0, 10.5, active, c, true);
