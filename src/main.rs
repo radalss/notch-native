@@ -114,11 +114,11 @@ impl State {
                 if let Ok(geo) = self.factory.CreatePathGeometry() {
                     if let Ok(sink) = geo.Open() {
                         sink.BeginFigure(
-                            D2D_POINT_2F { x: cx + side * 9.0 * s, y: cy - 6.0 * s },
+                            D2D1_POINT_2F { x: cx + side * 9.0 * s, y: cy - 6.0 * s },
                             D2D1_FIGURE_BEGIN_HOLLOW,
                         );
-                        sink.AddLine(D2D_POINT_2F { x: cx + side * 13.0 * s, y: cy - 16.0 * s });
-                        sink.AddLine(D2D_POINT_2F { x: cx + side * 3.0 * s, y: cy - 12.0 * s });
+                        sink.AddLine(D2D1_POINT_2F { x: cx + side * 13.0 * s, y: cy - 16.0 * s });
+                        sink.AddLine(D2D1_POINT_2F { x: cx + side * 3.0 * s, y: cy - 12.0 * s });
                         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                         let _ = sink.Close();
                         self.rt.DrawGeometry(&geo, &pink, 2.2 * s, None);
@@ -126,21 +126,21 @@ impl State {
                 }
             }
             self.rt.DrawEllipse(
-                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 13.0 * s, radiusY: 11.0 * s },
+                &D2D1_ELLIPSE { point: D2D1_POINT_2F { x: cx, y: cy }, radiusX: 13.0 * s, radiusY: 11.0 * s },
                 &pink, 2.2 * s, None,
             );
             for side in [-1.0f32, 1.0] {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: cx + side * 5.0 * s, y: cy - 1.0 * s },
+                        point: D2D1_POINT_2F { x: cx + side * 5.0 * s, y: cy - 1.0 * s },
                         radiusX: 1.8 * s, radiusY: 2.6 * s,
                     },
                     &pink,
                 );
             }
             self.rt.DrawLine(
-                D2D_POINT_2F { x: cx + 13.0 * s, y: cy + 6.0 * s },
-                D2D_POINT_2F { x: cx + 20.0 * s, y: cy - 4.0 * s },
+                D2D1_POINT_2F { x: cx + 13.0 * s, y: cy + 6.0 * s },
+                D2D1_POINT_2F { x: cx + 20.0 * s, y: cy - 4.0 * s },
                 &pink, 2.2 * s, None,
             );
         }
@@ -220,7 +220,7 @@ impl State {
                     let active = i == self.page;
                     let c = if active { color(0.98, 0.31, 0.42, a) } else { color(0.75, 0.75, 0.78, a) };
                     self.rt.FillEllipse(
-                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: dy + 14.0 }, radiusX: 5.0, radiusY: 5.0 },
+                        &D2D1_ELLIPSE { point: D2D1_POINT_2F { x: cx, y: dy + 14.0 }, radiusX: 5.0, radiusY: 5.0 },
                         &self.brush(c),
                     );
                     self.text(label, cx - 40.0, dy + 23.0, 80.0, 10.5, active, c, true);
@@ -250,8 +250,8 @@ impl State {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let _ = UpdateLayeredWindow(
-                hwnd, screen, Some(&mut dst), Some(&mut size),
-                self.mem_dc, Some(&mut src), COLORREF(0),
+                hwnd, Some(screen), Some(&mut dst), Some(&mut size),
+                Some(self.mem_dc), Some(&mut src), COLORREF(0),
                 Some(&blend), ULW_ALPHA,
             );
             ReleaseDC(None, screen);
@@ -370,7 +370,7 @@ fn main() -> Result<()> {
             WIN_H,
             None,
             None,
-            HINSTANCE(instance.0),
+            Some(HINSTANCE(instance.0)),
             None,
         )?;
 
@@ -391,7 +391,7 @@ fn main() -> Result<()> {
         let rt = factory.CreateDCRenderTarget(&props)?;
 
         // DIB 32-bit premultiplied untuk UpdateLayeredWindow.
-        let mem_dc = CreateCompatibleDC(HDC::default());
+        let mem_dc = CreateCompatibleDC(None);
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = WIN_W;
@@ -400,7 +400,7 @@ fn main() -> Result<()> {
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
         SelectObject(mem_dc, dib.into());
 
         STATE.with(|s| {
@@ -429,7 +429,7 @@ fn main() -> Result<()> {
             }
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
-        SetTimer(hwnd, 1, 8, None);
+        SetTimer(Some(hwnd), 1, 8, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
