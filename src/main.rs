@@ -370,7 +370,7 @@ fn main() -> Result<()> {
             WIN_H,
             None,
             None,
-            Some(HINSTANCE(instance.0)),
+            HINSTANCE(instance.0),
             None,
         )?;
 
