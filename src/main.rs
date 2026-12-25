@@ -1,0 +1,440 @@
+//! Notch Native — prototipe full native Rust (Win32 + Direct2D).
+//! Terpisah dari Notch Island (Tauri/WebView2): untuk membandingkan
+//! RAM dan smoothness animasi. Tanpa browser engine sama sekali:
+//! jendela layered transparan, pill digambar Direct2D, animasi
+//! spring diintegrasikan per frame dengan timer 8ms.
+//!
+//! Hover pill = expand, keluar = collapse, klik panel = ganti
+//! halaman (Music/Pomodoro/Water/Todo), klik kanan = keluar.
+//! Sudut panel menampilkan frame time rata-rata + working set
+//! proses ini, supaya bisa dibandingkan langsung dengan versi
+//! WebView2 di Task Manager.
+
+#![windows_subsystem = "windows"]
+
+use std::cell::RefCell;
+use windows::core::{w, Interface, Result};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+// Ukuran logis sama dengan Notch Island (panel 494x215, dock 252).
+const WIN_W: i32 = 700;
+const WIN_H: i32 = 300;
+const IDLE_W: f32 = 271.0;
+const IDLE_H: f32 = 44.0;
+const OPEN_W: f32 = 494.0;
+const OPEN_H: f32 = 252.0;
+
+const PAGES: [(&str, &str, &str); 4] = [
+    ("Music", "No music playing", "Play a song in Spotify, YouTube..."),
+    ("Pomodoro", "25:00", "Focus - 1 of 4"),
+    ("Water", "0.0 / 1.5 L", "Drink reminder off"),
+    ("TodoList", "No tasks today", "Click panel to switch page"),
+];
+
+struct State {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    rt: ID2D1DCRenderTarget,
+    mem_dc: HDC,
+    dib: HBITMAP,
+    w: f32,
+    h: f32,
+    vw: f32,
+    vh: f32,
+    expanded: bool,
+    page: usize,
+    page_t: f32, // 0..1 progress transisi halaman
+    last_tick: u64,
+    frame_ms: f32,
+    second: u16,
+    tracking: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+fn working_set_mb() -> f64 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
+            pmc.WorkingSetSize as f64 / 1_048_576.0
+        } else {
+            0.0
+        }
+    }
+}
+
+impl State {
+    fn brush(&self, c: D2D1_COLOR_F) -> ID2D1SolidColorBrush {
+        unsafe { self.rt.CreateSolidColorBrush(&c, None).unwrap() }
+    }
+    fn text(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool, c: D2D1_COLOR_F, center: bool) {
+        unsafe {
+            let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            if let Ok(fmt) = self.dwrite.CreateTextFormat(
+                w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"),
+            ) {
+                if center {
+                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+                let wide: Vec<u16> = s.encode_utf16().collect();
+                self.rt.DrawText(
+                    &wide, &fmt, &rect(x, y, w, size * 1.6), &self.brush(c),
+                    D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+    fn cat(&self, cx: f32, cy: f32, s: f32) {
+        // Kucing garis pink: kepala, telinga segitiga, mata, ekor.
+        unsafe {
+            let pink = self.brush(color(0.98, 0.31, 0.42, 1.0));
+            for side in [-1.0f32, 1.0] {
+                if let Ok(geo) = self.factory.CreatePathGeometry() {
+                    if let Ok(sink) = geo.Open() {
+                        sink.BeginFigure(
+                            D2D_POINT_2F { x: cx + side * 9.0 * s, y: cy - 6.0 * s },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddLine(D2D_POINT_2F { x: cx + side * 13.0 * s, y: cy - 16.0 * s });
+                        sink.AddLine(D2D_POINT_2F { x: cx + side * 3.0 * s, y: cy - 12.0 * s });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        self.rt.DrawGeometry(&geo, &pink, 2.2 * s, None);
+                    }
+                }
+            }
+            self.rt.DrawEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 13.0 * s, radiusY: 11.0 * s },
+                &pink, 2.2 * s, None,
+            );
+            for side in [-1.0f32, 1.0] {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx + side * 5.0 * s, y: cy - 1.0 * s },
+                        radiusX: 1.8 * s, radiusY: 2.6 * s,
+                    },
+                    &pink,
+                );
+            }
+            self.rt.DrawLine(
+                D2D_POINT_2F { x: cx + 13.0 * s, y: cy + 6.0 * s },
+                D2D_POINT_2F { x: cx + 20.0 * s, y: cy - 4.0 * s },
+                &pink, 2.2 * s, None,
+            );
+        }
+    }
+    fn eq(&self, x: f32, cy: f32, t: f32) {
+        unsafe {
+            let white = self.brush(color(1.0, 1.0, 1.0, 0.9));
+            for i in 0..4 {
+                let h = 4.0 + 9.0 * (0.5 + 0.5 * (t * 6.0 + i as f32 * 1.7).sin());
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: rect(x + i as f32 * 6.0, cy - h / 2.0, 3.5, h), radiusX: 1.7, radiusY: 1.7 },
+                    &white,
+                );
+            }
+        }
+    }
+
+    fn draw(&mut self, hwnd: HWND) {
+        let (w, h) = (self.w, self.h);
+        let x = (WIN_W as f32 - w) / 2.0;
+        let open = ((h - IDLE_H) / (OPEN_H - IDLE_H)).clamp(0.0, 1.0);
+        unsafe {
+            let rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+            let _ = self.rt.BindDC(self.mem_dc, &rc);
+            self.rt.BeginDraw();
+            self.rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            // Panel hitam, sudut atas rata (nempel tepi layar), bawah bulat.
+            let radius = 22.0 + 18.0 * open;
+            self.rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: rect(x, -radius, w, h + radius), radiusX: radius, radiusY: radius },
+                &self.brush(color(0.0, 0.0, 0.0, 0.96)),
+            );
+            let now = GetLocalTime();
+            let clock = format!("{:02}:{:02}", now.wHour, now.wMinute);
+            if open < 0.55 {
+                // Idle: kucing + jam + equalizer, fade out saat membuka.
+                let a = 1.0 - open / 0.55;
+                self.cat(x + 34.0, h / 2.0, 0.95);
+                self.text(&clock, x + w / 2.0 - 60.0, h / 2.0 - 13.0, 120.0, 20.0, true,
+                          color(1.0, 1.0, 1.0, a), true);
+                let t = self.last_tick as f32 / 1000.0;
+                self.eq(x + w - 52.0, h / 2.0, t);
+            }
+            if open > 0.35 {
+                let a = ((open - 0.35) / 0.65).clamp(0.0, 1.0);
+                let (name, big, small) = PAGES[self.page];
+                // Header: tanggal + jam kanan.
+                self.text(&format!("{}  {}", name, clock), x + 28.0, 16.0, w - 56.0, 15.0, true,
+                          color(1.0, 1.0, 1.0, a), false);
+                // Konten halaman, geser masuk dari kanan.
+                let slide = (1.0 - self.page_t) * 26.0;
+                self.text(big, x + 28.0 + slide, 58.0, w - 56.0, 30.0, true,
+                          color(1.0, 1.0, 1.0, a * self.page_t), false);
+                self.text(small, x + 28.0 + slide, 102.0, w - 56.0, 15.0, false,
+                          color(0.62, 0.62, 0.66, a * self.page_t), false);
+                if self.page == 0 {
+                    // Progress musik contoh.
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: rect(x + 28.0, 148.0, w - 56.0, 5.0), radiusX: 2.5, radiusY: 2.5 },
+                        &self.brush(color(0.29, 0.29, 0.31, a)),
+                    );
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: rect(x + 28.0, 148.0, (w - 56.0) * 0.35, 5.0), radiusX: 2.5, radiusY: 2.5 },
+                        &self.brush(color(0.98, 0.31, 0.42, a)),
+                    );
+                }
+                // Dock: ikon + label, aktif pink.
+                let dock_w = 320.0;
+                let dx = x + (w - dock_w) / 2.0;
+                let dy = h - 52.0;
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: rect(dx, dy, dock_w, 42.0), radiusX: 21.0, radiusY: 21.0 },
+                    &self.brush(color(0.11, 0.11, 0.12, a)),
+                );
+                for (i, (label, _, _)) in PAGES.iter().enumerate() {
+                    let cx = dx + 40.0 + i as f32 * 80.0;
+                    let active = i == self.page;
+                    let c = if active { color(0.98, 0.31, 0.42, a) } else { color(0.75, 0.75, 0.78, a) };
+                    self.rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: dy + 14.0 }, radiusX: 5.0, radiusY: 5.0 },
+                        &self.brush(c),
+                    );
+                    self.text(label, cx - 40.0, dy + 23.0, 80.0, 10.5, active, c, true);
+                }
+                // Metrik perbandingan: frame time + RAM proses ini.
+                self.text(
+                    &format!("native  {:.1} ms/frame  {:.1} MB", self.frame_ms, working_set_mb()),
+                    x + 28.0, h - 72.0, w - 56.0, 11.0, false,
+                    color(0.45, 0.85, 0.55, a), false,
+                );
+            }
+            let _ = self.rt.EndDraw(None, None);
+
+            // Present ke jendela layered (alpha per piksel).
+            let screen = GetDC(None);
+            let mut dst = POINT { x: 0, y: 0 };
+            let mut src = POINT { x: 0, y: 0 };
+            let mut size = SIZE { cx: WIN_W, cy: WIN_H };
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            dst.x = wr.left;
+            dst.y = wr.top;
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd, Some(screen), Some(&mut dst), Some(&mut size),
+                Some(self.mem_dc), Some(&mut src), COLORREF(0),
+                Some(&blend), ULW_ALPHA,
+            );
+            ReleaseDC(None, screen);
+        }
+    }
+
+    fn step(&mut self, hwnd: HWND) {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        let dt = ((now.saturating_sub(self.last_tick)) as f32 / 1000.0).clamp(0.001, 0.05);
+        if self.last_tick > 0 {
+            let ms = dt * 1000.0;
+            self.frame_ms = if self.frame_ms == 0.0 { ms } else { self.frame_ms * 0.9 + ms * 0.1 };
+        }
+        self.last_tick = now;
+        // Spring kritis-ish: kaku tapi tidak overshoot berlebihan.
+        let (tw, th) = if self.expanded { (OPEN_W, OPEN_H) } else { (IDLE_W, IDLE_H) };
+        let (k, c) = (210.0f32, 27.0f32);
+        self.vw += ((tw - self.w) * k - self.vw * c) * dt;
+        self.vh += ((th - self.h) * k - self.vh * c) * dt;
+        self.w += self.vw * dt;
+        self.h += self.vh * dt;
+        if (tw - self.w).abs() < 0.4 && self.vw.abs() < 4.0 { self.w = tw; self.vw = 0.0; }
+        if (th - self.h).abs() < 0.4 && self.vh.abs() < 4.0 { self.h = th; self.vh = 0.0; }
+        self.page_t = (self.page_t + dt / 0.34).min(1.0);
+        let sec = unsafe { GetLocalTime().wSecond };
+        let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0;
+        if animating || !self.expanded || sec != self.second {
+            self.second = sec;
+            self.draw(hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.step(hwnd);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.expanded = true;
+                    if !st.tracking {
+                        st.tracking = true;
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.expanded = false;
+                    st.tracking = false;
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    if st.expanded {
+                        st.page = (st.page + 1) % PAGES.len();
+                        st.page_t = 0.0;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn main() -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(None)?;
+        let class = w!("NotchNativePrototype");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class,
+            w!("Notch Native"),
+            WS_POPUP,
+            (screen_w - WIN_W) / 2,
+            0,
+            WIN_W,
+            WIN_H,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+
+        let factory: ID2D1Factory =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let rt = factory.CreateDCRenderTarget(&props)?;
+
+        // DIB 32-bit premultiplied untuk UpdateLayeredWindow.
+        let mem_dc = CreateCompatibleDC(None);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = WIN_W;
+        bmi.bmiHeader.biHeight = -WIN_H;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        SelectObject(mem_dc, dib.into());
+
+        STATE.with(|s| {
+            *s.borrow_mut() = Some(State {
+                factory,
+                dwrite,
+                rt,
+                mem_dc,
+                dib,
+                w: IDLE_W,
+                h: IDLE_H,
+                vw: 0.0,
+                vh: 0.0,
+                expanded: false,
+                page: 0,
+                page_t: 1.0,
+                last_tick: 0,
+                frame_ms: 0.0,
+                second: 61,
+                tracking: false,
+            });
+        });
+        STATE.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                st.draw(hwnd);
+            }
+        });
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        SetTimer(Some(hwnd), 1, 8, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
