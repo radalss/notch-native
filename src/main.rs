@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use windows::core::{w, Interface, Result};
-use windows::Foundation::Numerics::Vector2;
+use windows_numerics::Vector2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
