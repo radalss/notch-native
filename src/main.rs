@@ -400,6 +400,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+fn step<T>(name: &str, r: Result<T>) -> std::result::Result<T, String> {
+    /* Label langkah: error 0x00000000 tanpa konteks tidak bisa
+       didiagnosis dari screenshot. */
+    r.map_err(|e| format!("{name}: {e}"))
+}
+
 fn main() {
     /* Error startup tidak boleh diam-diam keluar (subsystem windows
        tidak punya konsol): tampilkan MessageBox supaya ketahuan. */
@@ -412,23 +418,30 @@ fn main() {
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> std::result::Result<(), String> {
     unsafe {
         /* Direct2D/DirectWrite factory butuh COM terinisialisasi;
            tanpa ini pembuatan factory bisa gagal dan proses keluar
            tanpa jendela apa pun. */
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let instance = GetModuleHandleW(None)?;
+        let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = w!("NotchNativePrototype");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: HINSTANCE(instance.0),
             lpszClassName: class,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        let atom = RegisterClassW(&wc);
+        if atom == 0 {
+            let err = windows::Win32::Foundation::GetLastError();
+            // 1410 = class already exists (instance lama), bukan fatal.
+            if err.0 != 1410 {
+                return Err(format!("RegisterClassW: win32 error {}", err.0));
+            }
+        }
         /* Tengah atas monitor utama (bukan virtual screen: di setup
            multi-monitor SM_CXSCREEN bisa menaruh jendela di layar
            yang tidak dilihat user). */
@@ -439,24 +452,38 @@ fn run() -> Result<()> {
         };
         let _ = GetMonitorInfoW(monitor, &mut mi);
         let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
-        let hwnd = CreateWindowExW(
+        /* Error 0x00000000 kemarin berasal dari salah satu panggilan
+           handle Win32 yang gagal tanpa SetLastError. Jangan menyerah
+           di percobaan pertama: turunkan ex-style bertahap sampai
+           jendela benar-benar tercipta. */
+        let win_x = mi.rcMonitor.left + (mon_w - WIN_W) / 2;
+        let win_y = mi.rcMonitor.top;
+        let mut hwnd = HWND::default();
+        let mut last_err = String::new();
+        for ex in [
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class,
-            w!("Notch Native"),
-            WS_POPUP,
-            mi.rcMonitor.left + (mon_w - WIN_W) / 2,
-            mi.rcMonitor.top,
-            WIN_W,
-            WIN_H,
-            None,
-            None,
-            Some(HINSTANCE(instance.0)),
-            None,
-        )?;
+            WS_EX_LAYERED | WS_EX_TOPMOST,
+            WS_EX_TOPMOST,
+            WINDOW_EX_STYLE(0),
+        ] {
+            match CreateWindowExW(
+                ex, class, w!("Notch Native"), WS_POPUP,
+                win_x, win_y, WIN_W, WIN_H,
+                None, None, Some(HINSTANCE(instance.0)), None,
+            ) {
+                Ok(h) if !h.is_invalid() => { hwnd = h; break; }
+                Ok(_) => last_err = "CreateWindowExW: handle kosong".into(),
+                Err(e) => last_err = format!("CreateWindowExW: {e}"),
+            }
+        }
+        if hwnd.is_invalid() {
+            return Err(last_err);
+        }
 
-        let factory: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let factory: ID2D1Factory = step("D2D1CreateFactory",
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None))?;
+        let dwrite: IDWriteFactory = step("DWriteCreateFactory",
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED))?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -465,10 +492,10 @@ fn run() -> Result<()> {
             },
             dpiX: 96.0,
             dpiY: 96.0,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
             minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
         };
-        let rt = factory.CreateDCRenderTarget(&props)?;
+        let rt = step("CreateDCRenderTarget", factory.CreateDCRenderTarget(&props))?;
 
         // DIB 32-bit premultiplied untuk UpdateLayeredWindow.
         let mem_dc = CreateCompatibleDC(None);
@@ -479,8 +506,25 @@ fn run() -> Result<()> {
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
+        bmi.bmiHeader.biSizeImage = (WIN_W * WIN_H * 4) as u32;
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let dib = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+            first => {
+                /* Coba lagi lewat DC layar + tinggi positif. */
+                let screen = GetDC(None);
+                bmi.bmiHeader.biHeight = WIN_H;
+                bits = std::ptr::null_mut();
+                let retry = CreateDIBSection(
+                    Some(screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+                ReleaseDC(None, screen);
+                match retry {
+                    Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+                    _ => return Err(format!(
+                        "CreateDIBSection: pertama {first:?}, bits {bits:p}")),
+                }
+            }
+        };
         SelectObject(mem_dc, dib.into());
 
         STATE.with(|s| {
