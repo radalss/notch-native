@@ -471,6 +471,9 @@ impl State {
             return;
         }
         if page != self.page {
+            if page == 5 && self.page != 16 {
+                self.ai_return_page = Some(self.page);
+            }
             self.page = page;
             self.page_t = 0.0;
             self.notif_full = false;
@@ -478,7 +481,9 @@ impl State {
             self.full.page_scroll = 0.0;
             self.full.focus = "";
             if page == 5 {
-                self.full.ai_chat = !self.full.ai_msgs.is_empty();
+                // Masuk Ask AI selalu mulai dari pill (preview);
+                // riwayat chat tetap ada, tinggal klik expand.
+                self.full.ai_chat = false;
             }
             self.ensure_data();
         }
@@ -1411,21 +1416,45 @@ pub fn weather_label(code: i32) -> (&'static str, &'static str) {
 impl State {
     fn draw_ai(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         if !self.full.ai_chat {
-            // Pill mode 720x78: kucing + input + kirim
-            self.cat(x + 34.0 + slide, 39.0, 1.0, a);
-            self.input_box(&self.full.ai_input.clone(), "Ask AI…", "ai",
-                           x + 64.0 + slide, 19.0, w - 140.0, 40.0, a);
+            // Pill mode 720x78 sama preview: back ‹ + kucing +
+            // attach + input + expand + kirim. (Sebelumnya back
+            // dan expand tidak digambar sama sekali.)
+            let bc = color(0.78, 0.78, 0.80, a);
+            self.line(x + 35.0 + slide, 31.0, x + 27.0 + slide, 39.0, 2.4, bc);
+            self.line(x + 27.0 + slide, 39.0, x + 35.0 + slide, 47.0, 2.4, bc);
+            self.cat(x + 74.0 + slide, 39.0, 1.0, a);
+            self.txt_c("📎", x + 94.0 + slide, 30.0, 30.0, 15.0, false,
+                       (0.78, 0.78, 0.80), a);
+            self.input_box(&self.full.ai_input.clone(), "Ask AI anything…", "ai",
+                           x + 130.0 + slide, 19.0, w - 258.0, 40.0, a);
+            // Tombol expand: lingkaran + panah dua sudut keluar.
+            let (ex, ey) = (x + w - 88.0, 39.0);
+            self.circle(ex, ey, 17.0, color(1.0, 1.0, 1.0, a * 0.08), true);
+            self.circle(ex, ey, 17.0, color(1.0, 1.0, 1.0, a * 0.16), false);
+            let ec = color(0.82, 0.82, 0.84, a);
+            for (sx, sy) in [(1.0f32, -1.0f32), (-1.0, 1.0)] {
+                let (px2, py2) = (ex + sx * 6.0, ey + sy * 6.0);
+                self.line(px2 - sx * 4.5, py2, px2, py2, 2.0, ec);
+                self.line(px2, py2, px2, py2 - sy * 4.5, 2.0, ec);
+                self.line(ex + sx * 1.5, ey + sy * 1.5, px2, py2, 2.0, ec);
+            }
             self.circle(x + w - 42.0, 39.0, 19.0, color(0.36, 0.36, 0.84, a), true);
             self.txt_c("↑", x + w - 61.0, 28.0, 38.0, 17.0, true, (1.0, 1.0, 1.0), a);
             return;
         }
         // Chat mode 680x364
         let pad = 40.0;
+        // Back ‹ (preview ai-chat-head) di kiri baris provider.
+        self.circle(x + 24.0 + slide, 63.0, 17.0,
+                    color(1.0, 1.0, 1.0, a * 0.08), true);
+        let bc = color(0.90, 0.90, 0.92, a);
+        self.line(x + 28.0 + slide, 56.0, x + 21.0 + slide, 63.0, 2.4, bc);
+        self.line(x + 21.0 + slide, 63.0, x + 28.0 + slide, 70.0, 2.4, bc);
         // Provider + model + key ringkas di atas
-        self.btn(PROVIDERS[self.full.ai_provider], x + pad + slide, 48.0, 104.0, 30.0,
+        self.btn(PROVIDERS[self.full.ai_provider], x + pad + 44.0 + slide, 48.0, 104.0, 30.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         self.input_box(&self.full.ai_model.clone(), "Model", "ai_model",
-                       x + pad + 112.0 + slide, 48.0, 190.0, 30.0, a);
+                       x + pad + 156.0 + slide, 48.0, 190.0, 30.0, a);
         let key_shown = if self.full.focus == "ai_key" {
             self.full.ai_key.clone()
         } else if self.full.ai_key.is_empty() {
@@ -1434,7 +1463,7 @@ impl State {
             "••••••••".into()
         };
         self.input_box(&key_shown, "API key (stored on this PC)", "ai_key",
-                       x + pad + 310.0 + slide, 48.0, w - pad * 2.0 - 310.0, 30.0, a);
+                       x + pad + 354.0 + slide, 48.0, w - pad * 2.0 - 354.0, 30.0, a);
         // Pesan
         let list_top = 88.0;
         let list_bottom = self.h - 128.0;
@@ -2207,10 +2236,40 @@ impl State {
             save_state(self.water_ml, &self.todos);
         }
     }
+    /* Back Ask AI (preview aiGoBack): balik ke halaman asal,
+       atau tutup pill bila tidak ada halaman asal. */
+    pub fn ai_go_back(&mut self) {
+        self.full.focus = "";
+        self.full.ai_chat = false;
+        if let Some(target) = self.ai_return_page.take() {
+            if target != 5 {
+                self.goto(target);
+                return;
+            }
+        }
+        self.pinned = false;
+        self.expanded = false;
+    }
     fn ai_click(&mut self, cx: f32, cy: f32, x: f32, w: f32) -> bool {
         if !self.full.ai_chat {
-            if hit(cx, cy, x + 64.0, 19.0, w - 140.0, 40.0) {
+            // Back ‹ atau klik kucing = back (preview).
+            if (cx - (x + 31.0)).hypot(cy - 39.0) <= 20.0
+                || (cx - (x + 74.0)).hypot(cy - 39.0) <= 20.0 {
+                self.ai_go_back();
+                return true;
+            }
+            if (cx - (x + 109.0)).hypot(cy - 39.0) <= 17.0 {
+                self.attach_ai();
+                return true;
+            }
+            if hit(cx, cy, x + 130.0, 19.0, w - 258.0, 40.0) {
                 self.focus_field("ai");
+                return true;
+            }
+            // Expand: pill -> chat 680x364.
+            if (cx - (x + w - 88.0)).hypot(cy - 39.0) <= 20.0 {
+                self.full.ai_chat = true;
+                self.page_full = false;
                 return true;
             }
             if (cx - (x + w - 42.0)).hypot(cy - 39.0) <= 22.0 {
@@ -2220,17 +2279,21 @@ impl State {
             return false;
         }
         let pad = 40.0;
-        if hit(cx, cy, x + pad, 48.0, 104.0, 30.0) {
+        if (cx - (x + 24.0)).hypot(cy - 63.0) <= 20.0 {
+            self.ai_go_back();
+            return true;
+        }
+        if hit(cx, cy, x + pad + 44.0, 48.0, 104.0, 30.0) {
             self.full.ai_provider = (self.full.ai_provider + 1) % PROVIDERS.len();
             self.full.ai_model = DEFAULT_MODELS[self.full.ai_provider].into();
             self.full.save();
             return true;
         }
-        if hit(cx, cy, x + pad + 112.0, 48.0, 190.0, 30.0) {
+        if hit(cx, cy, x + pad + 156.0, 48.0, 190.0, 30.0) {
             self.focus_field("ai_model");
             return true;
         }
-        if hit(cx, cy, x + pad + 310.0, 48.0, w - pad * 2.0 - 310.0, 30.0) {
+        if hit(cx, cy, x + pad + 354.0, 48.0, w - pad * 2.0 - 354.0, 30.0) {
             self.focus_field("ai_key");
             return true;
         }

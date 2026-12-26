@@ -143,6 +143,7 @@ struct State {
     notif_scroll_target: f32,
     notif_full: bool, // expand 840x520 seperti preview
     page_full: bool, // expand 680x364 halaman Music/Pomodoro/Water/Todo
+    ai_return_page: Option<usize>, // halaman sebelum Ask AI (tombol back preview)
     esc_down: bool, // edge-trigger Esc (jendela tidak fokus)
     notif_drag: Option<(f32, f32, f32, f32, bool)>, // start x,y, scroll awal, klik tertunda?
     hover_hold_h: f32,
@@ -1039,7 +1040,9 @@ impl State {
     }
     /* Expand aktif halaman ini (Notifications 840x520, lain 680x364). */
     fn is_full(&self) -> bool {
-        if self.page == 15 { self.notif_full } else { self.page_full }
+        if self.page == 15 { self.notif_full }
+        else if self.page == 5 { self.full.ai_chat }
+        else { self.page_full }
     }
     /* Konten halaman 680x364 digeser turun supaya di tengah area
        antara header dan dock, bukan nempel atas. */
@@ -2206,7 +2209,15 @@ impl State {
            GetAsyncKeyState edge-triggered. Panel tetap terbuka. */
         {
             let esc = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
-            if esc && !self.esc_down && self.expanded && self.is_full() {
+            if esc && !self.esc_down && self.expanded && self.page == 5 {
+                if self.full.ai_chat {
+                    self.full.ai_chat = false;
+                    self.hover_hold_w = 720.0;
+                    self.hover_hold_h = FULL_H;
+                } else {
+                    self.ai_go_back();
+                }
+            } else if esc && !self.esc_down && self.expanded && self.is_full() {
                 if self.page == 15 {
                     self.notif_full = false;
                     self.hover_hold_w = NOTIF_FULL_W;
@@ -2437,6 +2448,11 @@ impl State {
         }
         let x = (WIN_W as f32 - self.w) / 2.0;
         let g = self.music_geom();
+        // Pill Ask AI: header (pin/expand) tidak digambar, jadi
+        // kliknya jangan ditelan handler header tak terlihat.
+        if self.page == 5 && !self.full.ai_chat && !self.full.all_open {
+            return self.full_click(cx, cy);
+        }
         if (cx - g.pin.0).hypot(cy - g.pin.1) <= 15.0 {
             self.pinned = !self.pinned;
             return true;
@@ -2451,6 +2467,15 @@ impl State {
                 }
                 self.notif_scroll_target =
                     self.notif_scroll_target.min(self.notif_max_scroll());
+            } else if self.page == 5 {
+                // Expand Ask AI: pill <-> chat 680x364 (preview),
+                // tidak ada mode lebih besar.
+                self.full.ai_chat = !self.full.ai_chat;
+                self.page_full = false;
+                if !self.full.ai_chat {
+                    self.hover_hold_w = 720.0;
+                    self.hover_hold_h = FULL_H;
+                }
             } else {
                 self.page_full = !self.page_full;
                 if !self.page_full {
@@ -2463,9 +2488,6 @@ impl State {
         }
         if self.full.all_open {
             return self.all_pages_click(cx, cy);
-        }
-        if self.page == 5 && !self.full.ai_chat {
-            return self.full_click(cx, cy);
         }
         if self.dock_click(cx, cy) {
             return true;
@@ -3218,6 +3240,7 @@ fn run() -> std::result::Result<(), String> {
                 notif_scroll_target: 0.0,
                 notif_full: false,
                 page_full: false,
+                ai_return_page: None,
                 esc_down: false,
                 notif_drag: None,
                 hover_hold_h: 0.0,
