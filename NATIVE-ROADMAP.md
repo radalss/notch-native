@@ -30,7 +30,9 @@ expand maks 680×364, Notifications 840×520, Settings 816×728).
 - [x] 2b Album art asli (WIC decode thumbnail media session) +
   lirik sinkron LRCLIB (WinHTTP native), toggle-only, panel 650,
   klik baris seek, pill lirik idle
-- History per app + Undo, ikon app asli
+- [x] 2c History per app (persisten maks 200) + detail grup +
+  clear per app/all + Undo 8 detik (hover pause), ikon app asli
+  (GetLogo, cache per app, fallback inisial)
 - HUD volume/brightness/Caps, toast baterai/device
 
 ## Tahap 3 — halaman sisanya

@@ -121,6 +121,10 @@ struct State {
     notifs: Vec<Notif>,
     seen_notif: std::collections::HashSet<u32>,
     toast: Option<(Notif, u32, u64)>, // notif, burst count, until tick
+    history: Vec<Notif>, // riwayat per app, terbaru dulu, maks 200
+    notif_open_app: Option<String>, // grup yang sedang dibuka detailnya
+    undo: Option<UndoClear>,
+    icon_bmps: std::collections::HashMap<usize, ID2D1Bitmap>,
     lyrics_on: bool,
     lyric_key: String,
     lyric_state: &'static str, // "", "loading", "synced", "plain", "none"
@@ -622,7 +626,26 @@ fn fetch_lyrics(
 }
 
 #[derive(Clone, Default)]
-struct Notif { id: u32, app: String, title: String, body: String }
+struct Notif {
+    id: u32,
+    app: String,
+    title: String,
+    body: String,
+    created: i64, // unix seconds (CreationTime), 0 = tidak diketahui
+    icon: Option<Arc<Art>>, // ikon app asli (GetLogo), cache per app
+}
+impl Notif {
+    fn key(&self) -> String {
+        format!("{}|{}|{}|{}", self.created, self.app, self.title, self.body)
+    }
+}
+/* Snapshot clear untuk Undo 8 detik (hover toast = pause). */
+struct UndoClear {
+    removed: Vec<Notif>,
+    label: String,
+    until: u64,
+    paused_remaining: Option<u64>,
+}
 
 /* Notifikasi Windows (UserNotificationListener), poll thread sendiri.
    Butuh izin akses notifikasi; bila ditolak, daftar kosong. */
@@ -634,6 +657,9 @@ fn spawn_notif_poll() -> Receiver<Vec<Notif>> {
         use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
         use windows::UI::Notifications::NotificationKinds;
         let listener = match UserNotificationListener::Current() { Ok(l) => l, Err(_) => return };
+        // Ikon app asli di-cache per nama app (decode sekali).
+        let mut icon_cache: std::collections::HashMap<String, Option<Arc<Art>>> =
+            std::collections::HashMap::new();
         let _ = listener.RequestAccessAsync().and_then(|op| op.get());
         let _ = UserNotificationListenerAccessStatus::Allowed;
         loop {
@@ -644,8 +670,28 @@ fn spawn_notif_poll() -> Receiver<Vec<Notif>> {
                     let _ = items;
                 }
                 for n in list {
-                    let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName())
+                    let display = n.AppInfo().and_then(|a| a.DisplayInfo()).ok();
+                    let app = display.as_ref().and_then(|d| d.DisplayName().ok())
                         .map(|v| v.to_string()).unwrap_or_default();
+                    if !app.is_empty() && !icon_cache.contains_key(&app) {
+                        let icon = display.as_ref().and_then(|d| {
+                            use windows::Foundation::Size;
+                            use windows::Storage::Streams::DataReader;
+                            let logo = d.GetLogo(Size { Width: 64.0, Height: 64.0 }).ok()?;
+                            let stream = logo.OpenReadAsync().ok()?.get().ok()?;
+                            let size = stream.Size().ok()?;
+                            if size == 0 || size > 4_000_000 { return None; }
+                            let reader = DataReader::CreateDataReader(
+                                &stream.GetInputStreamAt(0).ok()?).ok()?;
+                            reader.LoadAsync(size as u32).ok()?.get().ok()?;
+                            let mut bytes = vec![0u8; size as usize];
+                            reader.ReadBytes(&mut bytes).ok()?;
+                            decode_art(&bytes)
+                        });
+                        if icon_cache.len() >= 24 { icon_cache.clear(); }
+                        icon_cache.insert(app.clone(), icon);
+                    }
+                    let icon = icon_cache.get(&app).cloned().flatten();
                     let mut texts = Vec::new();
                     if let Ok(visual) = n.Notification().and_then(|x| x.Visual()) {
                         if let Ok(binding) = visual.GetBinding(&KnownNotificationBindings::ToastGeneric().unwrap_or_default()) {
@@ -656,11 +702,16 @@ fn spawn_notif_poll() -> Receiver<Vec<Notif>> {
                             }
                         }
                     }
+                    let created = n.CreationTime()
+                        .map(|t| t.UniversalTime / 10_000_000 - 11_644_473_600)
+                        .unwrap_or(0);
                     out.push(Notif {
                         id: n.Id().unwrap_or(0),
                         app,
                         title: texts.first().cloned().unwrap_or_default(),
                         body: texts.get(1).cloned().unwrap_or_default(),
+                        created,
+                        icon,
                     });
                 }
             }
@@ -703,6 +754,113 @@ fn save_state(water_ml: u32, todos: &[(bool, String)]) {
         out += &format!("todo={}|{}\n", if *done { 1 } else { 0 }, task.replace('\n', " "));
     }
     let _ = std::fs::write(path, out);
+}
+
+/* ---- riwayat notifikasi lokal: %APPDATA%\NotchNative\notifications.txt ----
+   Tab-separated, field di-escape (\\, \t, \n). Ikon tidak disimpan;
+   diambil lagi dari app saat notif berikutnya muncul, selain itu
+   fallback inisial berwarna. Maks 200, terbaru dulu. */
+fn history_path() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&base).join("NotchNative").join("notifications.txt")
+}
+fn esc_field(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', " ")
+}
+fn unesc_field(v: &str) -> String {
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+fn load_history() -> Vec<Notif> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(history_path()) {
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() >= 4 {
+                out.push(Notif {
+                    id: 0,
+                    created: f[0].trim().parse().unwrap_or(0),
+                    app: unesc_field(f[1]),
+                    title: unesc_field(f[2]),
+                    body: unesc_field(f[3]),
+                    icon: None,
+                });
+            }
+        }
+    }
+    out.truncate(200);
+    out
+}
+fn save_history(history: &[Notif]) {
+    let path = history_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut out = String::new();
+    for n in history.iter().take(200) {
+        out += &format!("{}\t{}\t{}\t{}\n", n.created,
+                        esc_field(&n.app), esc_field(&n.title), esc_field(&n.body));
+    }
+    let _ = std::fs::write(path, out);
+}
+/* Waktu notif: jam bila hari ini (lokal), selain itu tanggal. */
+fn fmt_notif_time(created: i64) -> String {
+    if created <= 0 {
+        return String::new();
+    }
+    // Offset lokal dari selisih jam lokal naif vs unix sekarang.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    let lt = unsafe { GetLocalTime() };
+    let days = days_from_civil(lt.wYear as i64, lt.wMonth as i64, lt.wDay as i64);
+    let local_naive = days * 86400 + lt.wHour as i64 * 3600
+        + lt.wMinute as i64 * 60 + lt.wSecond as i64;
+    let offset = local_naive - now_unix;
+    let local = created + offset;
+    let (y, m, d) = civil_from_days(local.div_euclid(86400));
+    let secs = local.rem_euclid(86400);
+    if (y, m, d) == (lt.wYear as i64, lt.wMonth as i64, lt.wDay as i64) {
+        format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+    } else {
+        const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        format!("{} {}", d, MON[((m.max(1) - 1) as usize).min(11)])
+    }
+}
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 impl State {
@@ -961,6 +1119,97 @@ impl State {
         }
     }
 
+    fn bitmap_for(&mut self, art: &Arc<Art>) -> Option<ID2D1Bitmap> {
+        let key = Arc::as_ptr(art) as usize;
+        if let Some(bmp) = self.icon_bmps.get(&key) {
+            return Some(bmp.clone());
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bmp = self.rt.cast::<ID2D1RenderTarget>().ok()?.CreateBitmap(
+                D2D_SIZE_U { width: ART_SIZE, height: ART_SIZE },
+                Some(art.px.as_ptr() as *const std::ffi::c_void),
+                ART_SIZE * 4,
+                &props,
+            ).ok()?;
+            if self.icon_bmps.len() >= 32 { self.icon_bmps.clear(); }
+            self.icon_bmps.insert(key, bmp.clone());
+            Some(bmp)
+        }
+    }
+    /* Ikon app asli; fallback lingkaran inisial berwarna. */
+    fn draw_notif_icon(&mut self, n: &Notif, x: f32, y: f32, size: f32, a: f32) {
+        if let Some(icon) = n.icon.clone() {
+            if let Some(bmp) = self.bitmap_for(&icon) {
+                unsafe {
+                    self.rt.DrawBitmap(&bmp, Some(&rect(x, y, size, size)), a,
+                                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+                return;
+            }
+        }
+        self.circle(x + size / 2.0, y + size / 2.0, size / 2.0, page_color(4, a), true);
+        let initial: String = n.app.chars().take(1).collect();
+        self.text(&initial, x, y + size / 2.0 - 8.0, size, 14.0, true,
+                  color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    /* Grup riwayat per app: (app, jumlah, notif terbaru), urut
+       grup dengan notif terbaru paling atas. */
+    fn notif_groups(&self) -> Vec<(String, usize, Notif)> {
+        let mut groups: Vec<(String, usize, Notif)> = Vec::new();
+        for n in &self.history {
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == n.app) {
+                g.1 += 1;
+            } else {
+                groups.push((n.app.clone(), 1, n.clone()));
+            }
+        }
+        groups
+    }
+    fn clear_notifs(&mut self, app: Option<&str>) {
+        let (removed, kept): (Vec<Notif>, Vec<Notif>) = self.history.drain(..)
+            .partition(|n| app.map(|a| n.app == a).unwrap_or(true));
+        self.history = kept;
+        if removed.is_empty() {
+            return;
+        }
+        if app.is_some() {
+            self.notif_open_app = None;
+        }
+        save_history(&self.history);
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        // Clear berurutan digabung satu snapshot, satu Undo.
+        let mut all = self.undo.take().map(|u| u.removed).unwrap_or_default();
+        all.extend(removed);
+        let label = match app {
+            Some(a) if all.iter().all(|n| n.app == a) =>
+                format!("{} notifications cleared ({})", a, all.len()),
+            _ => format!("All notifications cleared ({})", all.len()),
+        };
+        self.undo = Some(UndoClear {
+            removed: all, label, until: now + 8000, paused_remaining: None,
+        });
+    }
+    fn undo_clear(&mut self) {
+        if let Some(u) = self.undo.take() {
+            for n in u.removed {
+                if !self.history.iter().any(|h| h.key() == n.key()) {
+                    self.history.push(n);
+                }
+            }
+            self.history.sort_by(|a, b| b.created.cmp(&a.created));
+            self.history.truncate(200);
+            save_history(&self.history);
+        }
+    }
+
     fn draw_art(&mut self, x: f32, y: f32, size: f32, a: f32) -> bool {
         if let Some(bmp) = self.art_bitmap() {
             unsafe {
@@ -1186,25 +1435,75 @@ impl State {
                 }
             }
             _ => {
-                if self.notifs.is_empty() {
-                    self.text("No notifications", x + slide, 64.0, w, 24.0, true,
+                /* History per app ala Samsung: grup ikon+nama+badge+
+                   snippet+waktu, klik grup = detail isi, x per grup,
+                   Clear all, Undo 8 detik di atas dock. */
+                let rows_y = 68.0f32;
+                let row_h = 32.0f32;
+                let max_rows = if self.undo.is_some() { 3 } else { 4 };
+                if let Some(app) = self.notif_open_app.clone() {
+                    let items: Vec<Notif> = self.history.iter()
+                        .filter(|n| n.app == app).cloned().collect();
+                    if items.is_empty() {
+                        self.notif_open_app = None;
+                    } else {
+                        self.text("‹", x + 34.0, 40.0, 24.0, 20.0, true,
+                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        self.text(&truncate(&app, 24), x + 62.0, 43.0, w - 190.0, 15.0, true,
+                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.rrect(x + w - 104.0, 40.0, 70.0, 24.0, 12.0,
+                                   color(0.16, 0.16, 0.18, aa));
+                        self.text("Clear", x + w - 104.0, 45.0, 70.0, 12.0, true,
+                                  page_color(4, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        for (i, n) in items.iter().take(max_rows).enumerate() {
+                            let ty = rows_y + i as f32 * row_h;
+                            let n = n.clone();
+                            self.draw_notif_icon(&n, x + 40.0 + slide, ty + 2.0, 26.0, aa);
+                            self.text(&truncate(&n.title, 40), x + 76.0 + slide, ty, w - 170.0, 14.5, true,
+                                      color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
+                            self.text(&truncate(&n.body, 48), x + 76.0 + slide, ty + 17.0, w - 170.0, 12.5, false,
+                                      color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
+                            self.text(&fmt_notif_time(n.created), x + w - 88.0, ty + 2.0, 54.0, 12.0, false,
+                                      color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        }
+                    }
+                } else if self.history.is_empty() {
+                    self.text("No notifications", x + slide, 74.0, w, 24.0, true,
                               color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                     self.text("Windows notifications will appear here",
-                              x + slide, 104.0, w, 13.0, false,
+                              x + slide, 110.0, w, 13.0, false,
                               color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                 } else {
-                    for (i, n) in self.notifs.iter().take(4).enumerate() {
-                        let ty = 48.0 + i as f32 * 36.0;
-                        self.circle(x + 62.0 + slide, ty + 12.0, 13.0, page_color(4, aa), true);
-                        let initial: String = n.app.chars().take(1).collect();
-                        self.text(&initial, x + 49.0 + slide, ty + 4.0, 26.0, 14.0, true,
-                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                        self.text(&truncate(&format!("{} · {}", n.app, n.title), 46),
-                                  x + 86.0 + slide, ty, w - 126.0, 15.0, true,
+                    self.rrect(x + w - 104.0, 40.0, 70.0, 24.0, 12.0,
+                               color(0.16, 0.16, 0.18, aa));
+                    self.text("Clear all", x + w - 104.0, 45.0, 70.0, 12.0, true,
+                              page_color(4, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
+                    for (i, (app, count, latest)) in
+                        self.notif_groups().into_iter().take(max_rows).enumerate()
+                    {
+                        let ty = rows_y + i as f32 * row_h;
+                        self.draw_notif_icon(&latest, x + 40.0 + slide, ty + 2.0, 26.0, aa);
+                        self.text(&truncate(&app, 26), x + 76.0 + slide, ty, w - 250.0, 14.5, true,
                                   color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
-                        self.text(&truncate(&n.body, 52),
-                                  x + 86.0 + slide, ty + 18.0, w - 126.0, 13.0, false,
+                        if count > 1 {
+                            self.rrect(x + w - 158.0, ty + 1.0, 28.0, 16.0, 8.0,
+                                       page_color(4, aa));
+                            self.text(&count.to_string(), x + w - 158.0, ty + 3.0, 28.0, 11.0, true,
+                                      color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                        let snippet = if latest.title.is_empty() {
+                            latest.body.clone()
+                        } else if latest.body.is_empty() {
+                            latest.title.clone()
+                        } else {
+                            format!("{} · {}", latest.title, latest.body)
+                        };
+                        self.text(&truncate(&snippet, 44), x + 76.0 + slide, ty + 17.0, w - 210.0, 12.5, false,
                                   color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.text(&fmt_notif_time(latest.created), x + w - 124.0, ty + 2.0, 52.0, 12.0, false,
+                                  color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        self.text("×", x + w - 62.0, ty + 1.0, 28.0, 16.0, false,
+                                  color(0.75, 0.75, 0.78, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
             }
@@ -1230,12 +1529,9 @@ impl State {
             let t = windows::Win32::System::SystemInformation::GetTickCount64() as f32 / 1000.0;
             if open < 0.55 {
                 let a = 1.0 - open / 0.55;
-                if let Some((n, count, _)) = &self.toast {
-                    self.circle(x + 26.0, h / 2.0, 13.0, page_color(4, a), true);
-                    let initial: String = n.app.chars().take(1).collect();
-                    self.text(&initial, x + 13.0, h / 2.0 - 8.0, 26.0, 14.0, true,
-                              color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
-                    let label = if *count > 1 {
+                if let Some((n, count, _)) = self.toast.clone() {
+                    self.draw_notif_icon(&n, x + 13.0, h / 2.0 - 13.0, 26.0, a);
+                    let label = if count > 1 {
                         format!("{} · {} new", n.app, count)
                     } else { n.app.clone() };
                     self.text(&truncate(&label, 30), x + 48.0, 6.0, w - 60.0, 13.0, true,
@@ -1314,6 +1610,20 @@ impl State {
                     self.eq(x + w - 58.0, 24.0, t, a);
                 }
                 self.draw_page(x, w, a);
+                // Toast Undo clear, melayang di atas dock.
+                if self.page == 4 {
+                    if let Some(u) = &self.undo {
+                        let uy = h - 94.0;
+                        self.rrect(x + 40.0, uy, w - 80.0, 36.0, 18.0,
+                                   color(0.16, 0.16, 0.18, a));
+                        self.text(&truncate(&u.label, 34), x + 58.0, uy + 10.0, w - 220.0, 13.0, false,
+                                  color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.text("Undo", x + w - 150.0, uy + 10.0, 56.0, 13.5, true,
+                                  page_color(4, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        self.text("×", x + w - 88.0, uy + 8.0, 28.0, 16.0, false,
+                                  color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                }
                 // Dock: ikon + label, aktif beda warna per halaman.
                 let dock_w = 400.0;
                 let dx = x + (w - dock_w) / 2.0;
@@ -1509,11 +1819,59 @@ impl State {
             let count = fresh.iter().filter(|n| n.app == latest.app).count() as u32;
             self.toast = Some((latest, count, now0 + 4500));
         }
+        /* Riwayat: semua notif yang terlihat dicatat sekali
+           (dedup app+judul+isi+waktu), termasuk yang sudah ada
+           saat start. Ikon app yang baru ketahuan ditempel ke
+           riwayat lama app yang sama. */
+        let mut changed = false;
+        for n in &list {
+            if n.icon.is_some() {
+                for h in self.history.iter_mut() {
+                    if h.app == n.app && h.icon.is_none() {
+                        h.icon = n.icon.clone();
+                    }
+                }
+            }
+            if !self.history.iter().any(|h| h.key() == n.key()) {
+                self.history.push(n.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.history.sort_by(|a, b| b.created.cmp(&a.created));
+            self.history.truncate(200);
+            save_history(&self.history);
+        }
         self.notifs = list.into_iter().rev().take(50).collect();
     }
         let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
         if let Some((_, _, until)) = self.toast {
             if now > until { self.toast = None; }
+        }
+        if self.undo.is_some() {
+            // Hover toast Undo = pause timer 8 detik.
+            let mut pt = POINT::default();
+            let (px, py, pw, ph) = self.pill_rect(hwnd);
+            let hovering = unsafe { GetCursorPos(&mut pt) }.is_ok() && {
+                let ux = px + 40.0;
+                let uy = py + ph - 94.0;
+                (pt.x as f32) >= ux && (pt.x as f32) <= ux + pw - 80.0
+                    && (pt.y as f32) >= uy && (pt.y as f32) <= uy + 36.0
+            };
+            let mut expired = false;
+            if let Some(u) = &mut self.undo {
+                if hovering && u.paused_remaining.is_none() {
+                    u.paused_remaining = Some(u.until.saturating_sub(now).max(1));
+                } else if !hovering {
+                    if let Some(rem) = u.paused_remaining.take() {
+                        u.until = now + rem;
+                    }
+                }
+                expired = u.paused_remaining.is_none() && now > u.until;
+            }
+            if expired {
+                self.undo = None;
+            }
         }
         let dt = ((now.saturating_sub(self.last_tick)) as f32 / 1000.0).clamp(0.001, 0.05);
         if self.last_tick > 0 {
@@ -1577,7 +1935,7 @@ impl State {
             }
         }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0;
-        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() {
+        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.undo.is_some() {
             self.second = sec;
             self.draw(hwnd);
         }
@@ -1693,12 +2051,63 @@ impl State {
                 }
                 false
             }
-            _ => {
+            3 => {
                 for i in 0..self.todos.len().min(4) {
                     let ty = 52.0 + i as f32 * 32.0;
                     if cy >= ty - 4.0 && cy <= ty + 24.0 && cx >= x + 50.0 && cx <= x + self.w - 40.0 {
                         self.todos[i].0 = !self.todos[i].0;
                         save_state(self.water_ml, &self.todos);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => {
+                // Undo toast di atas dock.
+                if self.undo.is_some() {
+                    let uy = self.h - 94.0;
+                    if cy >= uy && cy <= uy + 36.0 {
+                        if cx >= x + self.w - 150.0 && cx <= x + self.w - 94.0 {
+                            self.undo_clear();
+                            return true;
+                        }
+                        if cx >= x + self.w - 88.0 && cx <= x + self.w - 60.0 {
+                            self.undo = None;
+                            return true;
+                        }
+                    }
+                }
+                if let Some(app) = self.notif_open_app.clone() {
+                    if cy >= 38.0 && cy <= 66.0 {
+                        if cx >= x + 30.0 && cx <= x + 62.0 {
+                            self.notif_open_app = None;
+                            return true;
+                        }
+                        if cx >= x + self.w - 104.0 && cx <= x + self.w - 34.0 {
+                            self.clear_notifs(Some(&app));
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if cy >= 38.0 && cy <= 66.0
+                    && cx >= x + self.w - 104.0 && cx <= x + self.w - 34.0
+                    && !self.history.is_empty()
+                {
+                    self.clear_notifs(None);
+                    return true;
+                }
+                let max_rows = if self.undo.is_some() { 3 } else { 4 };
+                for (i, (app, _, _)) in
+                    self.notif_groups().into_iter().take(max_rows).enumerate()
+                {
+                    let ty = 68.0 + i as f32 * 32.0;
+                    if cy >= ty && cy < ty + 32.0 && cx >= x + 34.0 && cx <= x + self.w - 34.0 {
+                        if cx >= x + self.w - 62.0 {
+                            self.clear_notifs(Some(&app));
+                        } else {
+                            self.notif_open_app = Some(app);
+                        }
                         return true;
                     }
                 }
@@ -2180,6 +2589,10 @@ fn run() -> std::result::Result<(), String> {
                 notifs: Vec::new(),
                 seen_notif: std::collections::HashSet::new(),
                 toast: None,
+                history: load_history(),
+                notif_open_app: None,
+                undo: None,
+                icon_bmps: std::collections::HashMap::new(),
                 lyrics_on: false,
                 lyric_key: String::new(),
                 lyric_state: "",
