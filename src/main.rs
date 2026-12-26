@@ -131,6 +131,7 @@ struct State {
     lyric_pill_text: String, // teks tampil (di-ellipsis hanya bila > max)
     lyric_pill_w: f32,
     hover_latch: bool, // latch: kursor diam tidak membuka ulang pill
+    hover_hold_w: f32, // >0: tahan panel terbuka selebar ini (toggle lirik off)
     last_cursor: (i32, i32),
     art_bmp: Option<(usize, ID2D1Bitmap)>,
 }
@@ -1358,12 +1359,26 @@ impl State {
                     && self.media.playing { self.lyric_pill_w } else { IDLE_W };
                 let inside_idle = in_rect(idle_target_w, IDLE_H);
                 if self.expanded {
-                    self.expanded = in_rect(open_w, OPEN_H)
+                    /* Toggle lirik off: panel menyusut 650->494
+                       terpusat, tepi kiri geser kanan melewati
+                       kursor yang diam di tombol lirik sehingga
+                       terbaca hover-keluar dan panel langsung hide.
+                       Hold menahan panel tetap terbuka selama kursor
+                       masih di area panel lama; lepas begitu kursor
+                       masuk panel baru (hover normal) atau keluar
+                       dari area lama (collapse seperti biasa). */
+                    let inside_target = in_rect(open_w, OPEN_H);
+                    if self.hover_hold_w > 0.0
+                        && (inside_target || !in_rect(self.hover_hold_w, OPEN_H)) {
+                        self.hover_hold_w = 0.0;
+                    }
+                    self.expanded = inside_target || self.hover_hold_w > 0.0
                         || self.pinned || self.drag != Drag::None;
                     if !self.expanded {
                         self.hover_latch = true;
                     }
                 } else {
+                    self.hover_hold_w = 0.0;
                     if !inside_idle {
                         self.hover_latch = false;
                     }
@@ -1507,6 +1522,8 @@ impl State {
             0 => {
                 if (cx - g.lyric_btn.0).hypot(cy - g.lyric_btn.1) <= 19.0 {
                     self.lyrics_on = !self.lyrics_on;
+                    // Panel menyusut menjauhi kursor: tahan terbuka.
+                    self.hover_hold_w = if self.lyrics_on { 0.0 } else { LYRICS_W };
                     return true;
                 }
                 if self.lyrics_on && self.lyric_state == "synced" {
@@ -2085,6 +2102,7 @@ fn run() -> std::result::Result<(), String> {
                 lyric_pill_text: String::new(),
                 lyric_pill_w: IDLE_W,
                 hover_latch: false,
+                hover_hold_w: 0.0,
                 last_cursor: (-1, -1),
                 art_bmp: None,
             });
