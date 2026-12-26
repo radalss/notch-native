@@ -6,7 +6,8 @@
 //! asli dari Windows media session (judul/artis, seek, prev/play/
 //! next, slider volume endpoint), dock 4 halaman beda warna yang
 //! bisa diklik, Pomodoro jalan, Water + Todo persisten, pin,
-//! tray menu, single-instance. Halaman/fitur lain menyusul per
+//! tray menu, single-instance, album art asli (WIC) + lirik sinkron
+//! LRCLIB toggle-only panel 650 klik baris seek. Halaman lain menyusul per
 //! tahap (lihat NATIVE-ROADMAP.md); versi WebView2 tetap fallback.
 //!
 //! Klik kanan pill / tray: menu keluar.
@@ -15,6 +16,7 @@
 
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use windows::core::{w, HSTRING, Interface, Result, PCWSTR};
 use windows_numerics::Vector2;
 use windows::Win32::Foundation::*;
@@ -41,6 +43,7 @@ const WIN_H: i32 = 300;
 const IDLE_W: f32 = 271.0;
 const IDLE_H: f32 = 44.0;
 const OPEN_W: f32 = 494.0;
+const LYRICS_W: f32 = 650.0;
 const OPEN_H: f32 = 252.0;
 const WM_TRAY: u32 = WM_APP + 1;
 
@@ -54,14 +57,23 @@ const PAGE_COLORS: [(f32, f32, f32); 5] = [
     (1.00, 0.45, 0.40), // Notifications coral
 ];
 
+/* Album art ter-decode: BGRA premultiplied 124x124, sudut
+   membulat sudah dimask di piksel supaya DrawBitmap langsung rapi. */
+struct Art {
+    px: Vec<u8>,
+}
+const ART_SIZE: u32 = 124;
+
 #[derive(Clone, Default)]
 struct MediaInfo {
     available: bool,
     title: String,
     artist: String,
+    album: String,
     playing: bool,
     position: f64,
     duration: f64,
+    art: Option<Arc<Art>>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -105,6 +117,13 @@ struct State {
     notifs: Vec<Notif>,
     seen_notif: std::collections::HashSet<u32>,
     toast: Option<(Notif, u32, u64)>, // notif, burst count, until tick
+    lyrics_on: bool,
+    lyric_key: String,
+    lyric_state: &'static str, // "", "loading", "synced", "plain", "none"
+    lyric_lines: Vec<(f64, String)>,
+    lyric_tx: std::sync::mpsc::Sender<(String, &'static str, Vec<(f64, String)>)>,
+    lyric_rx: Receiver<(String, &'static str, Vec<(f64, String)>)>,
+    art_bmp: Option<(usize, ID2D1Bitmap)>,
 }
 
 thread_local! {
@@ -202,10 +221,102 @@ fn media_session() -> Option<windows::Media::Control::GlobalSystemMediaTransport
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.get().ok()?;
     manager.GetCurrentSession().ok()
 }
+/* Baca thumbnail media session -> bytes gambar (JPEG/PNG). */
+fn thumbnail_bytes(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Vec<u8>> {
+    use windows::Storage::Streams::DataReader;
+    let thumb = props.Thumbnail().ok()?;
+    let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 8_000_000 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
+    reader.LoadAsync(size as u32).ok()?.get().ok()?;
+    let mut bytes = vec![0u8; size as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/* Decode bytes gambar via WIC -> BGRA premultiplied, crop tengah
+   persegi, resize ART_SIZE, mask sudut membulat. */
+fn decode_art(bytes: &[u8]) -> Option<Arc<Art>> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapDitherTypeNone, None, 1.0, WICBitmapPaletteTypeCustom)
+            .ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        converter.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let stride = w * 4;
+        let mut src = vec![0u8; (stride * h) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut src).ok()?;
+        // Crop tengah persegi + resize bilinear sederhana.
+        let side = w.min(h) as f32;
+        let ox = (w as f32 - side) / 2.0;
+        let oy = (h as f32 - side) / 2.0;
+        let n = ART_SIZE as usize;
+        let mut px = vec![0u8; n * n * 4];
+        for y in 0..n {
+            for x in 0..n {
+                let sx = ox + (x as f32 + 0.5) / n as f32 * side - 0.5;
+                let sy = oy + (y as f32 + 0.5) / n as f32 * side - 0.5;
+                let x0 = sx.floor().clamp(0.0, (w - 1) as f32) as usize;
+                let y0 = sy.floor().clamp(0.0, (h - 1) as f32) as usize;
+                let x1 = (x0 + 1).min((w - 1) as usize);
+                let y1 = (y0 + 1).min((h - 1) as usize);
+                let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+                let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+                for c in 0..4 {
+                    let p = |xx: usize, yy: usize| src[(yy * w as usize + xx) * 4 + c] as f32;
+                    let v = p(x0, y0) * (1.0 - fx) * (1.0 - fy)
+                        + p(x1, y0) * fx * (1.0 - fy)
+                        + p(x0, y1) * (1.0 - fx) * fy
+                        + p(x1, y1) * fx * fy;
+                    px[(y * n + x) * 4 + c] = v.round() as u8;
+                }
+                // Mask sudut membulat (radius 24 di skala 124).
+                let (cx, cy, r) = (x as f32, y as f32, 24.0f32);
+                let dx = (r - cx).max(cx - (n as f32 - 1.0 - r)).max(0.0);
+                let dy = (r - cy).max(cy - (n as f32 - 1.0 - r)).max(0.0);
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > r {
+                    let f = ((r + 1.0 - d).clamp(0.0, 1.0) * 255.0) as u32;
+                    for c in 0..4 {
+                        let i = (y * n + x) * 4 + c;
+                        px[i] = (px[i] as u32 * f / 255) as u8;
+                    }
+                }
+            }
+        }
+        Some(Arc::new(Art { px }))
+    }
+}
+
 fn spawn_media_poll() -> Receiver<MediaInfo> {
     let (tx, rx) = channel();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut art_key = String::new();
+        let mut art_cache: Option<Arc<Art>> = None;
         loop {
             let mut info = MediaInfo::default();
             if let Some(session) = media_session() {
@@ -213,6 +324,14 @@ fn spawn_media_poll() -> Receiver<MediaInfo> {
                 if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
                     info.title = props.Title().map(|v| v.to_string()).unwrap_or_default();
                     info.artist = props.Artist().map(|v| v.to_string()).unwrap_or_default();
+                    info.album = props.AlbumTitle().map(|v| v.to_string()).unwrap_or_default();
+                    /* Album art asli: decode hanya saat lagu ganti. */
+                    let key = format!("{}|{}|{}", info.title, info.artist, info.album);
+                    if key != art_key {
+                        art_key = key;
+                        art_cache = thumbnail_bytes(&props).and_then(|b| decode_art(&b));
+                    }
+                    info.art = art_cache.clone();
                 }
                 if let Ok(pb) = session.GetPlaybackInfo() {
                     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as St;
@@ -256,6 +375,214 @@ fn media_seek(secs: f64) {
             let _ = session.TryChangePlaybackPositionAsync((secs * 1e7) as i64)
                 .and_then(|op| op.get());
         }
+    });
+}
+
+
+/* ---- lirik sinkron LRCLIB via WinHTTP native ----
+   Hanya judul/artis/album/durasi yang dikirim, sama seperti
+   versi WebView2. Fetch di thread sendiri. */
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out += &format!("%{b:02X}"),
+        }
+    }
+    out
+}
+
+fn https_get(host: &str, path: &str) -> Option<String> {
+    use windows::Win32::Networking::WinHttp::*;
+    unsafe {
+        let session = WinHttpOpen(
+            w!("NotchNative/0.1"),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            None,
+            None,
+            0,
+        );
+        if session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(session, 5000, 5000, 5000, 8000);
+        let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        let mut body: Option<String> = None;
+        if !conn.is_null() {
+            let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let req = WinHttpOpenRequest(
+                conn,
+                w!("GET"),
+                PCWSTR(path_w.as_ptr()),
+                None,
+                None,
+                None,
+                WINHTTP_FLAG_SECURE,
+            );
+            if !req.is_null() {
+                if WinHttpSendRequest(req, None, 0, None, 0, 0, 0).as_bool()
+                    && WinHttpReceiveResponse(req, None).as_bool()
+                {
+                    let mut bytes: Vec<u8> = Vec::new();
+                    loop {
+                        let mut avail = 0u32;
+                        if !WinHttpQueryDataAvailable(req, &mut avail).as_bool() || avail == 0 {
+                            break;
+                        }
+                        let mut buf = vec![0u8; avail as usize];
+                        let mut read = 0u32;
+                        if !WinHttpReadData(
+                            req,
+                            buf.as_mut_ptr() as *mut std::ffi::c_void,
+                            avail,
+                            &mut read,
+                        )
+                        .as_bool()
+                            || read == 0
+                        {
+                            break;
+                        }
+                        buf.truncate(read as usize);
+                        bytes.extend_from_slice(&buf);
+                        if bytes.len() > 2_000_000 {
+                            break;
+                        }
+                    }
+                    if !bytes.is_empty() {
+                        body = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+                let _ = WinHttpCloseHandle(req);
+            }
+            let _ = WinHttpCloseHandle(conn);
+        }
+        let _ = WinHttpCloseHandle(session);
+        body
+    }
+}
+
+/* Ambil nilai string JSON untuk key tertentu (unescape dasar). */
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = json.find(&pat)? + pat.len();
+    let mut out = String::new();
+    let mut chars = json[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let mut code = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
+                    if (0xD800..0xDC00).contains(&code) {
+                        // surrogate pair
+                        let mut it = chars.by_ref();
+                        if it.next() == Some('\\') && it.next() == Some('u') {
+                            let hex2: String = it.take(4).collect();
+                            let lo = u32::from_str_radix(&hex2, 16).unwrap_or(0);
+                            code = 0x10000 + ((code - 0xD800) << 10) + lo.saturating_sub(0xDC00);
+                        }
+                    }
+                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                }
+                other => out.push(other),
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+fn parse_lrc(text: &str) -> Vec<(f64, String)> {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('[') {
+            continue;
+        }
+        if let Some(close) = line.find(']') {
+            let stamp = &line[1..close];
+            if let Some((mm, ss)) = stamp.split_once(':') {
+                if let (Ok(m), Ok(sec)) = (mm.parse::<f64>(), ss.parse::<f64>()) {
+                    lines.push((m * 60.0 + sec, line[close + 1..].trim().to_string()));
+                }
+            }
+        }
+    }
+    lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    lines
+}
+
+fn fetch_lyrics(
+    tx: std::sync::mpsc::Sender<(String, &'static str, Vec<(f64, String)>)>,
+    key: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+) {
+    std::thread::spawn(move || {
+        let mut q = format!(
+            "/api/get?track_name={}&artist_name={}&album_name={}",
+            url_encode(&title),
+            url_encode(&artist),
+            url_encode(&album)
+        );
+        if duration > 0.0 {
+            q += &format!("&duration={}", duration.round() as i64);
+        }
+        let mut json = https_get("lrclib.net", &q);
+        let has = |j: &Option<String>| {
+            j.as_deref()
+                .map(|t| t.contains("\"syncedLyrics\":\"") || t.contains("\"plainLyrics\":\""))
+                .unwrap_or(false)
+        };
+        if !has(&json) {
+            let s = format!(
+                "/api/search?track_name={}&artist_name={}",
+                url_encode(&title),
+                url_encode(&artist)
+            );
+            json = https_get("lrclib.net", &s);
+        }
+        let (state, lines) = match json.as_deref() {
+            Some(j) => {
+                if let Some(synced) = json_string(j, "syncedLyrics") {
+                    let lines = parse_lrc(&synced);
+                    if lines.is_empty() {
+                        ("none", Vec::new())
+                    } else {
+                        ("synced", lines)
+                    }
+                } else if let Some(plain) = json_string(j, "plainLyrics") {
+                    let lines: Vec<(f64, String)> = plain
+                        .lines()
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .map(|t| (0.0, t))
+                        .collect();
+                    if lines.is_empty() {
+                        ("none", Vec::new())
+                    } else {
+                        ("plain", lines)
+                    }
+                } else {
+                    ("none", Vec::new())
+                }
+            }
+            None => ("none", Vec::new()),
+        };
+        let _ = tx.send((key, state, lines));
     });
 }
 
@@ -479,24 +806,143 @@ impl State {
        draw + hit-test supaya tidak pernah beda). */
     fn music_geom(&self) -> MusicGeom {
         let x = (WIN_W as f32 - self.w) / 2.0;
+        /* Mode lirik: kolom musik 336px di kiri, lirik di kanan
+           (panel melebar ke 650), sama seperti versi WebView2. */
+        let col = if self.lyrics_on { 336.0f32.min(self.w) } else { self.w };
         MusicGeom {
             x,
-            seek: (x + 92.0, 118.0, self.w - 184.0),
-            prev: (x + self.w / 2.0 - 52.0, 152.0),
-            play: (x + self.w / 2.0, 152.0),
-            next: (x + self.w / 2.0 + 52.0, 152.0),
-            vol: (x + self.w - 118.0, 152.0, 72.0),
+            col,
+            seek: (x + 92.0, 118.0, (col - 184.0).max(40.0)),
+            prev: (x + col / 2.0 - 52.0, 152.0),
+            play: (x + col / 2.0, 152.0),
+            next: (x + col / 2.0 + 52.0, 152.0),
+            vol: (x + col - 118.0, 152.0, 72.0),
             pin: (x + 24.0, 24.0),
+            lyric_btn: (x + 52.0, 152.0),
+            lyric_col: (x + 356.0, (self.w - 380.0).max(0.0)),
         }
     }
 
-    fn draw_music(&self, x: f32, w: f32, a: f32, slide: f32) {
+    /* Bitmap D2D dari album art, dibuat sekali per lagu. */
+    fn art_bitmap(&mut self) -> Option<ID2D1Bitmap> {
+        let art = self.media.art.clone()?;
+        let key = Arc::as_ptr(&art) as usize;
+        if let Some((k, bmp)) = &self.art_bmp {
+            if *k == key {
+                return Some(bmp.clone());
+            }
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bmp = self.rt.cast::<ID2D1RenderTarget>().ok()?.CreateBitmap(
+                D2D1_SIZE_U { width: ART_SIZE, height: ART_SIZE },
+                Some(art.px.as_ptr() as *const std::ffi::c_void),
+                ART_SIZE * 4,
+                &props,
+            ).ok()?;
+            self.art_bmp = Some((key, bmp.clone()));
+            Some(bmp)
+        }
+    }
+
+    fn draw_art(&mut self, x: f32, y: f32, size: f32, a: f32) -> bool {
+        if let Some(bmp) = self.art_bitmap() {
+            unsafe {
+                self.rt.DrawBitmap(&bmp, Some(&rect(x, y, size, size)), a,
+                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /* Indeks baris bermakna + baris aktif (logika sama WebView2:
+       jeda instrumental kosong tidak jadi baris aktif). */
+    fn lyric_active(&self) -> Option<(Vec<usize>, usize)> {
+        let idx: Vec<usize> = self.lyric_lines.iter().enumerate()
+            .filter(|(_, (_, t))| t.chars().any(|c| c.is_alphanumeric()))
+            .map(|(i, _)| i).collect();
+        if idx.is_empty() {
+            return None;
+        }
+        if self.lyric_state != "synced" {
+            return Some((idx, 0));
+        }
+        let pos = self.media_position();
+        let mut active = 0usize;
+        for (n, &i) in idx.iter().enumerate() {
+            if self.lyric_lines[i].0 <= pos + 0.3 {
+                active = n;
+            }
+        }
+        if let Some(&next) = idx.get(active + 1) {
+            let cur_t = self.lyric_lines[idx[active]].0;
+            let next_t = self.lyric_lines[next].0;
+            if pos - cur_t > 6.0 && next_t - pos < pos - cur_t {
+                active += 1;
+            }
+        }
+        Some((idx, active))
+    }
+
+    fn draw_lyrics(&self, a: f32) {
         let g = self.music_geom();
-        let m = &self.media;
-        // Album fallback (art asli tahap 2) + judul/artis.
-        self.rrect(x + 40.0 + slide, 44.0, 62.0, 62.0, 12.0, color(0.16, 0.16, 0.18, a));
-        self.text("♪", x + 40.0 + slide, 58.0, 62.0, 30.0, false,
-                  color(0.98, 0.31, 0.42, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+        let (lx, lw) = g.lyric_col;
+        if lw < 80.0 {
+            return;
+        }
+        self.line(lx - 12.0, 44.0, lx - 12.0, 182.0, 1.0, color(0.25, 0.25, 0.28, a));
+        let status = if !self.media.available {
+            Some("Lyrics will appear here")
+        } else if self.lyric_state == "loading" || self.lyric_state.is_empty() {
+            Some("Finding lyrics…")
+        } else if self.lyric_state == "none" {
+            Some("Lyrics not found")
+        } else {
+            None
+        };
+        if let Some(text) = status {
+            self.text(text, lx, 100.0, lw, 15.0, false,
+                      color(0.62, 0.62, 0.66, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+            return;
+        }
+        if let Some((idx, active)) = self.lyric_active() {
+            let show = 6usize;
+            let start = active.saturating_sub(2).min(idx.len().saturating_sub(show));
+            for n in 0..show {
+                let Some(&i) = idx.get(start + n) else { break };
+                let y = 42.0 + n as f32 * 24.0;
+                let dist = (start + n).abs_diff(active);
+                if start + n == active {
+                    self.text(&truncate(&self.lyric_lines[i].1, 34), lx, y, lw, 16.5, true,
+                              color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else {
+                    let alpha = a * (0.62 - 0.13 * dist.min(3) as f32);
+                    self.text(&truncate(&self.lyric_lines[i].1, 38), lx, y + 2.0, lw, 13.5, false,
+                              color(0.75, 0.75, 0.78, alpha), DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
+        }
+    }
+
+    fn draw_music(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let g = self.music_geom();
+        let m = self.media.clone();
+        let w = g.col;
+        // Album art asli; fallback nada bila sesi tidak memberi art.
+        if !self.draw_art(x + 40.0 + slide, 44.0, 62.0, a) {
+            self.rrect(x + 40.0 + slide, 44.0, 62.0, 62.0, 12.0, color(0.16, 0.16, 0.18, a));
+            self.text("♪", x + 40.0 + slide, 58.0, 62.0, 30.0, false,
+                      color(0.98, 0.31, 0.42, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
         let (title, artist) = if m.available {
             (truncate(&m.title, 34), truncate(&m.artist, 40))
         } else {
@@ -533,6 +979,18 @@ impl State {
         self.tri(sx - 2.0, g.vol.1, 6.0, 1.0, white);
         self.line(sx + 5.0, g.vol.1 - 4.0, sx + 8.0, g.vol.1, 1.8, white);
         self.line(sx + 8.0, g.vol.1, sx + 5.0, g.vol.1 + 4.0, 1.8, white);
+        // Tombol toggle lirik (quote) kiri: aktif = aksen Music.
+        let lc = if self.lyrics_on { page_color(0, a) } else { color(0.75, 0.75, 0.78, a) };
+        if self.lyrics_on {
+            self.circle(g.lyric_btn.0, g.lyric_btn.1, 17.0, color(0.98, 0.31, 0.42, a * 0.18), true);
+        }
+        self.circle(g.lyric_btn.0 - 4.0, g.lyric_btn.1 - 3.0, 3.4, lc, true);
+        self.circle(g.lyric_btn.0 + 4.0, g.lyric_btn.1 - 3.0, 3.4, lc, true);
+        self.line(g.lyric_btn.0 - 4.0, g.lyric_btn.1, g.lyric_btn.0 - 5.0, g.lyric_btn.1 + 6.0, 2.2, lc);
+        self.line(g.lyric_btn.0 + 4.0, g.lyric_btn.1, g.lyric_btn.0 + 3.0, g.lyric_btn.1 + 6.0, 2.2, lc);
+        if self.lyrics_on {
+            self.draw_lyrics(a);
+        }
     }
 
     fn media_position(&self) -> f64 {
@@ -548,7 +1006,7 @@ impl State {
         }
     }
 
-    fn draw_page(&self, x: f32, w: f32, a: f32) {
+    fn draw_page(&mut self, x: f32, w: f32, a: f32) {
         let slide = (1.0 - self.page_t) * 26.0;
         let aa = a * self.page_t;
         match self.page {
@@ -662,6 +1120,21 @@ impl State {
                     self.text(&truncate(&format!("{} {}", n.title, n.body), 38),
                               x + 48.0, 23.0, w - 60.0, 12.5, false,
                               color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else if self.lyrics_on && self.media.playing
+                    && self.lyric_active().is_some()
+                {
+                    /* Pill lirik (hanya setelah toggle): thumb album
+                       + baris aktif, equalizer kanan. */
+                    let line = self.lyric_active()
+                        .map(|(idx, active)| self.lyric_lines[idx[active]].1.clone())
+                        .unwrap_or_default();
+                    if !self.draw_art(x + 12.0, h / 2.0 - 14.0, 28.0, a) {
+                        self.cat(x + 26.0, h / 2.0, 0.8, a);
+                    }
+                    self.text(&truncate(&line, 30), x + 48.0, h / 2.0 - 10.0, w - 88.0,
+                              14.5, true, color(1.0, 1.0, 1.0, a),
+                              DWRITE_TEXT_ALIGNMENT_LEADING);
+                    self.eq(x + w - 30.0, h / 2.0, t, a);
                 } else {
                 self.cat(x + 32.0, h / 2.0, 0.95, a);
                 self.text(&clock, x + w / 2.0 - 60.0, h / 2.0 - 13.0, 120.0, 20.0, true,
@@ -790,7 +1263,8 @@ impl State {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
                 let (px, py, pw, ph) = self.pill_rect(hwnd);
-                let (hw, hh) = if self.expanded { (OPEN_W, OPEN_H) } else { (pw, ph) };
+                let open_w = if self.page == 0 && self.lyrics_on { LYRICS_W } else { OPEN_W };
+                let (hw, hh) = if self.expanded { (open_w, OPEN_H) } else { (pw, ph) };
                 let hx = px + (pw - hw) / 2.0;
                 let inside = (pt.x as f32) >= hx && (pt.x as f32) <= hx + hw
                     && (pt.y as f32) >= py && (pt.y as f32) <= py + hh;
@@ -800,6 +1274,25 @@ impl State {
         while let Ok(info) = self.media_rx.try_recv() {
             self.media = info;
             self.media_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        }
+        /* Lirik hanya dicari setelah toggle dinyalakan (aturan
+           toggle-only), dan dicari ulang tiap lagu ganti. */
+        if self.lyrics_on && self.media.available && !self.media.title.is_empty() {
+            let key = format!("{}|{}", self.media.title, self.media.artist);
+            if key != self.lyric_key {
+                self.lyric_key = key.clone();
+                self.lyric_state = "loading";
+                self.lyric_lines.clear();
+                fetch_lyrics(self.lyric_tx.clone(), key,
+                             self.media.title.clone(), self.media.artist.clone(),
+                             self.media.album.clone(), self.media.duration);
+            }
+        }
+        while let Ok((key, state, lines)) = self.lyric_rx.try_recv() {
+            if key == self.lyric_key {
+                self.lyric_state = state;
+                self.lyric_lines = lines;
+            }
         }
         while let Ok(list) = self.notif_rx.try_recv() {
         let now0 = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
@@ -839,7 +1332,8 @@ impl State {
                 }
             }
         }
-        let (tw, th) = if self.expanded { (OPEN_W, OPEN_H) } else { (IDLE_W, IDLE_H) };
+        let open_w = if self.page == 0 && self.lyrics_on { LYRICS_W } else { OPEN_W };
+        let (tw, th) = if self.expanded { (open_w, OPEN_H) } else { (IDLE_W, IDLE_H) };
         let (k, c) = (210.0f32, 27.0f32);
         self.vw += ((tw - self.w) * k - self.vw * c) * dt;
         self.vh += ((th - self.h) * k - self.vh * c) * dt;
@@ -898,6 +1392,30 @@ impl State {
         }
         match self.page {
             0 => {
+                if (cx - g.lyric_btn.0).hypot(cy - g.lyric_btn.1) <= 19.0 {
+                    self.lyrics_on = !self.lyrics_on;
+                    return true;
+                }
+                if self.lyrics_on && self.lyric_state == "synced" {
+                    let (lx, lw) = g.lyric_col;
+                    if cx >= lx - 6.0 && cx <= lx + lw && cy >= 38.0 && cy < 42.0 + 6.0 * 24.0 {
+                        if let Some((idx, active)) = self.lyric_active() {
+                            let show = 6usize;
+                            let start = active.saturating_sub(2)
+                                .min(idx.len().saturating_sub(show));
+                            let n = ((cy - 42.0) / 24.0).floor().max(0.0) as usize;
+                            if let Some(&i) = idx.get(start + n) {
+                                let t = self.lyric_lines[i].0;
+                                self.media.position = t;
+                                self.media_at = unsafe {
+                                    windows::Win32::System::SystemInformation::GetTickCount64()
+                                };
+                                media_seek(t);
+                                return true;
+                            }
+                        }
+                    }
+                }
                 if (cx - g.prev.0).hypot(cy - g.prev.1) <= 20.0 {
                     media_control("prev");
                     return true;
@@ -1001,12 +1519,15 @@ impl State {
 
 struct MusicGeom {
     x: f32,
+    col: f32,
     seek: (f32, f32, f32),
     prev: (f32, f32),
     play: (f32, f32),
     next: (f32, f32),
     vol: (f32, f32, f32),
     pin: (f32, f32),
+    lyric_btn: (f32, f32),
+    lyric_col: (f32, f32),
 }
 
 fn tray_icon(hwnd: HWND, add: bool) {
@@ -1405,6 +1926,7 @@ fn run() -> std::result::Result<(), String> {
         };
         SelectObject(mem_dc, dib.into());
 
+        let (lyric_tx, lyric_rx) = channel();
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 factory,
@@ -1440,6 +1962,13 @@ fn run() -> std::result::Result<(), String> {
                 notifs: Vec::new(),
                 seen_notif: std::collections::HashSet::new(),
                 toast: None,
+                lyrics_on: false,
+                lyric_key: String::new(),
+                lyric_state: "",
+                lyric_lines: Vec::new(),
+                lyric_tx,
+                lyric_rx,
+                art_bmp: None,
             });
         });
         /* Tampilkan dulu baru present: UpdateLayeredWindow pada
