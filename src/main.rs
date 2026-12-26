@@ -32,7 +32,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{MessageBeep, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Ukuran logis sama dengan Notch Island (panel 494, dock 252).
@@ -713,7 +713,7 @@ impl State {
         if self.pomo_running {
             self.pomo_left -= dt;
             if self.pomo_left <= 0.0 {
-                unsafe { let _ = MessageBeep(MB_OK); }
+                /* bunyi selesai: tahap berikutnya */
                 if self.pomo_focus {
                     self.pomo_sessions += 1;
                     self.pomo_focus = false;
