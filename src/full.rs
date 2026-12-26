@@ -165,7 +165,7 @@ impl Full {
             tr_from: 0, tr_to: 1, tr_in: String::new(), tr_out: String::new(),
             tr_busy: false, tr_rx, tr_tx,
             ocr_text: String::new(),
-            ocr_status: "Text is read on this PC with your AI key.".into(),
+            ocr_status: "On-device OCR with Windows. The image stays on this PC.".into(),
             todo_input: String::new(), todo_selected: 0, todo_cal_ym: (0, 0),
             todo_cal_min: false, todo_week: false, todo_adding: false,
             todo_edit: None, todo_sel: None,
@@ -3647,24 +3647,32 @@ impl State {
         self.full.needs_draw = true;
     }
     fn ocr_bytes(&mut self, bytes: Vec<u8>, mime: &str) {
+        // OCR lokal Windows dulu (tanpa key, gambar tidak keluar
+        // PC); AI vision hanya fallback bila lokal gagal dan ada
+        // key cloud tersimpan.
+        self.full.ocr_status = "Reading image on this PC…".into();
         let provider = self.full.ai_provider;
         let key = self.full.ai_key.trim().to_string();
-        if provider == 3 || key.is_empty() {
-            self.full.ocr_status =
-                "Image received. Add an AI API key on the Ask AI page to read it, or paste text.".into();
-            return;
-        }
-        self.full.ocr_status = "Reading image…".into();
         let model = if self.full.ai_model.trim().is_empty() {
             DEFAULT_MODELS[provider].to_string()
         } else {
             self.full.ai_model.trim().to_string()
         };
         let tx = self.full.tr_tx.clone();
-        let b64 = base64(&bytes);
         let mime = mime.to_string();
         std::thread::spawn(move || {
-            let _ = tx.send(ai_vision(provider, &model, &key, &b64, &mime));
+            let out = match windows_ocr(&bytes) {
+                Ok(text) => Ok(text),
+                Err(local_err) => {
+                    if provider != 3 && !key.is_empty() {
+                        let b64 = base64(&bytes);
+                        ai_vision(provider, &model, &key, &b64, &mime)
+                    } else {
+                        Err(local_err)
+                    }
+                }
+            };
+            let _ = tx.send(out);
         });
         self.full.tr_busy = true;
         self.full.ocr_pending = true;
@@ -4058,6 +4066,121 @@ pub fn ai_error(json: &str, who: &str) -> String {
     }
 }
 
+/* OCR lokal Windows (Windows.Media.Ocr, mesin yang sama dengan
+   Snipping Tool): gambar tidak keluar PC, tanpa API key.
+   Decode WIC -> BGRA -> SoftwareBitmap -> OcrEngine bahasa
+   profil pengguna (fallback en-US bila terpasang). Gambar kecil
+   diperbesar 2x (teks screenshot kecil lebih kebaca), gambar
+   sangat besar diturunkan ke maks 4000px. */
+pub fn windows_ocr(bytes: &[u8]) -> std::result::Result<String, String> {
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Security::Cryptography::CryptographicBuffer;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
+        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|_| "Could not start the Windows image decoder.".to_string())?;
+        let stream = SHCreateMemStream(Some(bytes))
+            .ok_or("Could not read that image.".to_string())?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(),
+                                     WICDecodeMetadataCacheOnDemand)
+            .map_err(|_| "That image format is not supported.".to_string())?;
+        let frame = decoder.GetFrame(0)
+            .map_err(|_| "That image format is not supported.".to_string())?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)
+            .map_err(|_| "Could not read that image.".to_string())?;
+        if w == 0 || h == 0 {
+            return Err("Could not read that image.".into());
+        }
+        let longest = w.max(h);
+        let (tw, th) = if longest > 4000 {
+            (w * 4000 / longest, h * 4000 / longest)
+        } else if longest < 1200 {
+            (w * 2, h * 2)
+        } else {
+            (w, h)
+        };
+        let source: IWICBitmapSource = if (tw, th) != (w, h) {
+            let scaler = factory.CreateBitmapScaler()
+                .map_err(|_| "Could not resize that image.".to_string())?;
+            scaler.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)
+                .map_err(|_| "Could not resize that image.".to_string())?;
+            scaler.cast()
+                .map_err(|_| "Could not resize that image.".to_string())?
+        } else {
+            frame.cast()
+                .map_err(|_| "Could not read that image.".to_string())?
+        };
+        let converter = factory.CreateFormatConverter()
+            .map_err(|_| "Could not read that image.".to_string())?;
+        converter.Initialize(&source, &GUID_WICPixelFormat32bppBGRA,
+                             WICBitmapDitherTypeNone, None, 0.0,
+                             WICBitmapPaletteTypeCustom)
+            .map_err(|_| "Could not read that image.".to_string())?;
+        let stride = tw * 4;
+        let mut px = vec![0u8; (stride * th) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut px)
+            .map_err(|_| "Could not read that image.".to_string())?;
+        // Alpha dipaksa opaque: screenshot transparan tidak
+        // membuat teks hilang di mesin OCR.
+        for chunk in px.chunks_exact_mut(4) {
+            chunk[3] = 255;
+        }
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .ok()
+            .or_else(|| {
+                let lang = Language::CreateLanguage(&HSTRING::from("en-US")).ok()?;
+                if OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
+                    OcrEngine::TryCreateFromLanguage(&lang).ok()
+                } else {
+                    None
+                }
+            })
+            .ok_or("Windows OCR language is not installed. Add a language pack in Windows Settings, or add an AI API key on the Ask AI page.".to_string())?;
+        let buffer = CryptographicBuffer::CreateFromByteArray(&px)
+            .map_err(|_| "Could not read that image.".to_string())?;
+        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+            &buffer, BitmapPixelFormat::Bgra8, tw as i32, th as i32)
+            .map_err(|_| "Could not read that image.".to_string())?;
+        let result = engine.RecognizeAsync(&bitmap)
+            .and_then(|op| op.get())
+            .map_err(|_| "Windows OCR could not read that image.".to_string())?;
+        // Baris per baris supaya hasil sama susunan screenshot.
+        let mut lines: Vec<String> = Vec::new();
+        if let Ok(ocr_lines) = result.Lines() {
+            for line in ocr_lines {
+                if let Ok(t) = line.Text() {
+                    let t = t.to_string();
+                    if !t.trim().is_empty() {
+                        lines.push(t);
+                    }
+                }
+            }
+        }
+        let text = if lines.is_empty() {
+            result.Text().map(|t| t.to_string()).unwrap_or_default()
+        } else {
+            lines.join("\n")
+        };
+        if text.trim().is_empty() {
+            Err("No text found in that image.".into())
+        } else {
+            Ok(text)
+        }
+    }
+}
+
 pub fn ai_vision(provider: usize, model: &str, key: &str,
                  b64: &str, mime: &str) -> std::result::Result<String, String> {
     let prompt = "Read all text in this image exactly. Reply with only the text.";
@@ -4094,7 +4217,7 @@ pub fn ai_vision(provider: usize, model: &str, key: &str,
                 .ok_or("Could not reach Claude.")?;
             json_string(&json, "text").ok_or_else(|| ai_error(&json, "Claude"))
         }
-        _ => Err("OCR needs a cloud AI key (Gemini/OpenAI/Claude).".into()),
+        _ => Err("AI vision needs a cloud AI key (Gemini/OpenAI/Claude).".into()),
     }
 }
 
@@ -4525,6 +4648,22 @@ impl State {
             self.txt(SETTINGS_MENUS[menu].3, 263.0, 84.0, 500.0, 13.0,
                      false, GREY, a);
             let rows = settings_rows(menu);
+            // Scroll tidak boleh offside: clamp ke tinggi konten
+            // menu ini (menu pendek tidak bisa scroll sampai
+            // kosong), dan baris di-clip ke area konten supaya
+            // tidak naik menimpa judul/deskripsi/titlebar atau
+            // keluar tepi bawah window.
+            let content_h: f32 = rows.iter().map(|row| match row {
+                Row::Toggle(..) | Row::Cycle(..) => 72.0,
+                Row::Action(..) => 52.0,
+                Row::Info(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
+            }).sum();
+            let max_scroll = (118.0 + content_h - 712.0).max(0.0);
+            self.full.settings_scroll =
+                self.full.settings_scroll.clamp(0.0, max_scroll);
+            self.rt.PushAxisAlignedClip(
+                &rect(263.0, 108.0, 500.0, 712.0 - 108.0),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let mut ry = 118.0 - self.full.settings_scroll;
             for row in &rows {
                 match row {
@@ -4572,6 +4711,7 @@ impl State {
                     }
                 }
             }
+            self.rt.PopAxisAlignedClip();
             let _ = self.rt.EndDraw(None, None);
             // Alpha paksa area settings (layered)
             if !self.bits.is_null() {
@@ -4631,7 +4771,9 @@ impl State {
             }
             return;
         }
-        if cx < 263.0 {
+        // Area konten ter-clip 263..763 x 108..712: baris yang
+        // sedang ter-scroll keluar area itu tidak bisa diklik.
+        if cx < 263.0 || cx > 763.0 || cy < 108.0 || cy > 712.0 {
             return;
         }
         let rows = settings_rows(self.full.settings_menu);
