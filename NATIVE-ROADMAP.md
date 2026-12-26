@@ -114,6 +114,69 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   Calendar Import abu + label tahun; Shelf sub mockup;
   Music album 78 (lirik 74); header judul 18/20px x52 warna
   inline preview; dock slot 62 + label aktif tampil
-- Sisa beda diketahui: Todo kolom kiri, Ask AI chrome chat,
-  Settings brand/ikon menu, Shelf daftar dalam drop zone,
-  lirik scroll/highlight, idle pill skala — tahap berikutnya
+- Sisa beda mockup diimplementasikan di source 2026-12-26
+  (lihat bagian terakhir; belum build)
+
+## Sisa beda mockup — implementasi source (2026-12-26, belum build)
+- TodoList 3 kolom preview: kiri x34 w232 count 44 done/total per
+  tanggal terpilih, tombol kalender lingkaran 34 titik biru, sub
+  Task Done Today/Tasks tgl, pill Add/Edit Task, Week/Month;
+  panel tengah 244 #1c1c1e r22 (done bg hijau alpha, check biru,
+  X hover, wrap+scroll); kalender kanan 252 tanpa kartu, header
+  bulan + – ‹ ›, 42 sel, today #30d158, selected outline hijau,
+  titik kuning, klik tanggal filter; minimize -> rail 44
+  Calendar, panel 452 font 16.5, persisten (set_todoCalMin).
+  Model todo bertanggal: format baru todo2=done|hari|task
+  (task di-escape), format lama todo=done|task migrasi hari ini.
+  Add/Edit inline di panel ("Type a task, press Enter…"),
+  Enter simpan (Add unshift), Esc batal; input permanen bawah +
+  tombol emas dihapus. Full 680 kolom dikompres.
+- Shelf: kotak dashed r18 selalu ada (39,68,416,112 normal),
+  kosong ⬇ Drop files here + sub preview, daftar DI DALAM kotak
+  scroll baris h30 ikon ekstensi+nama ellipsis+copy+X, trash
+  30x30 pojok kanan atas dalam kotak + konfirmasi Clear/Cancel,
+  header N items/Clear all pill dihapus, drop unshift dedupe
+  cap 30, copy path toast. Animasi: sukses drop pulse hijau
+  0.8 dtk, baris baru drop-in stagger 70ms, hapus baris vacuum
+  lurus ke trash, clear-all vacuum berurutan (60ms/baris) lalu
+  kotak kosong. Drag-over (border #ffc233, scale 1.035, bg
+  kuning .08 + glow, ikon bob) sudah digambar dari state
+  shelf_drag_over, TAPI hover belum terpicu: WM_DROPFILES tidak
+  memberi hover dan OLE IDropTarget belum diimplementasikan
+  (risiko COM tanpa verifikasi build) — jujur belum.
+- Settings: 18 menu urutan+glyph+warna preview (…Shelf, HUD &
+  popups, Backup, Help, Tools, About; Clipboard & OCR bukan
+  menu, toggle-nya di Tools), brand sidebar tile kucing +
+  Notch Island/Settings, titlebar 32 "Notch Island Settings" +
+  min/close 40x26, sidebar 239 #101012 + divider, hover,
+  aktif #2c2c2e, 816x728 stride 34 tanpa scroll.
+- Ask AI chat chrome preview: header generik+dock mati saat
+  chat (dan pill), header back+kucing+Ask AI anything+
+  Expand/Translate/Search, bar provider/model/Key/Clear r9,
+  baris key tersembunyi + catatan, user bubble #2c2c2e r16,
+  AI polos 15, error merah, busy "…", send redup saat busy,
+  empty kosong, form attach+input pill+translate/search/
+  expand+send, footer provider label + Copy/New chat pill.
+  Copy jawaban terakhir + feedback Copied; Clear = kosongkan
+  tetap chat, New chat = bersih + balik pill; translate/search
+  jalur existing (hasil translate masuk chat). Attachment
+  staging tray 1 file (chip ekstensi+nama+ukuran+X), terkirim
+  saat Send; multi-file belum.
+- Lirik panel: semua baris scroll wheel+drag, wrap, aktif
+  highlight rgba(0,0,0,.55) r10 teks putih bold, nonaktif
+  rgba(233,228,216,.42), hover, auto-scroll center, manual
+  hold 4 detik, klik baris seek + reset hold, plain scroll
+  tanpa seek/highlight, status tengah 16px, divider 336
+  list x352.
+- Idle pill skala preview: tinggi 55, radius bawah 30,
+  padding 26 gap 8, maskot 42x34, ring 22, persen 12.5
+  #7ee2a8, jam 24, eq bar4 gap3 total25 h20, lebar
+  fit-content min 210 hormati toggle maskot/eq/baterai
+  (ringMode off); idle lirik thumb 30 r8 teks 16 pad total
+  123 maks 643 min 210. Notch size (115/130/150) diterapkan
+  sebagai faktor skala seluruh pill idle; panel terbuka tetap
+  ukuran terkunci (680x364, Notifications 840x520).
+- Belum persis: drag-hover Shelf (OLE), tray lampiran
+  multi-file, Week/Month di kolom kiri (preview di header),
+  lirik aktif bold (bukan extrabold 800), error AI dideteksi
+  dari awalan teks. Source-only, belum build/tes PC.

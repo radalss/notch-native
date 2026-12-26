@@ -18,6 +18,14 @@ pub struct Full {
     pub drag_start: (f32, f32, f32, bool),
     // Shelf / Clipboard / Notes
     pub shelf: Vec<String>,
+    pub shelf_scroll: f32,
+    pub shelf_confirm: bool, // konfirmasi Clear/Cancel di dalam kotak
+    pub shelf_drag_over: bool, // drag-over (butuh OLE hover; lihat roadmap)
+    pub shelf_success_at: u64, // pulse hijau sukses drop
+    pub shelf_new_at: u64, // drop-in baris baru (stagger 70ms)
+    pub shelf_new_count: usize,
+    pub shelf_ghosts: Vec<(String, u64, f32)>, // vacuum hapus: path, mulai, y asal
+    pub shelf_clear_at: Option<u64>, // vacuum clear-all berurutan
     pub clip: Vec<(bool, String)>,
     pub clip_search: String,
     pub last_clip: String,
@@ -54,6 +62,10 @@ pub struct Full {
     pub ai_msgs: Vec<(bool, String)>,
     pub ai_busy: bool,
     pub ai_chat: bool,
+    pub ai_key_open: bool, // baris key tersembunyi, toggle tombol Key
+    pub ai_attach: Option<String>, // lampiran staging tray
+    pub ai_copied_until: u64, // feedback Copy -> Copied
+    pub ai_tr_pending: bool, // hasil translate masuk chat
     pub ai_rx: Receiver<std::result::Result<String, String>>,
     pub ai_tx: Sender<std::result::Result<String, String>>,
     pub tr_from: usize,
@@ -65,8 +77,15 @@ pub struct Full {
     pub tr_tx: Sender<std::result::Result<String, String>>,
     pub ocr_text: String,
     pub ocr_status: String,
-    // Todo input
+    // Todo input + kalender 3 kolom preview
     pub todo_input: String,
+    pub todo_selected: i64, // tanggal terpilih (hari epoch), 0=belum init
+    pub todo_cal_ym: (i64, i64), // bulan tampil kalender
+    pub todo_cal_min: bool, // kalender minimize -> rail 44 (persisten)
+    pub todo_week: bool, // Week/Month toggle
+    pub todo_adding: bool, // baris input inline Add
+    pub todo_edit: Option<usize>, // indeks global tugas diedit inline
+    pub todo_sel: Option<usize>, // tugas terpilih (tombol Edit Task)
     // Settings: toggle bool + nilai string, default extras off
     pub set: HashMap<String, bool>,
     pub val: HashMap<String, String>,
@@ -74,6 +93,7 @@ pub struct Full {
     pub settings_hwnd: isize,
     pub settings_scroll: f32,
     pub settings_drag: Option<(i32, i32, i32, i32)>,
+    pub settings_mouse: (f32, f32), // hover sidebar/titlebar Settings
     // Toast generik (cat reminder) + HUD
     pub toast_msg: Option<(String, String, u64)>,
     pub hud: Option<(String, f32, u64)>,
@@ -116,7 +136,10 @@ impl Full {
             all_open: false, dock_scroll: 0.0, mouse: (-1.0, -1.0),
             focus: "", page_scroll: 0.0, needs_draw: false,
             drag_start: (0.0, 0.0, 0.0, false),
-            shelf: Vec::new(), clip: Vec::new(), clip_search: String::new(),
+            shelf: Vec::new(), shelf_scroll: 0.0, shelf_confirm: false,
+            shelf_drag_over: false, shelf_success_at: 0, shelf_new_at: 0,
+            shelf_new_count: 0, shelf_ghosts: Vec::new(), shelf_clear_at: None,
+            clip: Vec::new(), clip_search: String::new(),
             last_clip: String::new(),
             notes: vec![String::new()], note_idx: 0,
             timer_total: 300.0, timer_left: 300.0, timer_running: false,
@@ -131,15 +154,19 @@ impl Full {
             ai_provider: 0, ai_model: DEFAULT_MODELS[0].into(),
             ai_key: String::new(), ai_input: String::new(),
             ai_msgs: Vec::new(), ai_busy: false, ai_chat: false,
+            ai_key_open: false, ai_attach: None, ai_copied_until: 0,
+            ai_tr_pending: false,
             ai_rx, ai_tx,
             tr_from: 0, tr_to: 1, tr_in: String::new(), tr_out: String::new(),
             tr_busy: false, tr_rx, tr_tx,
             ocr_text: String::new(),
             ocr_status: "Text is read on this PC with your AI key.".into(),
-            todo_input: String::new(),
+            todo_input: String::new(), todo_selected: 0, todo_cal_ym: (0, 0),
+            todo_cal_min: false, todo_week: false, todo_adding: false,
+            todo_edit: None, todo_sel: None,
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
-            settings_drag: None,
+            settings_drag: None, settings_mouse: (-1.0, -1.0),
             toast_msg: None, hud: None, last_vol: -1.0, caps: false,
             clip_poll_at: 0, backup_done_day: String::new(),
             ocr_pending: false, reminder_at: 0, prev_pomo_focus: true,
@@ -206,6 +233,8 @@ impl Full {
                 }
             }
         }
+        f.todo_cal_min = f.on("todoCalMin");
+        f.shelf.truncate(30);
         f
     }
 
@@ -436,10 +465,14 @@ impl State {
     }
     pub fn input_box(&self, value: &str, placeholder: &str, field: &str,
                      x: f32, y: f32, w: f32, h: f32, a: f32) {
+        self.input_box_r(value, placeholder, field, x, y, w, h, 12.0, a);
+    }
+    pub fn input_box_r(&self, value: &str, placeholder: &str, field: &str,
+                     x: f32, y: f32, w: f32, h: f32, radius: f32, a: f32) {
         let focused = self.full.focus == field;
-        self.rrect(x, y, w, h, 12.0, color(0.11, 0.11, 0.12, a));
+        self.rrect(x, y, w, h, radius, color(0.11, 0.11, 0.12, a));
         if focused {
-            self.rrect(x, y, w, h, 12.0, color(1.0, 1.0, 1.0, a * 0.06));
+            self.rrect(x, y, w, h, radius, color(1.0, 1.0, 1.0, a * 0.06));
         }
         let shown = if value.is_empty() { placeholder } else { value };
         let c = if value.is_empty() { GREY } else { (1.0, 1.0, 1.0) };
@@ -889,117 +922,474 @@ impl State {
         self.txt_c("💧 %", cx - 50.0, cy + 12.0, 100.0, 12.0, false, GREY, a);
     }
 
+    /* Geometri Shelf satu sumber draw+klik. Normal preview:
+       kotak dashed (39,68,416,112) r18 selalu ada; full 680:
+       margin 39, kotak melebar + lebih tinggi. */
+    fn shelf_geom(&self, x: f32, w: f32) -> (f32, f32, f32, f32) {
+        if self.page_full {
+            (x + 39.0, 68.0, w - 78.0, (self.h - 72.0 - 68.0).max(112.0))
+        } else {
+            (x + 39.0, 68.0, 416.0f32.min(w - 78.0), 112.0)
+        }
+    }
+    fn dashed_rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32,
+                    c: D2D1_COLOR_F, sw: f32) {
+        // Dash sepanjang tepi lurus + busur sudut (segmen kecil).
+        let dash = 7.0;
+        let gap = 5.0;
+        let mut fx = x + r;
+        while fx < x + w - r {
+            let e = (fx + dash).min(x + w - r);
+            self.line(fx, y, e, y, sw, c);
+            self.line(fx, y + h, e, y + h, sw, c);
+            fx += dash + gap;
+        }
+        let mut fy = y + r;
+        while fy < y + h - r {
+            let e = (fy + dash).min(y + h - r);
+            self.line(x, fy, x, e, sw, c);
+            self.line(x + w, fy, x + w, e, sw, c);
+            fy += dash + gap;
+        }
+        for (cx, cy, a0) in [(x + r, y + r, std::f32::consts::PI),
+                             (x + w - r, y + r, -std::f32::consts::FRAC_PI_2),
+                             (x + w - r, y + h - r, 0.0),
+                             (x + r, y + h - r, std::f32::consts::FRAC_PI_2)] {
+            for i in 0..4 {
+                if i % 2 == 1 { continue; }
+                let t0 = a0 + i as f32 * std::f32::consts::FRAC_PI_2 / 4.0;
+                let t1 = a0 + (i + 1) as f32 * std::f32::consts::FRAC_PI_2 / 4.0;
+                self.line(cx + r * t0.cos(), cy + r * t0.sin(),
+                          cx + r * t1.cos(), cy + r * t1.sin(), sw, c);
+            }
+        }
+    }
+    fn shelf_trash(&self, cx: f32, cy: f32, c: D2D1_COLOR_F) {
+        self.line(cx - 7.0, cy - 4.0, cx + 7.0, cy - 4.0, 1.9, c);
+        self.line(cx - 3.0, cy - 4.0, cx - 3.0, cy - 7.0, 1.9, c);
+        self.line(cx + 3.0, cy - 4.0, cx + 3.0, cy - 7.0, 1.9, c);
+        self.line(cx - 3.0, cy - 7.0, cx + 3.0, cy - 7.0, 1.9, c);
+        self.line(cx - 5.5, cy - 4.0, cx - 4.5, cy + 8.0, 1.9, c);
+        self.line(cx + 5.5, cy - 4.0, cx + 4.5, cy + 8.0, 1.9, c);
+        self.line(cx - 4.5, cy + 8.0, cx + 4.5, cy + 8.0, 1.9, c);
+        self.line(cx - 2.0, cy - 1.0, cx - 2.0, cy + 5.0, 1.6, c);
+        self.line(cx + 2.0, cy - 1.0, cx + 2.0, cy + 5.0, 1.6, c);
+    }
+    fn shelf_row(&self, path: &str, rx: f32, ry: f32, rw: f32, a: f32,
+                 first: bool) {
+        // Baris h30 di dalam kotak: ikon ekstensi + nama ellipsis
+        // + copy + X. Baris pertama kontrolnya geser kiri trash.
+        let (mx, my) = self.full.mouse;
+        let hover = mx >= rx && mx <= rx + rw && my >= ry && my <= ry + 30.0;
+        if hover {
+            self.rrect(rx, ry, rw, 30.0, 10.0, color(1.0, 1.0, 1.0, a * 0.06));
+        }
+        let name = std::path::Path::new(path).file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        let ext = std::path::Path::new(path).extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_else(|| "FILE".into());
+        self.rrect(rx + 2.0, ry + 4.0, 34.0, 22.0, 7.0,
+                   color(1.0, 0.62, 0.04, a * 0.20));
+        self.txt_c(&truncate(&ext, 4), rx + 2.0, ry + 8.0, 34.0, 9.5, true,
+                   (1.0, 0.76, 0.20), a);
+        let ctrl = if first { 112.0 } else { 76.0 };
+        let name_w = (rw - 46.0 - ctrl).max(40.0);
+        let mut shown = name.clone();
+        while self.measure_text(&shown, 13.5, false) > name_w
+            && shown.chars().count() > 4 {
+            shown = shown.chars().take(shown.chars().count() - 2)
+                .collect::<String>() + "…";
+        }
+        self.txt(&shown, rx + 44.0, ry + 6.0, name_w, 13.5, false,
+                 (1.0, 1.0, 1.0), a);
+        let copy_x = rx + rw - ctrl + 6.0;
+        self.txt_c("⧉", copy_x, ry + 5.0, 28.0, 14.0, false,
+                   (0.65, 0.65, 0.67), a);
+        self.txt_c("×", copy_x + 30.0, ry + 4.0, 28.0, 16.0, false,
+                   (0.65, 0.65, 0.67), a);
+    }
     fn draw_shelf(&mut self, x: f32, w: f32, a: f32, slide: f32) {
-        let top = 52.0;
-        let bottom = self.content_bottom();
-        if self.full.shelf.is_empty() {
-            // Drop zone dashed
-            let (dx, dy, dw, dh) = (x + 39.0 + slide, top + 8.0, w - 78.0, 112.0);
-            for i in 0..24 {
-                let fx = dx + i as f32 * dw / 24.0;
-                self.line(fx, dy, fx + dw / 48.0, dy, 1.6, color(1.0, 1.0, 1.0, a * 0.35));
-                self.line(fx, dy + dh, fx + dw / 48.0, dy + dh, 1.6,
-                          color(1.0, 1.0, 1.0, a * 0.35));
-            }
-            for i in 0..8 {
-                let fy = dy + i as f32 * dh / 8.0;
-                self.line(dx, fy, dx, fy + dh / 16.0, 1.6, color(1.0, 1.0, 1.0, a * 0.35));
-                self.line(dx + dw, fy, dx + dw, fy + dh / 16.0, 1.6,
-                          color(1.0, 1.0, 1.0, a * 0.35));
-            }
-            self.dock_icon(3, x + w / 2.0 + slide, dy + 42.0, page_color(3, a));
-            self.txt_c("Drop files here", x + slide, dy + 58.0, w, 15.0, true,
-                       (1.0, 1.0, 1.0), a);
+        let (mut dx, mut dy, mut dw, mut dh) = self.shelf_geom(x + slide, w);
+        let now = now_tick();
+        let drag_over = self.full.shelf_drag_over;
+        if drag_over {
+            // Preview drag-over: scale 1.035, bg kuning .08, glow.
+            let (cx, cy) = (dx + dw / 2.0, dy + dh / 2.0);
+            dw *= 1.035; dh *= 1.035;
+            dx = cx - dw / 2.0; dy = cy - dh / 2.0;
+            self.rrect(dx - 3.0, dy - 3.0, dw + 6.0, dh + 6.0, 21.0,
+                       color(1.0, 0.76, 0.20, a * 0.25));
+            self.rrect(dx, dy, dw, dh, 18.0, color(1.0, 0.76, 0.20, a * 0.08));
+        }
+        // Pulse hijau sukses drop (0.8 dtk).
+        let pulse = if self.full.shelf_success_at > 0 {
+            let el = now.saturating_sub(self.full.shelf_success_at) as f32;
+            if el < 800.0 { 1.0 - el / 800.0 } else { 0.0 }
+        } else { 0.0 };
+        if pulse > 0.0 {
+            let grow = (1.0 - pulse) * 6.0;
+            self.rrect_stroke(dx - grow, dy - grow, dw + grow * 2.0,
+                              dh + grow * 2.0, 18.0 + grow,
+                              color(0.19, 0.82, 0.35, a * 0.55 * pulse), 2.0);
+        }
+        let border = if drag_over {
+            color(1.0, 0.76, 0.20, a) // #ffc233
+        } else if pulse > 0.0 {
+            color(0.19, 0.82, 0.35, a * (0.35 + 0.65 * pulse))
+        } else {
+            color(1.0, 1.0, 1.0, a * 0.35)
+        };
+        self.dashed_rrect(dx, dy, dw, dh, 18.0, border, 1.6);
+        let clearing = self.full.shelf_clear_at;
+        if self.full.shelf.is_empty() && clearing.is_none() {
+            // Kosong: ikon ⬇ (bob saat drag-over) + teks preview.
+            let bob = if drag_over {
+                ((now % 700) as f32 / 700.0 * std::f32::consts::TAU).sin() * 4.0
+            } else { 0.0 };
+            self.txt_c("⬇", dx, dy + dh / 2.0 - 42.0 + bob, dw, 26.0, true,
+                       (1.0, 0.76, 0.20), a);
+            self.txt_c("Drop files here", dx, dy + dh / 2.0 - 10.0, dw, 15.0,
+                       true, (1.0, 1.0, 1.0), a);
             self.txt_c("Drag out anytime · click to open or copy",
-                       x + slide, dy + 80.0, w, 12.0, false, GREY, a);
-            return;
-        }
-        self.txt(&format!("{} item{}", self.full.shelf.len(),
-                          if self.full.shelf.len() == 1 { "" } else { "s" }),
-                 x + 40.0 + slide, top, 160.0, 13.0, false, GREY, a);
-        self.btn("Clear all", x + w - 130.0, top - 4.0, 90.0, 28.0,
-                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        let list_top = top + 34.0;
-        unsafe {
-            self.rt.PushAxisAlignedClip(
-                &rect(x + 26.0, list_top, w - 52.0, bottom - list_top),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        }
-        let mut cy = list_top - self.full.page_scroll;
-        for path in self.full.shelf.clone() {
-            if cy + 44.0 >= list_top && cy <= bottom {
-                self.rrect(x + 40.0 + slide, cy, w - 80.0, 40.0, 14.0,
-                           color(1.0, 1.0, 1.0, a * 0.055));
-                let name = std::path::Path::new(&path).file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.clone());
-                self.txt(&truncate(&name, 44), x + 58.0 + slide, cy + 6.0, w - 150.0,
-                         13.5, true, (1.0, 1.0, 1.0), a);
-                self.txt(&truncate(&path, 58), x + 58.0 + slide, cy + 23.0, w - 150.0,
-                         11.0, false, GREY, a);
-                self.txt_c("×", x + w - 78.0, cy + 8.0, 26.0, 17.0, false,
-                           (0.7, 0.7, 0.72), a);
+                       dx, dy + dh / 2.0 + 12.0, dw, 12.0, false, GREY, a);
+        } else {
+            // Daftar DI DALAM kotak, scroll, baris h30.
+            let list_top = dy + 8.0;
+            let list_bottom = dy + dh - 8.0;
+            let total = self.full.shelf.len() as f32 * 30.0;
+            let max_scroll = (total - (list_bottom - list_top)).max(0.0);
+            self.full.shelf_scroll = self.full.shelf_scroll.clamp(0.0, max_scroll);
+            let scroll = self.full.shelf_scroll;
+            unsafe {
+                self.rt.PushAxisAlignedClip(
+                    &rect(dx + 6.0, list_top, dw - 12.0, list_bottom - list_top),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
-            cy += 46.0;
+            let trash_c = (dx + dw - 23.0, dy + 23.0);
+            for (i, path) in self.full.shelf.clone().iter().enumerate() {
+                let ry = list_top + i as f32 * 30.0 - scroll;
+                if ry + 30.0 < list_top || ry > list_bottom {
+                    continue;
+                }
+                // Vacuum clear-all: berurutan lurus ke trash.
+                if let Some(start) = clearing {
+                    let el = now.saturating_sub(start) as f32
+                        - i as f32 * 60.0;
+                    if el > 0.0 {
+                        let f = (el / 320.0).clamp(0.0, 1.0);
+                        let e = f * f;
+                        let rx = dx + 14.0 + (trash_c.0 - 20.0 - (dx + 14.0)) * e;
+                        let gy = ry + (trash_c.1 - 15.0 - ry) * e;
+                        self.shelf_row(path, rx, gy, (dw - 28.0) * (1.0 - e * 0.85),
+                                       a * (1.0 - f), i == 0);
+                        continue;
+                    }
+                }
+                // Drop-in baris baru: stagger 70ms, turun+fade.
+                let mut off = 0.0f32;
+                let mut alpha = a;
+                if i < self.full.shelf_new_count && self.full.shelf_new_at > 0 {
+                    let el = now.saturating_sub(self.full.shelf_new_at) as f32
+                        - i as f32 * 70.0;
+                    if el < 0.0 {
+                        continue;
+                    } else if el < 550.0 {
+                        let f = el / 550.0;
+                        off = -14.0 * (1.0 - f);
+                        alpha = a * f;
+                    }
+                }
+                self.shelf_row(path, dx + 14.0, ry + off, dw - 28.0, alpha, i == 0);
+            }
+            unsafe { self.rt.PopAxisAlignedClip(); }
+            // Trash 30x30 pojok kanan atas dalam kotak.
+            let (mx, my) = self.full.mouse;
+            let thov = mx >= dx + dw - 38.0 && mx <= dx + dw - 8.0
+                && my >= dy + 8.0 && my <= dy + 38.0;
+            self.rrect(dx + dw - 38.0, dy + 8.0, 30.0, 30.0, 10.0,
+                       color(1.0, 1.0, 1.0, a * if thov { 0.16 } else { 0.08 }));
+            self.shelf_trash(trash_c.0, trash_c.1,
+                             color(0.82, 0.82, 0.84, a));
         }
-        unsafe { self.rt.PopAxisAlignedClip(); }
+        // Ghost vacuum hapus satu baris: lurus ke trash, tanpa muter.
+        let trash_c = (dx + dw - 23.0, dy + 23.0);
+        for (path, start, from_y) in self.full.shelf_ghosts.clone() {
+            let el = now.saturating_sub(start) as f32;
+            let f = (el / 320.0).clamp(0.0, 1.0);
+            let e = f * f;
+            let rx = dx + 14.0 + (trash_c.0 - 20.0 - (dx + 14.0)) * e;
+            let gy = from_y + (trash_c.1 - 15.0 - from_y) * e;
+            self.shelf_row(&path, rx, gy, (dw - 28.0) * (1.0 - e * 0.85),
+                           a * (1.0 - f), false);
+        }
+        // Konfirmasi Clear/Cancel di dalam kotak.
+        if self.full.shelf_confirm {
+            let cw = 340.0f32.min(dw - 32.0);
+            let cx0 = dx + (dw - cw) / 2.0;
+            let cy0 = dy + dh / 2.0 - 26.0;
+            self.rrect(cx0, cy0, cw, 52.0, 16.0, color(0.13, 0.13, 0.15, a * 0.98));
+            self.txt("Clear all files from Shelf?", cx0 + 16.0, cy0 + 16.0,
+                     cw - 170.0, 13.5, true, (1.0, 1.0, 1.0), a);
+            self.btn("Clear", cx0 + cw - 152.0, cy0 + 11.0, 68.0, 30.0,
+                     (1.0, 0.27, 0.23), (1.0, 1.0, 1.0), a);
+            self.btn("Cancel", cx0 + cw - 76.0, cy0 + 11.0, 68.0, 30.0,
+                     (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
+        }
     }
 
+    /* Geometri Todo 3 kolom preview satu sumber draw+klik.
+       Normal 840: kiri x34 w232, panel tengah 244, kalender
+       kanan 252 tanpa kartu; minimize -> rail 44, panel ~452.
+       Full 680: kolom dikompres proporsional. */
+    fn todo_geom(&self, x: f32, w: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+        // (left_x,left_w,mid_x,mid_w,cal_x,cal_w,top,bottom)
+        let top = 56.0;
+        let bottom = (self.h - 72.0).max(top + 120.0);
+        if w >= 800.0 {
+            let mid_w = if self.full.todo_cal_min { 452.0 } else { 244.0 };
+            let cal_w = if self.full.todo_cal_min { 44.0 } else { 252.0 };
+            (x + 34.0, 232.0, x + 284.0, mid_w,
+             x + w - 34.0 - cal_w, cal_w, top, bottom)
+        } else {
+            let cal_w = if self.full.todo_cal_min { 44.0 } else { 214.0 };
+            let mid_x = x + 186.0;
+            let cal_x = x + w - 24.0 - cal_w;
+            (x + 24.0, 150.0, mid_x, (cal_x - 12.0 - mid_x).max(160.0),
+             cal_x, cal_w, top, bottom)
+        }
+    }
+    fn todo_ensure(&mut self) {
+        if self.full.todo_selected == 0 {
+            self.full.todo_selected = today_days();
+        }
+        if self.full.todo_cal_ym == (0, 0) {
+            let (y, m, _) = civil_from_days(self.full.todo_selected);
+            self.full.todo_cal_ym = (y, m);
+        }
+    }
     fn draw_todo(&mut self, x: f32, w: f32, a: f32, slide: f32) {
-        // Kiri: daftar + input, kanan: kalender bulan ini (preview 840)
-        let list_x = x + 40.0 + slide;
-        let cal_w = 252.0;
-        let list_w = w - 80.0 - cal_w - 22.0;
-        let done = self.todos.iter().filter(|t| t.0).count();
-        self.txt(&format!("{} of {} done", done, self.todos.len()),
-                 list_x, 50.0, 200.0, 13.0, false, GREY, a);
-        let list_top = 76.0;
-        let list_bottom = self.h - 128.0;
-        if self.todos.is_empty() {
-            self.card(list_x, list_top, list_w, 96.0, a);
-            self.txt_c("No tasks today", list_x, list_top + 28.0, list_w, 16.0,
-                       true, (1.0, 1.0, 1.0), a);
-            self.txt_c("Add one below.", list_x, list_top + 52.0, list_w, 12.5,
+        self.todo_ensure();
+        let (lx, lw, mx0, mw, cal_x, cal_w, top, bottom) =
+            self.todo_geom(x + slide, w);
+        let sel = self.full.todo_selected;
+        let today = today_days();
+        let day: Vec<usize> = self.todos.iter().enumerate()
+            .filter(|(_, t)| t.2 == sel).map(|(i, _)| i).collect();
+        let done = day.iter().filter(|&&i| self.todos[i].0).count();
+        // Kiri: count 44px done/total tanggal terpilih.
+        self.txt(&format!("{}/{}", done, day.len()), lx, top, lw - 44.0,
+                 44.0, true, (1.0, 1.0, 1.0), a);
+        // Tombol kalender lingkaran 34 + titik biru.
+        let bc = (lx + lw - 17.0, top + 22.0);
+        self.circle(bc.0, bc.1, 17.0, color(0.17, 0.17, 0.18, a), true);
+        self.dock_icon(11, bc.0, bc.1, color(1.0, 1.0, 1.0, a));
+        self.circle(bc.0 + 12.0, bc.1 - 12.0, 4.5,
+                    color(0.04, 0.52, 1.0, a), true);
+        let sub = if sel == today {
+            "Task Done Today".to_string()
+        } else {
+            let (_, m, d) = civil_from_days(sel);
+            const MON: [&str; 12] = ["January", "February", "March", "April",
+                "May", "June", "July", "August", "September", "October",
+                "November", "December"];
+            format!("Tasks {} {}", d, MON[((m - 1) as usize).min(11)])
+        };
+        self.txt(&sub, lx, top + 56.0, lw, 14.0, false, GREY, a);
+        // Pill Add Task / Edit Task.
+        let add_w = if lw > 180.0 { 108.0 } else { 76.0 };
+        self.btn(if lw > 180.0 { "⊕ Add Task" } else { "⊕ Add" },
+                 lx, top + 84.0, add_w, 32.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        let edit_on = self.full.todo_sel.is_some() || self.full.todo_edit.is_some();
+        self.btn(if lw > 180.0 { "✎ Edit Task" } else { "✎ Edit" },
+                 lx + add_w + 9.0, top + 84.0, add_w, 32.0,
+                 (0.17, 0.17, 0.18),
+                 if edit_on { (1.0, 1.0, 1.0) } else { (0.45, 0.45, 0.47) }, a);
+        // Week/Month toggle (di bawah pill, kiri).
+        let wy = top + 126.0;
+        self.rrect(lx, wy, 128.0, 28.0, 14.0, color(0.17, 0.17, 0.18, a));
+        for (i, label) in ["Week", "Month"].iter().enumerate() {
+            let on = self.full.todo_week == (i == 0);
+            if on {
+                self.rrect(lx + 3.0 + i as f32 * 62.0, wy + 3.0, 60.0, 22.0,
+                           11.0, color(0.28, 0.28, 0.30, a));
+            }
+            self.txt_c(label, lx + 3.0 + i as f32 * 62.0, wy + 7.0, 60.0,
+                       12.5, true,
+                       if on { (1.0, 1.0, 1.0) } else { (0.78, 0.78, 0.80) }, a);
+        }
+        // Panel tengah #1c1c1e r22.
+        self.rrect(mx0, top, mw, bottom - top, 22.0,
+                   color(0.110, 0.110, 0.118, a));
+        let font = if self.full.todo_cal_min { 16.5 } else { 14.5 };
+        let pad = 12.0;
+        let list_top = top + 10.0;
+        let list_bottom = bottom - 10.0;
+        // Tinggi baris: inline edit/add 46, tugas wrap+16.
+        let mut heights: Vec<f32> = Vec::new();
+        if self.full.todo_adding {
+            heights.push(46.0);
+        }
+        for &i in &day {
+            if self.full.todo_edit == Some(i) {
+                heights.push(46.0);
+            } else {
+                heights.push(self.wrap_height(&self.todos[i].1,
+                                              mw - pad * 2.0 - 62.0, font, false)
+                             + 16.0);
+            }
+        }
+        let total: f32 = heights.iter().sum();
+        let max_scroll = (total - (list_bottom - list_top)).max(0.0);
+        self.full.page_scroll = self.full.page_scroll.clamp(0.0, max_scroll);
+        let scroll = self.full.page_scroll;
+        if day.is_empty() && !self.full.todo_adding {
+            self.txt_c("☑", mx0, top + (bottom - top) / 2.0 - 34.0, mw,
+                       22.0, false, GREY, a);
+            self.txt_c("No tasks.", mx0, top + (bottom - top) / 2.0 - 4.0, mw,
+                       if self.full.todo_cal_min { 16.0 } else { 14.0 },
                        false, GREY, a);
         } else {
             unsafe {
                 self.rt.PushAxisAlignedClip(
-                    &rect(list_x, list_top, list_w, list_bottom - list_top),
+                    &rect(mx0 + 4.0, list_top, mw - 8.0, list_bottom - list_top),
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
-            let mut cy = list_top - self.full.page_scroll;
-            for (is_done, task) in self.todos.clone() {
-                if cy + 38.0 >= list_top && cy <= list_bottom {
-                    self.rrect(list_x, cy, list_w, 36.0, 13.0,
-                               color(1.0, 1.0, 1.0, a * 0.055));
-                    self.circle(list_x + 20.0, cy + 18.0, 9.0,
-                                if is_done { page_color(4, a) }
-                                else { color(0.55, 0.55, 0.58, a) }, is_done);
-                    if is_done {
-                        self.line(list_x + 16.0, cy + 18.0, list_x + 19.0, cy + 21.0,
-                                  2.0, color(0.05, 0.15, 0.08, a));
-                        self.line(list_x + 19.0, cy + 21.0, list_x + 24.0, cy + 14.0,
-                                  2.0, color(0.05, 0.15, 0.08, a));
-                    }
-                    self.txt(&truncate(&task, 52), list_x + 40.0, cy + 9.0,
-                             list_w - 84.0, 14.5, false,
-                             if is_done { (0.5, 0.5, 0.53) } else { (1.0, 1.0, 1.0) }, a);
-                    self.txt_c("×", list_x + list_w - 34.0, cy + 7.0, 26.0, 16.0,
-                               false, (0.7, 0.7, 0.72), a);
+            let (hmx, hmy) = self.full.mouse;
+            let mut cy = list_top - scroll;
+            let mut hi = 0usize;
+            if self.full.todo_adding {
+                self.rrect(mx0 + pad, cy, mw - pad * 2.0, 42.0, 12.0,
+                           color(0.19, 0.82, 0.35, a * 0.10));
+                self.input_box(&self.full.todo_input.clone(),
+                               "Type a task, press Enter…", "todo",
+                               mx0 + pad + 4.0, cy + 3.0, mw - pad * 2.0 - 8.0,
+                               36.0, a);
+                cy += heights[hi]; hi += 1;
+            }
+            for &i in &day {
+                let rh = heights[hi]; hi += 1;
+                if cy + rh < list_top || cy > list_bottom {
+                    cy += rh;
+                    continue;
                 }
-                cy += 42.0;
+                if self.full.todo_edit == Some(i) {
+                    self.rrect(mx0 + pad, cy, mw - pad * 2.0, 42.0, 12.0,
+                               color(0.19, 0.82, 0.35, a * 0.10));
+                    self.input_box(&self.full.todo_input.clone(),
+                                   "Type a task, press Enter…", "todo",
+                                   mx0 + pad + 4.0, cy + 3.0, mw - pad * 2.0 - 8.0,
+                                   36.0, a);
+                    cy += rh;
+                    continue;
+                }
+                let (is_done, task, _) = self.todos[i].clone();
+                let rx = mx0 + pad;
+                let rw = mw - pad * 2.0;
+                let hover = hmx >= rx && hmx <= rx + rw
+                    && hmy >= cy && hmy <= cy + rh;
+                if is_done {
+                    // Done: bg hijau alpha preview.
+                    self.rrect(rx, cy, rw, rh - 4.0, 12.0,
+                               color(0.19, 0.82, 0.35, a * 0.16));
+                } else if hover || self.full.todo_sel == Some(i) {
+                    self.rrect(rx, cy, rw, rh - 4.0, 12.0,
+                               color(1.0, 1.0, 1.0, a * 0.06));
+                }
+                // Check biru preview.
+                let check_r = if self.full.todo_cal_min { 12.0 } else { 10.5 };
+                let ccx = rx + 10.0 + check_r;
+                let ccy = cy + rh / 2.0 - 2.0;
+                if is_done {
+                    self.circle(ccx, ccy, check_r, color(0.04, 0.52, 1.0, a), true);
+                    self.line(ccx - 5.0, ccy, ccx - 1.5, ccy + 4.0, 2.2,
+                              color(1.0, 1.0, 1.0, a));
+                    self.line(ccx - 1.5, ccy + 4.0, ccx + 6.0, ccy - 5.0, 2.2,
+                              color(1.0, 1.0, 1.0, a));
+                } else {
+                    self.circle(ccx, ccy, check_r,
+                                color(0.56, 0.56, 0.58, a), false);
+                }
+                self.text_wrap(&task, rx + 16.0 + check_r * 2.0, cy + 8.0,
+                               rw - 62.0, font, false,
+                               color(1.0, 1.0, 1.0, a));
+                if hover {
+                    self.txt_c("×", rx + rw - 34.0, cy + rh / 2.0 - 12.0,
+                               28.0, 17.0, false, (0.78, 0.78, 0.80), a);
+                }
+                cy += rh;
             }
             unsafe { self.rt.PopAxisAlignedClip(); }
         }
-        // Input tambah tugas
-        let iy = self.h - 118.0;
-        self.input_box(&self.full.todo_input.clone(), "Add a task…", "todo",
-                       list_x, iy, list_w - 52.0, 40.0, a);
-        self.btn("+", list_x + list_w - 42.0, iy, 42.0, 40.0,
-                 (0.78, 0.64, 0.29), (0.10, 0.08, 0.03), a);
-        // Kalender mini
-        let cal_x = x + w - 40.0 - cal_w + slide;
-        self.draw_month(cal_x, 52.0, cal_w, a);
+        // Kalender kanan / rail minimize.
+        if self.full.todo_cal_min {
+            self.rrect(cal_x, top, cal_w, bottom - top, 14.0,
+                       color(0.17, 0.17, 0.18, a));
+            self.dock_icon(11, cal_x + cal_w / 2.0, top + 24.0,
+                           color(0.78, 0.78, 0.80, a));
+            // Label Calendar vertikal.
+            for (i, ch) in "Calendar".chars().enumerate() {
+                self.txt_c(&ch.to_string(), cal_x, top + 44.0 + i as f32 * 15.0,
+                           cal_w, 11.5, false, (0.78, 0.78, 0.80), a);
+            }
+        } else {
+            self.line(cal_x - 11.0, top, cal_x - 11.0, bottom, 1.0,
+                      color(1.0, 1.0, 1.0, a * 0.12));
+            let (cy_y, cy_m) = self.full.todo_cal_ym;
+            const MONTHS: [&str; 12] = ["January", "February", "March",
+                "April", "May", "June", "July", "August", "September",
+                "October", "November", "December"];
+            self.txt(&format!("{} {}", MONTHS[((cy_m - 1) as usize).min(11)], cy_y),
+                     cal_x, top, cal_w - 84.0, 16.0, true, (1.0, 1.0, 1.0), a);
+            for (i, g) in ["–", "‹", "›"].iter().enumerate() {
+                self.txt_c(g, cal_x + cal_w - 84.0 + i as f32 * 28.0, top - 2.0,
+                           28.0, 19.0, false, (0.78, 0.78, 0.80), a);
+            }
+            let cell = cal_w / 7.0;
+            for (i, d) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                .iter().enumerate() {
+                self.txt_c(d, cal_x + i as f32 * cell, top + 28.0, cell,
+                           11.0, false, GREY, a);
+            }
+            let first = days_from_civil(cy_y, cy_m, 1);
+            let grid_start = if self.full.todo_week {
+                sel - (sel + 3).rem_euclid(7)
+            } else {
+                first - (first + 3).rem_euclid(7)
+            };
+            let rows = if self.full.todo_week { 1 } else { 6 };
+            let row_h = if self.full.todo_week { 34.0 } else { 25.0 };
+            for n in 0..rows * 7 {
+                let date = grid_start + n as i64;
+                let (_, dm, dd) = civil_from_days(date);
+                let cx = cal_x + (n % 7) as f32 * cell + cell / 2.0;
+                let cyy = top + 52.0 + (n / 7) as f32 * row_h + row_h / 2.0;
+                let is_today = date == today;
+                let is_sel = date == sel;
+                if is_today {
+                    self.circle(cx, cyy, 12.5, color(0.188, 0.820, 0.345, a), true);
+                } else if is_sel {
+                    self.circle(cx, cyy, 12.5, color(0.17, 0.17, 0.18, a), true);
+                    self.circle(cx, cyy, 12.5, color(0.188, 0.820, 0.345, a), false);
+                }
+                let tc = if is_today {
+                    (1.0, 1.0, 1.0)
+                } else if dm != cy_m && !self.full.todo_week {
+                    (0.28, 0.28, 0.29)
+                } else {
+                    (0.90, 0.90, 0.92)
+                };
+                self.txt_c(&dd.to_string(), cx - cell / 2.0, cyy - 8.0, cell,
+                           13.0, is_today, tc, a);
+                if self.todos.iter().any(|t| t.2 == date) {
+                    self.circle(cx, cyy + 10.0, 2.0,
+                                if is_today { color(1.0, 1.0, 1.0, a) }
+                                else { color(1.0, 0.84, 0.04, a) }, true);
+                }
+            }
+        }
     }
 
     pub fn draw_month(&self, x: f32, y: f32, w: f32, a: f32) {
@@ -1056,17 +1446,17 @@ impl State {
             }
             self.txt_c(&dd.to_string(), cx - cell / 2.0, y + 64.0, cell, 13.0,
                        is_today, (1.0, 1.0, 1.0), a);
-            if dots && is_today && self.todos.iter().any(|t| !t.0) {
+            if dots && is_today && self.todos.iter().any(|t| !t.0 && t.2 == today) {
                 self.circle(cx, y + 92.0, 2.5, color(0.19, 0.82, 0.35, a), true);
             }
         }
-        let open: Vec<&String> = self.todos.iter().filter(|t| !t.0).map(|t| &t.1).collect();
+        let open: Vec<&String> = self.todos.iter().filter(|t| !t.0 && t.2 == today).map(|t| &t.1).collect();
         self.line(x + 16.0, y + h - 52.0, x + w - 16.0, y + h - 52.0, 1.0,
                   color(1.0, 1.0, 1.0, a * 0.10));
         self.txt(&format!("{} task{} today", open.len(),
                           if open.len() == 1 { "" } else { "s" }),
                  x + 16.0, y + h - 44.0, w - 32.0, 13.5, true, (1.0, 1.0, 1.0), a);
-        let next = if self.todos.is_empty() {
+        let next = if !self.todos.iter().any(|t| t.2 == today) {
             "No tasks today.".to_string()
         } else if let Some(t) = open.last() {
             format!("Next: {}", truncate(t, 34))
@@ -1414,11 +1804,62 @@ pub fn weather_label(code: i32) -> (&'static str, &'static str) {
 }
 
 impl State {
+    /* Geometri Ask AI chat satu sumber draw+klik (680x364,
+       tanpa header generik/dock): head 16..52, bar provider/
+       model/Key/Clear r9, chat, tray lampiran, form, footer. */
+    fn ai_geom(&self, x: f32, w: f32) -> [(f32, f32, f32, f32); 14] {
+        let pad = 34.0;
+        let form_y = self.h - 88.0;
+        // 0 back,1 expand-head,2 translate-head,3 search-head,
+        // 4 provider,5 model,6 key-btn,7 clear,8 attach,
+        // 9 input,10 translate,11 search,12 expand,13 send
+        let head_a = x + w - pad - 36.0 * 3.0 - 16.0;
+        let form_icons = x + w - pad - 36.0 * 4.0 - 24.0;
+        [
+            (x + pad, 16.0, 36.0, 36.0),
+            (head_a, 16.0, 36.0, 36.0),
+            (head_a + 44.0, 16.0, 36.0, 36.0),
+            (head_a + 88.0, 16.0, 36.0, 36.0),
+            (x + pad, 70.0, 110.0, 30.0),
+            (x + pad + 116.0, 70.0, 196.0, 30.0),
+            (x + pad + 318.0, 70.0, 62.0, 30.0),
+            (x + pad + 386.0, 70.0, 72.0, 30.0),
+            (x + pad, form_y, 36.0, 36.0),
+            (x + pad + 44.0, form_y - 2.0, form_icons - (x + pad + 44.0) - 8.0, 40.0),
+            (form_icons, form_y, 36.0, 36.0),
+            (form_icons + 44.0, form_y, 36.0, 36.0),
+            (form_icons + 88.0, form_y, 36.0, 36.0),
+            (form_icons + 132.0, form_y, 36.0, 36.0),
+        ]
+    }
+    fn ai_icon_btn(&self, label: &str, r: (f32, f32, f32, f32), a: f32) {
+        self.circle(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, r.2 / 2.0,
+                    color(0.17, 0.17, 0.18, a), true);
+        self.txt_c(label, r.0, r.1 + r.3 / 2.0 - 9.0, r.2, 13.0, true,
+                   (1.0, 1.0, 1.0), a);
+    }
+    fn ai_expand_icon(&self, r: (f32, f32, f32, f32), a: f32) {
+        self.circle(r.0 + 18.0, r.1 + 18.0, 18.0,
+                    color(0.17, 0.17, 0.18, a), true);
+        let c = color(1.0, 1.0, 1.0, a);
+        for (sx, sy) in [(1.0f32, -1.0f32), (-1.0, 1.0)] {
+            let (px2, py2) = (r.0 + 18.0 + sx * 6.0, r.1 + 18.0 + sy * 6.0);
+            self.line(px2 - sx * 5.0, py2, px2, py2, 2.0, c);
+            self.line(px2, py2, px2, py2 - sy * 5.0, 2.0, c);
+            self.line(r.0 + 18.0 + sx * 1.5, r.1 + 18.0 + sy * 1.5, px2, py2, 2.0, c);
+        }
+    }
+    fn ai_search_icon(&self, r: (f32, f32, f32, f32), a: f32) {
+        self.circle(r.0 + 18.0, r.1 + 18.0, 18.0,
+                    color(0.17, 0.17, 0.18, a), true);
+        let c = color(1.0, 1.0, 1.0, a);
+        self.circle(r.0 + 16.0, r.1 + 16.0, 6.0, c, false);
+        self.line(r.0 + 20.5, r.1 + 20.5, r.0 + 25.0, r.1 + 25.0, 2.2, c);
+    }
     fn draw_ai(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         if !self.full.ai_chat {
-            // Pill mode 720x78 sama preview: back ‹ + kucing +
-            // attach + input + expand + kirim. (Sebelumnya back
-            // dan expand tidak digambar sama sekali.)
+            // Pill mode 720x78: back + kucing + attach + input +
+            // translate/search/expand + kirim.
             let bc = color(0.78, 0.78, 0.80, a);
             self.line(x + 35.0 + slide, 31.0, x + 27.0 + slide, 39.0, 2.4, bc);
             self.line(x + 27.0 + slide, 39.0, x + 35.0 + slide, 47.0, 2.4, bc);
@@ -1426,103 +1867,180 @@ impl State {
             self.txt_c("📎", x + 94.0 + slide, 30.0, 30.0, 15.0, false,
                        (0.78, 0.78, 0.80), a);
             self.input_box(&self.full.ai_input.clone(), "Ask AI anything…", "ai",
-                           x + 130.0 + slide, 19.0, w - 258.0, 40.0, a);
-            // Tombol expand: lingkaran + panah dua sudut keluar.
-            let (ex, ey) = (x + w - 88.0, 39.0);
-            self.circle(ex, ey, 17.0, color(1.0, 1.0, 1.0, a * 0.08), true);
-            self.circle(ex, ey, 17.0, color(1.0, 1.0, 1.0, a * 0.16), false);
-            let ec = color(0.82, 0.82, 0.84, a);
-            for (sx, sy) in [(1.0f32, -1.0f32), (-1.0, 1.0)] {
-                let (px2, py2) = (ex + sx * 6.0, ey + sy * 6.0);
-                self.line(px2 - sx * 4.5, py2, px2, py2, 2.0, ec);
-                self.line(px2, py2, px2, py2 - sy * 4.5, 2.0, ec);
-                self.line(ex + sx * 1.5, ey + sy * 1.5, px2, py2, 2.0, ec);
-            }
-            self.circle(x + w - 42.0, 39.0, 19.0, color(0.36, 0.36, 0.84, a), true);
-            self.txt_c("↑", x + w - 61.0, 28.0, 38.0, 17.0, true, (1.0, 1.0, 1.0), a);
+                           x + 130.0 + slide, 19.0, w - 330.0, 40.0, a);
+            self.ai_icon_btn("文A", (x + w - 196.0, 21.0, 36.0, 36.0), a);
+            self.ai_search_icon((x + w - 152.0, 21.0, 36.0, 36.0), a);
+            self.ai_expand_icon((x + w - 108.0, 21.0, 36.0, 36.0), a);
+            let send_a = if self.full.ai_busy { a * 0.45 } else { a };
+            self.circle(x + w - 42.0, 39.0, 19.0,
+                        color(0.36, 0.36, 0.84, send_a), true);
+            self.txt_c("↑", x + w - 61.0, 28.0, 38.0, 17.0, true,
+                       (1.0, 1.0, 1.0), send_a);
             return;
         }
-        // Chat mode 680x364
-        let pad = 40.0;
-        // Back ‹ (preview ai-chat-head) di kiri baris provider.
-        self.circle(x + 24.0 + slide, 63.0, 17.0,
-                    color(1.0, 1.0, 1.0, a * 0.08), true);
-        let bc = color(0.90, 0.90, 0.92, a);
-        self.line(x + 28.0 + slide, 56.0, x + 21.0 + slide, 63.0, 2.4, bc);
-        self.line(x + 21.0 + slide, 63.0, x + 28.0 + slide, 70.0, 2.4, bc);
-        // Provider + model + key ringkas di atas
-        self.btn(PROVIDERS[self.full.ai_provider], x + pad + 44.0 + slide, 48.0, 104.0, 30.0,
-                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.input_box(&self.full.ai_model.clone(), "Model", "ai_model",
-                       x + pad + 156.0 + slide, 48.0, 190.0, 30.0, a);
-        let key_shown = if self.full.focus == "ai_key" {
-            self.full.ai_key.clone()
-        } else if self.full.ai_key.is_empty() {
-            String::new()
-        } else {
-            "••••••••".into()
-        };
-        self.input_box(&key_shown, "API key (stored on this PC)", "ai_key",
-                       x + pad + 354.0 + slide, 48.0, w - pad * 2.0 - 354.0, 30.0, a);
-        // Pesan
-        let list_top = 88.0;
-        let list_bottom = self.h - 128.0;
-        if self.full.ai_msgs.is_empty() {
-            self.cat(x + w / 2.0 + slide, list_top + 44.0, 1.6, a);
-            self.txt_c("Ask anything. Your key stays on this PC.",
-                       x + slide, list_top + 76.0, w, 13.0, false, GREY, a);
-            if self.full.ai_key.is_empty() && self.full.ai_provider != 3 {
-                self.txt_c("Add an API key above to start.",
-                           x + slide, list_top + 96.0, w, 12.5, false, GREY, a);
-            }
-        } else {
+        // Chat chrome preview.
+        let g = self.ai_geom(x + slide, w);
+        let pad = 34.0;
+        // Header khusus: back + kucing + Ask AI anything + aksi.
+        self.circle(g[0].0 + 18.0, g[0].1 + 18.0, 18.0,
+                    color(0.17, 0.17, 0.18, a), true);
+        let bc = color(1.0, 1.0, 1.0, a);
+        self.line(g[0].0 + 22.0, g[0].1 + 11.0, g[0].0 + 15.0, g[0].1 + 18.0, 2.4, bc);
+        self.line(g[0].0 + 15.0, g[0].1 + 18.0, g[0].0 + 22.0, g[0].1 + 25.0, 2.4, bc);
+        self.cat(x + pad + 62.0 + slide, 34.0, 1.05, a);
+        self.txt("Ask AI anything", x + pad + 88.0 + slide, 24.0, 200.0,
+                 16.0, false, GREY, a);
+        self.ai_expand_icon(g[1], a);
+        self.ai_icon_btn("文A", g[2], a);
+        self.ai_search_icon(g[3], a);
+        self.line(x + pad + slide, 62.0, x + w - pad + slide, 62.0, 1.0,
+                  color(1.0, 1.0, 1.0, a * 0.10));
+        // Bar provider/model/Key/Clear r9.
+        for (i, label) in [(4usize, PROVIDERS[self.full.ai_provider]),
+                           (6, "Key"), (7, "Clear")] {
+            let r = g[i];
+            self.rrect(r.0, r.1, r.2, r.3, 9.0, color(0.12, 0.12, 0.13, a));
+            self.rrect_stroke(r.0, r.1, r.2, r.3, 9.0,
+                              color(1.0, 1.0, 1.0, a * 0.12), 1.0);
+            self.txt_c(label, r.0, r.1 + 7.0, r.2, 12.5, false,
+                       (1.0, 1.0, 1.0), a);
+        }
+        self.input_box_r(&self.full.ai_model.clone(), "Model", "ai_model",
+                         g[5].0, g[5].1, g[5].2, g[5].3, 9.0, a);
+        // Baris key tersembunyi + catatan.
+        let mut list_top = 110.0;
+        if self.full.ai_key_open {
+            let key_shown = if self.full.focus == "ai_key" {
+                self.full.ai_key.clone()
+            } else if self.full.ai_key.is_empty() {
+                String::new()
+            } else {
+                "••••••••".into()
+            };
+            self.input_box_r(&key_shown, "Paste your API key", "ai_key",
+                             x + pad + slide, 106.0, 300.0, 32.0, 9.0, a);
+            self.txt("Stored only on this PC. Sent only to the selected provider.",
+                     x + pad + 308.0 + slide, 114.0, w - pad * 2.0 - 308.0,
+                     11.5, false, GREY, a);
+            list_top = 146.0;
+        }
+        // Pesan; empty = kosong (preview).
+        let tray_h = if self.full.ai_attach.is_some() { 44.0 } else { 0.0 };
+        let list_bottom = self.h - 96.0 - tray_h;
+        if !self.full.ai_msgs.is_empty() || self.full.ai_busy {
             unsafe {
                 self.rt.PushAxisAlignedClip(
-                    &rect(x + pad, list_top, w - pad * 2.0, list_bottom - list_top),
+                    &rect(x + pad, list_top, w - pad * 2.0,
+                          (list_bottom - list_top).max(10.0)),
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
-            // Tinggi total untuk scroll ke bawah
+            let msg_h = |this: &Self, is_user: bool, msg: &str| -> f32 {
+                if is_user {
+                    let bw = (this.measure_text(msg, 14.5, false) + 30.0)
+                        .min((w - pad * 2.0) * 0.82);
+                    this.wrap_height(msg, bw - 30.0, 14.5, false) + 18.0
+                } else {
+                    this.wrap_height(msg, (w - pad * 2.0) * 0.96, 15.0, false) + 14.0
+                }
+            };
             let mut total = 0.0f32;
-            for (_, msg) in &self.full.ai_msgs {
-                total += self.wrap_height(msg, w - pad * 2.0 - 90.0, 14.0, false) + 22.0;
+            for (u, m) in &self.full.ai_msgs {
+                total += msg_h(self, *u, m) + 4.0;
+            }
+            if self.full.ai_busy {
+                total += 34.0;
             }
             let max_scroll = (total - (list_bottom - list_top)).max(0.0);
             self.full.page_scroll = self.full.page_scroll.clamp(0.0, max_scroll);
             let mut cy = list_top - self.full.page_scroll;
             for (is_user, msg) in self.full.ai_msgs.clone() {
-                let mh = self.wrap_height(&msg, w - pad * 2.0 - 90.0, 14.0, false) + 16.0;
+                let mh = msg_h(self, is_user, &msg);
                 if cy + mh >= list_top && cy <= list_bottom {
                     if is_user {
-                        let bw = (self.measure_text(&msg, 14.0, false) + 28.0)
-                            .min(w - pad * 2.0 - 60.0);
-                        self.rrect(x + w - pad - bw + slide, cy, bw, mh, 15.0,
-                                   color(0.36, 0.36, 0.84, a));
-                        self.text_wrap(&msg, x + w - pad - bw + 14.0 + slide, cy + 8.0,
-                                       bw - 28.0, 14.0, false, color(1.0, 1.0, 1.0, a));
+                        let bw = (self.measure_text(&msg, 14.5, false) + 30.0)
+                            .min((w - pad * 2.0) * 0.82);
+                        self.rrect(x + w - pad - bw + slide, cy, bw, mh - 4.0,
+                                   16.0, color(0.17, 0.17, 0.18, a)); // #2c2c2e
+                        self.text_wrap(&msg, x + w - pad - bw + 15.0 + slide,
+                                       cy + 9.0, bw - 30.0, 14.5, false,
+                                       color(1.0, 1.0, 1.0, a));
                     } else {
-                        self.text_wrap(&msg, x + pad + slide, cy + 4.0,
-                                       w - pad * 2.0 - 60.0, 14.0, false,
-                                       color(0.96, 0.96, 0.97, a));
+                        let is_err = msg.starts_with("Could not")
+                            || msg.starts_with("Add an API key")
+                            || msg.starts_with("Translation failed")
+                            || msg.contains("API key above");
+                        if is_err {
+                            let bw = (self.measure_text(&msg, 15.0, false) + 30.0)
+                                .min((w - pad * 2.0) * 0.96);
+                            self.rrect(x + pad + slide, cy, bw, mh - 4.0, 16.0,
+                                       color(1.0, 0.27, 0.23, a * 0.16));
+                            self.text_wrap(&msg, x + pad + 15.0 + slide, cy + 7.0,
+                                           bw - 30.0, 15.0, false,
+                                           color(1.0, 0.62, 0.59, a));
+                        } else {
+                            self.text_wrap(&msg, x + pad + 2.0 + slide, cy + 2.0,
+                                           (w - pad * 2.0) * 0.96, 15.0, false,
+                                           color(0.96, 0.96, 0.97, a));
+                        }
                     }
                 }
-                cy += mh + 6.0;
+                cy += mh + 4.0;
             }
             if self.full.ai_busy {
-                self.txt("Thinking…", x + pad + slide, cy + 2.0, 160.0, 13.0,
-                         false, GREY, a);
+                self.txt("…", x + pad + 2.0 + slide, cy + 2.0, 60.0, 18.0,
+                         true, GREY, a);
             }
             unsafe { self.rt.PopAxisAlignedClip(); }
         }
-        // Input bawah + New chat
-        let iy = self.h - 118.0;
-        self.btn("New chat", x + pad + slide, iy, 92.0, 40.0,
+        // Attachment staging tray.
+        if let Some(path) = self.full.ai_attach.clone() {
+            let ty = self.h - 132.0;
+            let name = std::path::Path::new(&path).file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let ext = std::path::Path::new(&path).extension()
+                .map(|e| e.to_string_lossy().to_uppercase())
+                .unwrap_or_else(|| "FILE".into());
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            self.rrect(x + pad + slide, ty, 220.0, 38.0, 10.0,
+                       color(0.15, 0.15, 0.17, a));
+            self.rrect(x + pad + 4.0 + slide, ty + 4.0, 30.0, 30.0, 7.0,
+                       color(0.20, 0.20, 0.22, a));
+            self.txt_c(&truncate(&ext, 4), x + pad + 4.0 + slide, ty + 12.0,
+                       30.0, 9.0, true, (1.0, 1.0, 1.0), a);
+            self.txt(&truncate(&name, 24), x + pad + 42.0 + slide, ty + 5.0,
+                     140.0, 11.5, false, (0.93, 0.93, 0.95), a);
+            self.txt(&format!("{} KB", (size + 1023) / 1024),
+                     x + pad + 42.0 + slide, ty + 21.0, 140.0, 10.0, false,
+                     GREY, a);
+            self.circle(x + pad + 204.0 + slide, ty + 19.0, 10.0,
+                        color(0.23, 0.23, 0.24, a), true);
+            self.txt_c("×", x + pad + 194.0 + slide, ty + 11.0, 20.0, 12.0,
+                       false, (1.0, 1.0, 1.0), a);
+        }
+        // Form: attach + input pill + translate/search/expand + send.
+        self.ai_icon_btn("📎", g[8], a);
+        self.input_box_r(&self.full.ai_input.clone(), "Ask AI anything…", "ai",
+                         g[9].0, g[9].1, g[9].2, g[9].3, 20.0, a);
+        self.ai_icon_btn("文A", g[10], a);
+        self.ai_search_icon(g[11], a);
+        self.ai_expand_icon(g[12], a);
+        let send_a = if self.full.ai_busy { a * 0.45 } else { a };
+        self.circle(g[13].0 + 18.0, g[13].1 + 18.0, 18.0,
+                    color(0.36, 0.36, 0.84, send_a), true);
+        self.txt_c("↑", g[13].0, g[13].1 + 8.0, 36.0, 16.0, true,
+                   (1.0, 1.0, 1.0), send_a);
+        // Footer: provider label + Copy/New chat pill.
+        let foot_y = self.h - 40.0;
+        self.txt(&format!("{} · Enter to ask a follow-up",
+                          PROVIDERS[self.full.ai_provider]),
+                 x + pad + slide, foot_y + 6.0, 300.0, 12.5, false, GREY, a);
+        let copied = now_tick() < self.full.ai_copied_until;
+        self.btn(if copied { "Copied" } else { "Copy" },
+                 x + w - pad - 176.0 + slide, foot_y, 72.0, 30.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("📎", x + pad + 100.0 + slide, iy, 40.0, 40.0,
+        self.btn("New chat", x + w - pad - 96.0 + slide, foot_y, 96.0, 30.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.input_box(&self.full.ai_input.clone(), "Ask AI…", "ai",
-                       x + pad + 148.0 + slide, iy, w - pad * 2.0 - 204.0, 40.0, a);
-        self.circle(x + w - pad - 24.0, iy + 20.0, 20.0, color(0.36, 0.36, 0.84, a), true);
-        self.txt_c("↑", x + w - pad - 44.0, iy + 9.0, 40.0, 17.0, true, (1.0, 1.0, 1.0), a);
     }
 
     fn draw_clip(&mut self, x: f32, w: f32, a: f32, slide: f32) {
@@ -1667,10 +2185,13 @@ impl State {
             self.line(cx, cyy, cx, cyy + 18.0, 1.6, color(1.0, 1.0, 1.0, a));
         }
         let by = bottom - 38.0;
-        self.txt("Saved locally", ex, by + 10.0, 96.0, 11.5, false, GREY, a);
-        self.btn("Copy", ex + 100.0, by, 76.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Clear", ex + 184.0, by, 76.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Delete", ex + 268.0, by, 84.0, 34.0,
+        // Tombol rata kanan tepi editor (normal ew=282: cluster
+        // 206px + "Saved locally" 70px pas; sebelumnya Delete
+        // keluar panel 44px).
+        self.txt("Saved locally", ex, by + 10.0, 70.0, 11.5, false, GREY, a);
+        self.btn("Copy", ex + ew - 206.0, by, 62.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Clear", ex + ew - 138.0, by, 62.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Delete", ex + ew - 70.0, by, 70.0, 34.0,
                  (0.17, 0.17, 0.18), (1.0, 0.45, 0.42), a);
     }
 
@@ -1762,8 +2283,17 @@ impl State {
         let x = (WIN_W as f32 - self.w) / 2.0;
         let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
         let (mx, my) = self.full.mouse;
-        if my >= dy && my <= dy + 58.0 && mx >= dx && mx <= dx + dock_w {
+        if my >= dy && my <= dy + 58.0 && mx >= dx && mx <= dx + dock_w && self.page != 5 {
             self.full.dock_scroll = (self.full.dock_scroll - delta / 120.0 * 62.0).max(0.0);
+        } else if self.page == 0 && self.lyrics_on
+            && mx >= self.lyric_view().0 - 16.0 {
+            // Wheel di kolom lirik: scroll manual + hold 4 dtk.
+            self.lyric_scroll =
+                (self.lyric_scroll - delta / 120.0 * 56.0).max(0.0);
+            self.lyric_hold_until = now_tick() + 4000;
+        } else if self.page == 3 {
+            self.full.shelf_scroll =
+                (self.full.shelf_scroll - delta / 120.0 * 56.0).max(0.0);
         } else {
             self.full.page_scroll =
                 (self.full.page_scroll - delta / 120.0 * 56.0).max(0.0);
@@ -1782,7 +2312,11 @@ impl State {
                 self.full.dock_scroll = (start + (sx - cx)).max(0.0);
             }
             Drag::ListScroll => {
-                self.full.page_scroll = (start + (sy - cy)).max(0.0);
+                if self.page == 3 {
+                    self.full.shelf_scroll = (start + (sy - cy)).max(0.0);
+                } else {
+                    self.full.page_scroll = (start + (sy - cy)).max(0.0);
+                }
             }
             _ => {}
         }
@@ -1867,19 +2401,47 @@ impl State {
                 false
             }
             3 => {
-                if !self.full.shelf.is_empty()
-                    && hit(cx, cy, x + w - 130.0, 48.0, 90.0, 28.0) {
-                    self.full.shelf.clear();
-                    self.full.save();
+                let (dx, dy, dw, dh) = self.shelf_geom(x, w);
+                if self.full.shelf_confirm {
+                    let cw = 340.0f32.min(dw - 32.0);
+                    let cx0 = dx + (dw - cw) / 2.0;
+                    let cy0 = dy + dh / 2.0 - 26.0;
+                    if hit(cx, cy, cx0 + cw - 152.0, cy0 + 11.0, 68.0, 30.0) {
+                        // Clear: vacuum semua baris berurutan ke trash.
+                        self.full.shelf_confirm = false;
+                        self.full.shelf_clear_at = Some(now_tick());
+                        self.full.needs_draw = true;
+                    } else if hit(cx, cy, cx0 + cw - 76.0, cy0 + 11.0, 68.0, 30.0) {
+                        self.full.shelf_confirm = false;
+                    }
                     return true;
                 }
-                let list_top = 86.0;
-                let idx = ((cy - list_top + self.full.page_scroll) / 46.0) as i32;
-                if cy >= list_top && idx >= 0 && (idx as usize) < self.full.shelf.len() {
+                if !self.full.shelf.is_empty()
+                    && hit(cx, cy, dx + dw - 38.0, dy + 8.0, 30.0, 30.0) {
+                    self.full.shelf_confirm = true;
+                    return true;
+                }
+                let list_top = dy + 8.0;
+                let idx = ((cy - list_top + self.full.shelf_scroll) / 30.0) as i32;
+                if cy >= list_top && cy <= dy + dh - 8.0 && idx >= 0
+                    && (idx as usize) < self.full.shelf.len()
+                    && cx >= dx + 14.0 && cx <= dx + dw - 14.0 {
                     let i = idx as usize;
-                    if cx > x + w - 86.0 {
-                        self.full.shelf.remove(i);
+                    let rw = dw - 28.0;
+                    let ctrl = if i == 0 { 112.0 } else { 76.0 };
+                    let copy_x = dx + 14.0 + rw - ctrl + 6.0;
+                    if cx >= copy_x + 30.0 && cx <= copy_x + 58.0 {
+                        // Hapus: ghost vacuum lurus ke trash.
+                        let path = self.full.shelf.remove(i);
+                        let from_y = list_top + i as f32 * 30.0
+                            - self.full.shelf_scroll;
+                        self.full.shelf_ghosts.push((path, now_tick(), from_y));
                         self.full.save();
+                        self.full.needs_draw = true;
+                    } else if cx >= copy_x && cx <= copy_x + 28.0 {
+                        let path = self.full.shelf[i].clone();
+                        clip_set(&path);
+                        self.toast("Path copied", &truncate(&path, 48));
                     } else {
                         open_path(&self.full.shelf[i].clone());
                     }
@@ -1889,32 +2451,150 @@ impl State {
                 true
             }
             4 => {
-                let list_x = x + 40.0;
-                let list_w = w - 80.0 - 252.0 - 22.0;
-                let iy = self.h - 118.0;
-                if hit(cx, cy, list_x, iy, list_w - 52.0, 40.0) {
-                    self.focus_field("todo");
+                self.todo_ensure();
+                let (lx, lw, mx0, mw, cal_x, cal_w, top, bottom) =
+                    self.todo_geom(x, w);
+                // Tombol kalender lingkaran: minimize/restore.
+                if (cx - (lx + lw - 17.0)).hypot(cy - (top + 22.0)) <= 19.0 {
+                    self.full.todo_cal_min = !self.full.todo_cal_min;
+                    let v = self.full.todo_cal_min;
+                    self.full.set.insert("todoCalMin".into(), v);
+                    self.full.save();
                     return true;
                 }
-                if hit(cx, cy, list_x + list_w - 42.0, iy, 42.0, 40.0) {
-                    self.add_todo();
-                    return true;
-                }
-                let list_top = 76.0;
-                let idx = ((cy - list_top + self.full.page_scroll) / 42.0) as i32;
-                if cy >= list_top && cy < iy - 8.0 && idx >= 0
-                    && (idx as usize) < self.todos.len() {
-                    let i = idx as usize;
-                    if cx > list_x + list_w - 44.0 {
-                        self.todos.remove(i);
-                    } else {
-                        self.todos[i].0 = !self.todos[i].0;
+                let add_w = if lw > 180.0 { 108.0 } else { 76.0 };
+                if hit(cx, cy, lx, top + 84.0, add_w, 32.0) {
+                    self.full.todo_adding = !self.full.todo_adding;
+                    self.full.todo_edit = None;
+                    if self.full.todo_adding {
+                        self.full.todo_input.clear();
+                        self.full.page_scroll = 0.0;
+                        self.focus_field("todo");
                     }
-                    save_state(self.water_ml, &self.todos);
                     return true;
                 }
-                self.start_list_drag(cx, cy);
-                true
+                if hit(cx, cy, lx + add_w + 9.0, top + 84.0, add_w, 32.0) {
+                    if let Some(i) = self.full.todo_sel {
+                        if i < self.todos.len() {
+                            self.full.todo_edit = Some(i);
+                            self.full.todo_adding = false;
+                            self.full.todo_input = self.todos[i].1.clone();
+                            self.focus_field("todo");
+                        }
+                    }
+                    return true;
+                }
+                if hit(cx, cy, lx, top + 126.0, 62.0, 28.0) {
+                    self.full.todo_week = true;
+                    return true;
+                }
+                if hit(cx, cy, lx + 65.0, top + 126.0, 62.0, 28.0) {
+                    self.full.todo_week = false;
+                    return true;
+                }
+                // Kalender / rail.
+                if self.full.todo_cal_min {
+                    if hit(cx, cy, cal_x, top, cal_w, bottom - top) {
+                        self.full.todo_cal_min = false;
+                        self.full.set.insert("todoCalMin".into(), false);
+                        self.full.save();
+                        return true;
+                    }
+                } else {
+                    // – minimize, ‹ › ganti bulan.
+                    for i in 0..3 {
+                        if hit(cx, cy, cal_x + cal_w - 84.0 + i as f32 * 28.0,
+                               top - 4.0, 28.0, 28.0) {
+                            match i {
+                                0 => {
+                                    self.full.todo_cal_min = true;
+                                    self.full.set.insert("todoCalMin".into(), true);
+                                    self.full.save();
+                                }
+                                _ => {
+                                    let (mut yy, mut mm) = self.full.todo_cal_ym;
+                                    mm += if i == 1 { -1 } else { 1 };
+                                    if mm < 1 { mm = 12; yy -= 1; }
+                                    if mm > 12 { mm = 1; yy += 1; }
+                                    self.full.todo_cal_ym = (yy, mm);
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    let cell = cal_w / 7.0;
+                    let rows = if self.full.todo_week { 1 } else { 6 };
+                    let row_h = if self.full.todo_week { 34.0 } else { 25.0 };
+                    if cx >= cal_x && cx <= cal_x + cal_w
+                        && cy >= top + 52.0
+                        && cy <= top + 52.0 + rows as f32 * row_h {
+                        let col = ((cx - cal_x) / cell) as i64;
+                        let row = ((cy - top - 52.0) / row_h) as i64;
+                        let (cy_y, cy_m) = self.full.todo_cal_ym;
+                        let first = days_from_civil(cy_y, cy_m, 1);
+                        let grid_start = if self.full.todo_week {
+                            let sel = self.full.todo_selected;
+                            sel - (sel + 3).rem_euclid(7)
+                        } else {
+                            first - (first + 3).rem_euclid(7)
+                        };
+                        let date = grid_start + row * 7 + col;
+                        self.full.todo_selected = date;
+                        let (yy, mm, _) = civil_from_days(date);
+                        self.full.todo_cal_ym = (yy, mm);
+                        self.full.page_scroll = 0.0;
+                        self.full.todo_sel = None;
+                        return true;
+                    }
+                }
+                // Panel tengah: baris tugas tanggal terpilih.
+                if cx >= mx0 && cx <= mx0 + mw && cy >= top && cy <= bottom {
+                    let sel = self.full.todo_selected;
+                    let day: Vec<usize> = self.todos.iter().enumerate()
+                        .filter(|(_, t)| t.2 == sel).map(|(i, _)| i).collect();
+                    let font = if self.full.todo_cal_min { 16.5 } else { 14.5 };
+                    let mut ry = top + 10.0 - self.full.page_scroll;
+                    if self.full.todo_adding {
+                        if cy >= ry && cy <= ry + 46.0 {
+                            self.focus_field("todo");
+                            return true;
+                        }
+                        ry += 46.0;
+                    }
+                    for &i in &day {
+                        let rh = if self.full.todo_edit == Some(i) {
+                            46.0
+                        } else {
+                            self.wrap_height(&self.todos[i].1,
+                                             mw - 24.0 - 62.0, font, false) + 16.0
+                        };
+                        if cy >= ry && cy <= ry + rh {
+                            if self.full.todo_edit == Some(i) {
+                                self.focus_field("todo");
+                                return true;
+                            }
+                            let rx = mx0 + 12.0;
+                            let rw = mw - 24.0;
+                            if cx >= rx + rw - 40.0 {
+                                self.todos.remove(i);
+                                self.full.todo_sel = None;
+                                save_state(self.water_ml, &self.todos);
+                            } else if cx <= rx + 44.0 {
+                                self.todos[i].0 = !self.todos[i].0;
+                                self.full.todo_sel = Some(i);
+                                save_state(self.water_ml, &self.todos);
+                            } else {
+                                // Klik teks: pilih (Edit Task membuka inline).
+                                self.full.todo_sel = Some(i);
+                            }
+                            return true;
+                        }
+                        ry += rh;
+                    }
+                    self.start_list_drag(cx, cy);
+                    return true;
+                }
+                false
             }
             5 => self.ai_click(cx, cy, x, w),
             6 | 7 => false,
@@ -2089,8 +2769,9 @@ impl State {
                     return true;
                 }
                 let ex = x + pad + side_w + 12.0;
+                let ew = w - pad * 2.0 - side_w - 12.0;
                 let by = self.content_bottom() - 38.0;
-                if hit(cx, cy, ex + 100.0, by, 76.0, 34.0) {
+                if hit(cx, cy, ex + ew - 206.0, by, 62.0, 34.0) {
                     let note = self.full.notes.get(self.full.note_idx)
                         .cloned().unwrap_or_default();
                     if !note.is_empty() {
@@ -2099,14 +2780,14 @@ impl State {
                     }
                     return true;
                 }
-                if hit(cx, cy, ex + 184.0, by, 76.0, 34.0) {
+                if hit(cx, cy, ex + ew - 138.0, by, 62.0, 34.0) {
                     if let Some(n) = self.full.notes.get_mut(self.full.note_idx) {
                         n.clear();
                     }
                     self.full.save();
                     return true;
                 }
-                if hit(cx, cy, ex + 268.0, by, 84.0, 34.0) {
+                if hit(cx, cy, ex + ew - 70.0, by, 70.0, 34.0) {
                     if self.full.notes.len() > 1 {
                         self.full.notes.remove(self.full.note_idx);
                         self.full.note_idx = self.full.note_idx
@@ -2219,7 +2900,12 @@ impl State {
 
     fn start_list_drag(&mut self, cx: f32, cy: f32) {
         self.drag = Drag::ListScroll;
-        self.full.drag_start = (cx, cy, self.full.page_scroll, false);
+        let start = if self.page == 3 {
+            self.full.shelf_scroll
+        } else {
+            self.full.page_scroll
+        };
+        self.full.drag_start = (cx, cy, start, false);
     }
     pub fn pomo_total(&self) -> f32 {
         if self.pomo_focus {
@@ -2229,12 +2915,27 @@ impl State {
         }
     }
     fn add_todo(&mut self) {
+        // Enter inline: Add = unshift tanggal terpilih;
+        // Edit = ganti teks (done/tanggal tetap). Esc batal.
         let task = self.full.todo_input.trim().to_string();
-        if !task.is_empty() {
-            self.todos.push((false, task));
-            self.full.todo_input.clear();
-            save_state(self.water_ml, &self.todos);
+        if task.is_empty() {
+            return;
         }
+        self.todo_ensure();
+        if let Some(i) = self.full.todo_edit.take() {
+            if i < self.todos.len() {
+                self.todos[i].1 = task;
+                self.full.todo_sel = Some(i);
+            }
+        } else {
+            let date = self.full.todo_selected;
+            self.todos.insert(0, (false, task, date));
+            self.full.todo_sel = Some(0);
+        }
+        self.full.todo_adding = false;
+        self.full.todo_input.clear();
+        self.full.focus = "";
+        save_state(self.water_ml, &self.todos);
     }
     /* Back Ask AI (preview aiGoBack): balik ke halaman asal,
        atau tutup pill bila tidak ada halaman asal. */
@@ -2250,9 +2951,39 @@ impl State {
         self.pinned = false;
         self.expanded = false;
     }
+    fn ai_translate_action(&mut self) {
+        let source = if !self.full.ai_input.trim().is_empty() {
+            self.full.ai_input.trim().to_string()
+        } else {
+            self.full.ai_msgs.iter().rev().find(|(u, _)| !u)
+                .map(|(_, m)| m.clone()).unwrap_or_default()
+        };
+        if source.is_empty() || self.full.ai_busy || self.full.tr_busy {
+            self.toast("Translate", "Type text to translate…");
+            self.focus_field("ai");
+            return;
+        }
+        self.full.ai_chat = true;
+        self.full.ai_input.clear();
+        self.full.ai_msgs.push((true, source.clone()));
+        self.full.tr_in = source;
+        self.full.ai_tr_pending = true;
+        self.full.ai_busy = true;
+        self.full.page_scroll = f32::MAX / 2.0;
+        self.do_translate();
+    }
+    fn ai_search_action(&mut self) {
+        let q = self.full.ai_input.trim().to_string();
+        if q.is_empty() {
+            self.toast("Search", "Type a search query…");
+            self.focus_field("ai");
+            return;
+        }
+        open_path(&format!("https://www.google.com/search?q={}",
+                           url_encode(&q)));
+    }
     fn ai_click(&mut self, cx: f32, cy: f32, x: f32, w: f32) -> bool {
         if !self.full.ai_chat {
-            // Back ‹ atau klik kucing = back (preview).
             if (cx - (x + 31.0)).hypot(cy - 39.0) <= 20.0
                 || (cx - (x + 74.0)).hypot(cy - 39.0) <= 20.0 {
                 self.ai_go_back();
@@ -2262,12 +2993,19 @@ impl State {
                 self.attach_ai();
                 return true;
             }
-            if hit(cx, cy, x + 130.0, 19.0, w - 258.0, 40.0) {
+            if hit(cx, cy, x + 130.0, 19.0, w - 330.0, 40.0) {
                 self.focus_field("ai");
                 return true;
             }
-            // Expand: pill -> chat 680x364.
-            if (cx - (x + w - 88.0)).hypot(cy - 39.0) <= 20.0 {
+            if hit(cx, cy, x + w - 196.0, 21.0, 36.0, 36.0) {
+                self.ai_translate_action();
+                return true;
+            }
+            if hit(cx, cy, x + w - 152.0, 21.0, 36.0, 36.0) {
+                self.ai_search_action();
+                return true;
+            }
+            if hit(cx, cy, x + w - 108.0, 21.0, 36.0, 36.0) {
                 self.full.ai_chat = true;
                 self.page_full = false;
                 return true;
@@ -2278,42 +3016,96 @@ impl State {
             }
             return false;
         }
-        let pad = 40.0;
-        if (cx - (x + 24.0)).hypot(cy - 63.0) <= 20.0 {
+        let g = self.ai_geom(x, w);
+        let hitr = |r: (f32, f32, f32, f32)| hit(cx, cy, r.0, r.1, r.2, r.3);
+        if hitr(g[0]) || (cx - (x + 96.0)).hypot(cy - 34.0) <= 20.0 {
             self.ai_go_back();
             return true;
         }
-        if hit(cx, cy, x + pad + 44.0, 48.0, 104.0, 30.0) {
+        if hitr(g[1]) || hitr(g[12]) {
+            // Expand di chat = collapse ke pill.
+            self.full.ai_chat = false;
+            self.hover_hold_w = 720.0;
+            self.hover_hold_h = FULL_H;
+            return true;
+        }
+        if hitr(g[2]) || hitr(g[10]) {
+            self.ai_translate_action();
+            return true;
+        }
+        if hitr(g[3]) || hitr(g[11]) {
+            self.ai_search_action();
+            return true;
+        }
+        if hitr(g[4]) {
             self.full.ai_provider = (self.full.ai_provider + 1) % PROVIDERS.len();
             self.full.ai_model = DEFAULT_MODELS[self.full.ai_provider].into();
             self.full.save();
             return true;
         }
-        if hit(cx, cy, x + pad + 156.0, 48.0, 190.0, 30.0) {
+        if hitr(g[5]) {
             self.focus_field("ai_model");
             return true;
         }
-        if hit(cx, cy, x + pad + 354.0, 48.0, w - pad * 2.0 - 354.0, 30.0) {
-            self.focus_field("ai_key");
+        if hitr(g[6]) {
+            self.full.ai_key_open = !self.full.ai_key_open;
+            if self.full.ai_key_open {
+                self.focus_field("ai_key");
+            }
             return true;
         }
-        let iy = self.h - 118.0;
-        if hit(cx, cy, x + pad, iy, 92.0, 40.0) {
+        if hitr(g[7]) {
+            // Clear: kosongkan chat, tetap di chat (beda New chat).
             self.full.ai_msgs.clear();
-            self.full.ai_chat = false;
             self.full.page_scroll = 0.0;
             return true;
         }
-        if hit(cx, cy, x + pad + 100.0, iy, 40.0, 40.0) {
+        if self.full.ai_key_open
+            && hit(cx, cy, x + 34.0, 106.0, 300.0, 32.0) {
+            self.focus_field("ai_key");
+            return true;
+        }
+        // Tray lampiran: X hapus staging.
+        if self.full.ai_attach.is_some() {
+            let ty = self.h - 132.0;
+            if (cx - (x + 34.0 + 204.0)).hypot(cy - (ty + 19.0)) <= 14.0 {
+                self.full.ai_attach = None;
+                return true;
+            }
+        }
+        if hitr(g[8]) {
             self.attach_ai();
             return true;
         }
-        if hit(cx, cy, x + pad + 148.0, iy, w - pad * 2.0 - 204.0, 40.0) {
+        if hitr(g[9]) {
             self.focus_field("ai");
             return true;
         }
-        if (cx - (x + w - pad - 24.0)).hypot(cy - (iy + 20.0)) <= 23.0 {
+        if hitr(g[13]) {
             self.send_ai();
+            return true;
+        }
+        // Footer Copy / New chat.
+        let foot_y = self.h - 40.0;
+        if hit(cx, cy, x + w - 34.0 - 176.0, foot_y, 72.0, 30.0) {
+            if let Some((_, text)) = self.full.ai_msgs.iter().rev()
+                .find(|(u, _)| !u) {
+                clip_set(&text.clone());
+                self.full.ai_copied_until = now_tick() + 1600;
+                self.full.needs_draw = true;
+            }
+            return true;
+        }
+        if hit(cx, cy, x + w - 34.0 - 96.0, foot_y, 96.0, 30.0) {
+            // New chat: bersih total + balik pill.
+            self.full.ai_msgs.clear();
+            self.full.ai_input.clear();
+            self.full.ai_attach = None;
+            self.full.ai_chat = false;
+            self.full.page_scroll = 0.0;
+            self.hover_hold_w = 720.0;
+            self.hover_hold_h = FULL_H;
+            self.focus_field("ai");
             return true;
         }
         self.start_list_drag(cx, cy);
@@ -2423,7 +3215,12 @@ impl State {
                 }
             }
             0x1B => {
-                if self.full.all_open {
+                if self.full.focus == "todo" {
+                    self.full.todo_adding = false;
+                    self.full.todo_edit = None;
+                    self.full.todo_input.clear();
+                    self.full.focus = "";
+                } else if self.full.all_open {
                     self.full.all_open = false;
                 } else {
                     self.full.focus = "";
@@ -2437,6 +3234,7 @@ impl State {
 
     pub fn full_drop(&mut self, hdrop: usize) {
         use windows::Win32::UI::Shell::*;
+        let mut paths: Vec<String> = Vec::new();
         unsafe {
             let hd = HDROP(hdrop as *mut std::ffi::c_void);
             let count = DragQueryFileW(hd, 0xFFFFFFFF, None);
@@ -2445,18 +3243,40 @@ impl State {
                 let mut buf = vec![0u16; (len + 1) as usize];
                 let got = DragQueryFileW(hd, i, Some(&mut buf));
                 if got > 0 {
-                    let path = String::from_utf16_lossy(&buf[..got as usize]);
-                    if self.page == 9 {
-                        self.ocr_file(&path);
-                    } else if !self.full.shelf.contains(&path) {
-                        self.full.shelf.push(path);
-                    }
+                    paths.push(String::from_utf16_lossy(&buf[..got as usize]));
                 }
             }
             DragFinish(hd);
         }
-        self.full.save();
-        if self.page != 9 {
+        self.full.shelf_drag_over = false;
+        if self.page == 9 {
+            if let Some(path) = paths.first() {
+                self.ocr_file(&path.clone());
+            }
+        } else if self.page == 5 {
+            // Drop ke Ask AI: staging tray lampiran.
+            if let Some(path) = paths.into_iter().next() {
+                self.full.ai_attach = Some(path);
+                self.full.ai_chat = true;
+            }
+        } else {
+            // Shelf: unshift urutan drop, dedupe, cap 30,
+            // pulse sukses + drop-in stagger 70ms.
+            let mut added = 0usize;
+            for path in paths.into_iter().rev() {
+                if !self.full.shelf.contains(&path) {
+                    self.full.shelf.insert(0, path);
+                    added += 1;
+                }
+            }
+            self.full.shelf.truncate(30);
+            if added > 0 {
+                self.full.shelf_success_at = now_tick();
+                self.full.shelf_new_at = now_tick();
+                self.full.shelf_new_count = added;
+                self.full.shelf_scroll = 0.0;
+            }
+            self.full.save();
             self.goto(3);
             self.expanded = true;
         }
@@ -2544,8 +3364,15 @@ impl State {
     }
 
     pub fn send_ai(&mut self) {
+        if self.full.ai_busy {
+            return;
+        }
+        if let Some(path) = self.full.ai_attach.take() {
+            self.send_ai_attached(&path);
+            return;
+        }
         let prompt = self.full.ai_input.trim().to_string();
-        if prompt.is_empty() || self.full.ai_busy {
+        if prompt.is_empty() {
             return;
         }
         self.full.ai_input.clear();
@@ -2688,6 +3515,31 @@ impl State {
     /* Dipanggil tiap tick dari step utama. */
     pub fn full_step(&mut self, hwnd: HWND, dt: f32) {
         let now = now_tick();
+        // Animasi Shelf: vacuum clear selesai -> kosongkan;
+        // ghost kedaluwarsa dibuang; selama animasi redraw terus.
+        if let Some(start) = self.full.shelf_clear_at {
+            let total = 320 + self.full.shelf.len().min(8) as u64 * 60;
+            if now.saturating_sub(start) > total {
+                self.full.shelf.clear();
+                self.full.shelf_clear_at = None;
+                self.full.shelf_scroll = 0.0;
+                self.full.save();
+            }
+            self.full.needs_draw = true;
+        }
+        self.full.shelf_ghosts.retain(|(_, start, _)| {
+            now.saturating_sub(*start) < 340
+        });
+        if !self.full.shelf_ghosts.is_empty()
+            || (self.full.shelf_success_at > 0
+                && now.saturating_sub(self.full.shelf_success_at) < 900)
+            || (self.full.shelf_new_at > 0
+                && now.saturating_sub(self.full.shelf_new_at)
+                    < 600 + self.full.shelf_new_count as u64 * 70)
+            || now < self.full.ai_copied_until
+            || self.full.shelf_drag_over {
+            self.full.needs_draw = true;
+        }
         // Timer
         if self.full.timer_running {
             self.full.timer_left -= dt;
@@ -2761,6 +3613,17 @@ impl State {
             self.full.tr_busy = false;
             let was_ocr = self.full.ocr_pending;
             self.full.ocr_pending = false;
+            if self.full.ai_tr_pending {
+                self.full.ai_tr_pending = false;
+                self.full.ai_busy = false;
+                match out {
+                    Ok(text) => self.full.ai_msgs.push((false, text)),
+                    Err(e) => self.full.ai_msgs.push((false, e)),
+                }
+                self.full.page_scroll = f32::MAX / 2.0;
+                self.full.needs_draw = true;
+                continue;
+            }
             match out {
                 Ok(text) => {
                     if was_ocr {
@@ -2922,9 +3785,10 @@ impl State {
         // API key tidak pernah masuk backup.
         let mut out = String::from("{\n");
         out += &format!("\"water_ml\": {},\n\"todos\": [", self.water_ml);
-        for (i, (done, task)) in self.todos.iter().enumerate() {
+        for (i, (done, task, date)) in self.todos.iter().enumerate() {
             if i > 0 { out += ", "; }
-            out += &format!("{{\"done\": {}, \"task\": \"{}\"}}",
+            let (yy, mm, dd) = civil_from_days(*date);
+            out += &format!("{{\"done\": {}, \"task\": \"{}\", \"date\": \"{yy}-{mm:02}-{dd:02}\"}}",
                             done, json_escape(task));
         }
         out += "],\n\"notes\": [";
@@ -3197,25 +4061,29 @@ pub fn parse_ics_time(v: &str) -> Option<i64> {
 
 /* ================= Settings dedicated window ================= */
 
-pub const SETTINGS_MENUS: [(&str, (f32, f32, f32)); 18] = [
-    ("General", (0.55, 0.55, 0.58)),
-    ("Display", (0.04, 0.52, 1.00)),
-    ("Pages", (0.75, 0.35, 0.95)),
-    ("Appearance", (0.98, 0.31, 0.42)),
-    ("Music and lyrics", (1.00, 0.27, 0.23)),
-    ("Notifications", (1.00, 0.41, 0.38)),
-    ("Widgets", (0.39, 0.82, 1.00)),
-    ("Ask AI", (0.75, 0.35, 0.95)),
-    ("To-do", (0.19, 0.82, 0.35)),
-    ("Pomodoro", (1.00, 0.27, 0.23)),
-    ("Water", (0.30, 0.70, 1.00)),
-    ("Prayer", (0.20, 0.83, 0.65)),
-    ("Shelf", (1.00, 0.62, 0.04)),
-    ("Clipboard & OCR", (0.25, 0.78, 0.88)),
-    ("HUD & popups", (1.00, 0.58, 0.00)),
-    ("Backup", (0.56, 0.56, 0.58)),
-    ("Help", (0.04, 0.52, 1.00)),
-    ("About", (0.78, 0.64, 0.29)),
+/* 18 menu urutan + glyph + warna persis preview SET_MENUS
+   (+ Tools sebelum About): …Shelf, HUD & popups, Backup,
+   Help, Tools, About. Clipboard & OCR bukan menu lagi;
+   toggle-nya gabung ke Tools. */
+pub const SETTINGS_MENUS: [(&str, &str, (f32, f32, f32), &str); 18] = [
+    ("General", "⚙", (0.557, 0.557, 0.576), "Startup, size and the everyday behaviour of the notch."),
+    ("Display", "▦", (0.039, 0.518, 1.000), "How the notch looks while it sits at the top of the screen."),
+    ("Pages", "▤", (0.369, 0.361, 0.902), "Choose which pages appear in the dock and page arrows."),
+    ("Appearance", "◐", (0.749, 0.353, 0.949), "Accent colour and surface style."),
+    ("Music and lyrics", "♪", (0.984, 0.310, 0.420), "Lyrics in the pill and the album colour glow."),
+    ("Notifications", "🔔", (1.000, 0.271, 0.227), "Windows notifications shown in the notch."),
+    ("Widgets", "▣", (0.188, 0.820, 0.345), "Cards on the Widget page."),
+    ("Ask AI", "✦", (0.753, 0.518, 0.988), "Provider, model and your own API key."),
+    ("To-do", "✓", (0.188, 0.820, 0.345), "How the TodoList behaves."),
+    ("Pomodoro", "◷", (0.702, 0.420, 1.000), "Focus and break lengths."),
+    ("Water", "💧", (0.302, 0.698, 1.000), "Daily target and drink reminders."),
+    ("Prayer", "☾", (0.392, 0.824, 1.000), "Prayer times for Pringsewu."),
+    ("Shelf", "▭", (1.000, 0.761, 0.200), "Temporary file shelf behaviour."),
+    ("HUD & popups", "▸", (1.000, 0.624, 0.039), "Battery and device popups in the pill."),
+    ("Backup", "⤓", (0.039, 0.518, 1.000), "Daily local backup, export and restore your data."),
+    ("Help", "?", (0.188, 0.820, 0.345), "How to use every page and tool."),
+    ("Tools", "🧰", (0.392, 0.824, 1.000), "Clipboard, OCR, Timer, Calendar, Notes, Translate, HUD and reminders."),
+    ("About", "i", (0.388, 0.388, 0.400), "Version and what is included."),
 ];
 
 pub enum Row {
@@ -3297,11 +4165,6 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Info("Drag files onto the pill to add them to the shelf."),
         ],
         13 => vec![
-            Row::Toggle("Clipboard capture", "Keep a local clipboard history (max 60).", "clipboardCapture"),
-            Row::Toggle("Smart OCR shortcut", "Ctrl+Alt+T opens OCR.", "ocrShortcut"),
-            Row::Action("Clear clipboard history", "clearClip"),
-        ],
-        14 => vec![
             Row::Toggle("Volume HUD", "Show a popup when volume changes.", "hudVolume"),
             Row::Toggle("Brightness HUD", "Show a popup when brightness changes.", "hudBrightness"),
             Row::Toggle("Caps Lock HUD", "Show a popup when Caps Lock toggles.", "hudCaps"),
@@ -3309,17 +4172,24 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Toggle("Device toast", "Toast when a device connects.", "deviceToast"),
             Row::Toggle("Cat reminders", "Cat toast for timer, water and prayer.", "catReminders"),
         ],
-        15 => vec![
+        14 => vec![
             Row::Toggle("Daily backup", "Back up once a day to Documents\\Notch Island Backups (keep 7).", "dailyBackup"),
             Row::Action("Back up now", "backupNow"),
             Row::Action("Restore latest backup", "restoreBackup"),
             Row::Info("Backups never contain your API key."),
         ],
-        16 => vec![
+        15 => vec![
             Row::Info("Hover the pill to open it. Pin keeps it open. The grid button in the dock shows all pages; the dock scrolls sideways."),
             Row::Info("Music: quote button toggles synced lyrics; click a lyric line to seek. Volume slider is on the right."),
             Row::Info("Shelf: drag files onto the pill. Clipboard: turn on capture first. OCR: copy a screenshot, then Ctrl+V on the OCR page."),
             Row::Info("Ask AI: pick a provider and paste your own API key. Everything else stays on this PC."),
+        ],
+        16 => vec![
+            Row::Toggle("Clipboard capture", "Keep a local clipboard history (max 60).", "clipboardCapture"),
+            Row::Toggle("Smart OCR shortcut", "Ctrl+Alt+T opens OCR.", "ocrShortcut"),
+            Row::Toggle("Volume HUD", "Show a popup when volume changes.", "hudVolume"),
+            Row::Toggle("Cat reminders", "Cat toast for timer, water and prayer.", "catReminders"),
+            Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
             Row::Info("Notch Island — native build. Free, made by Aru."),
@@ -3396,32 +4266,66 @@ impl State {
             self.rt.BeginDraw();
             self.rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
             let a = 1.0f32;
-            self.rrect(0.0, 0.0, 816.0, 728.0, 18.0, color(0.07, 0.07, 0.08, 0.99));
-            // Titlebar
-            self.cat(34.0, 22.0, 0.8, a);
-            self.txt("Settings", 58.0, 12.0, 200.0, 17.0, true, (1.0, 1.0, 1.0), a);
-            self.txt_c("—", 816.0 - 96.0, 10.0, 32.0, 16.0, false, (0.8, 0.8, 0.82), a);
-            self.txt_c("×", 816.0 - 52.0, 8.0, 32.0, 20.0, false, (0.8, 0.8, 0.82), a);
-            // Sidebar 239, 18 menu tanpa scroll
-            self.rrect(0.0, 44.0, 239.0, 684.0, 0.0, color(1.0, 1.0, 1.0, 0.03));
-            for (i, (name, c)) in SETTINGS_MENUS.iter().enumerate() {
-                let ry = 52.0 + i as f32 * 37.0;
-                if i == self.full.settings_menu {
-                    self.rrect(10.0, ry, 219.0, 34.0, 10.0,
-                               color(1.0, 1.0, 1.0, 0.10));
+            self.rrect(0.0, 0.0, 816.0, 728.0, 18.0,
+                       color(0.086, 0.086, 0.094, 0.99)); // #161618
+            // Sidebar 239 bg #101012 + divider (di bawah titlebar).
+            self.rrect(0.0, 32.0, 239.0, 696.0, 0.0,
+                       color(0.063, 0.063, 0.071, a));
+            self.line(239.0, 32.0, 239.0, 728.0, 1.0,
+                      color(1.0, 1.0, 1.0, a * 0.07));
+            // Titlebar 32: Notch Island Settings + min/close 40x26.
+            self.rrect(0.0, 0.0, 816.0, 32.0, 0.0,
+                       color(0.063, 0.063, 0.071, a));
+            self.line(0.0, 32.0, 816.0, 32.0, 1.0,
+                      color(1.0, 1.0, 1.0, a * 0.07));
+            self.txt("Notch Island Settings", 14.0, 8.0, 220.0, 12.5,
+                     false, (0.78, 0.78, 0.80), a);
+            let (smx, smy) = self.full.settings_mouse;
+            for (i, g) in ["—", "×"].iter().enumerate() {
+                let bx = 816.0 - 88.0 + i as f32 * 42.0;
+                if smx >= bx && smx <= bx + 40.0 && smy >= 3.0 && smy <= 29.0 {
+                    self.rrect(bx, 3.0, 40.0, 26.0, 6.0,
+                               color(1.0, 1.0, 1.0, a * 0.10));
                 }
-                self.rrect(18.0, ry + 5.0, 24.0, 24.0, 7.0, color(c.0, c.1, c.2, a));
-                self.txt_c(&name.chars().next().unwrap_or('•').to_string(),
-                           18.0, ry + 9.0, 24.0, 12.0, true, (1.0, 1.0, 1.0), a);
-                self.txt(name, 52.0, ry + 8.0, 170.0, 13.5,
-                         i == self.full.settings_menu, (1.0, 1.0, 1.0), a);
+                self.txt_c(g, bx, 7.0, 40.0, 14.0, false,
+                           (0.78, 0.78, 0.80), a);
             }
-            // Konten
-            let menu = self.full.settings_menu;
-            self.txt(SETTINGS_MENUS[menu].0, 263.0, 58.0, 400.0, 22.0, true,
+            // Brand sidebar: tile kucing + Notch Island/Settings.
+            self.rrect(22.0, 54.0, 34.0, 34.0, 10.0, color(0.0, 0.0, 0.0, a));
+            self.rrect_stroke(22.0, 54.0, 34.0, 34.0, 10.0,
+                              color(1.0, 1.0, 1.0, a * 0.10), 1.0);
+            self.cat(39.0, 72.0, 0.72, a);
+            self.txt("Notch Island", 66.0, 56.0, 160.0, 16.0, true,
                      (1.0, 1.0, 1.0), a);
+            self.txt("Settings", 66.0, 76.0, 160.0, 11.5, false, GREY, a);
+            // 18 menu tanpa scroll, stride kompres 34, ikon 28 r7.
+            for (i, (name, glyph, c, _)) in SETTINGS_MENUS.iter().enumerate() {
+                let ry = 104.0 + i as f32 * 34.0;
+                let hover = smx >= 14.0 && smx <= 225.0
+                    && smy >= ry && smy <= ry + 32.0;
+                if i == self.full.settings_menu {
+                    self.rrect(14.0, ry, 211.0, 32.0, 9.0,
+                               color(0.17, 0.17, 0.18, a)); // #2c2c2e
+                } else if hover {
+                    self.rrect(14.0, ry, 211.0, 32.0, 9.0,
+                               color(1.0, 1.0, 1.0, a * 0.06));
+                }
+                self.rrect(22.0, ry + 2.0, 28.0, 28.0, 7.0,
+                           color(c.0, c.1, c.2, a));
+                self.txt_c(glyph, 22.0, ry + 8.0, 28.0, 14.0, true,
+                           (1.0, 1.0, 1.0), a);
+                self.txt(name, 60.0, ry + 8.0, 160.0, 14.0,
+                         i == self.full.settings_menu,
+                         (0.91, 0.91, 0.93), a);
+            }
+            // Konten: judul 24 + deskripsi menu preview.
+            let menu = self.full.settings_menu;
+            self.txt(SETTINGS_MENUS[menu].0, 263.0, 52.0, 460.0, 24.0, true,
+                     (1.0, 1.0, 1.0), a);
+            self.txt(SETTINGS_MENUS[menu].3, 263.0, 84.0, 500.0, 13.0,
+                     false, GREY, a);
             let rows = settings_rows(menu);
-            let mut ry = 102.0 - self.full.settings_scroll;
+            let mut ry = 118.0 - self.full.settings_scroll;
             for row in &rows {
                 match row {
                     Row::Toggle(label, desc, key) => {
@@ -3502,8 +4406,8 @@ impl State {
     }
 
     pub fn settings_click(&mut self, cx: f32, cy: f32) {
-        // Minimize / close
-        if cy < 44.0 && cx > 816.0 - 64.0 {
+        // Minimize / close 40x26 di titlebar 32.
+        if cy >= 3.0 && cy <= 29.0 && cx >= 816.0 - 46.0 && cx <= 816.0 - 6.0 {
             let hwnd = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -3512,15 +4416,15 @@ impl State {
             SETTINGS_HWND.with(|c| c.set(0));
             return;
         }
-        if cy < 44.0 && cx > 816.0 - 108.0 {
+        if cy >= 3.0 && cy <= 29.0 && cx >= 816.0 - 88.0 && cx <= 816.0 - 48.0 {
             let hwnd = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
             return;
         }
-        if cx < 239.0 && cy >= 52.0 {
-            let idx = ((cy - 52.0) / 37.0) as usize;
+        if cx < 239.0 && cy >= 104.0 {
+            let idx = ((cy - 104.0) / 34.0) as usize;
             if idx < SETTINGS_MENUS.len() {
                 self.full.settings_menu = idx;
                 self.full.settings_scroll = 0.0;
@@ -3531,7 +4435,7 @@ impl State {
             return;
         }
         let rows = settings_rows(self.full.settings_menu);
-        let mut ry = 102.0 - self.full.settings_scroll;
+        let mut ry = 118.0 - self.full.settings_scroll;
         for row in &rows {
             match row {
                 Row::Toggle(_, _, key) => {
@@ -3683,7 +4587,7 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
-                    if cy < 44.0 && cx < 816.0 - 108.0 {
+                    if cy < 32.0 && cx < 816.0 - 88.0 {
                         // Drag titlebar
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
@@ -3707,6 +4611,14 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
+                    let (mx2, my2) = ((lp.0 & 0xFFFF) as i16 as f32,
+                                      ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+                    if st.full.settings_mouse != (mx2, my2) {
+                        st.full.settings_mouse = (mx2, my2);
+                        if st.full.settings_drag.is_none() {
+                            st.draw_settings(hwnd);
+                        }
+                    }
                     if let Some((ox, oy, _, _)) = st.full.settings_drag {
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
@@ -3928,15 +4840,23 @@ pub fn pick_file(filter: &str) -> Option<String> {
 
 impl State {
     pub fn attach_ai(&mut self) {
+        // Staging tray dulu (preview): file belum terkirim
+        // sampai Send; X di tray membatalkan.
         let Some(path) = pick_file(
             "Images and text\0*.png;*.jpg;*.jpeg;*.txt;*.md\0All files\0*.*\0") else {
             return;
         };
-        let name = std::path::Path::new(&path).file_name()
+        self.full.ai_attach = Some(path);
+        self.full.ai_chat = true;
+        self.full.needs_draw = true;
+    }
+    fn send_ai_attached(&mut self, path: &str) {
+        let name = std::path::Path::new(path).file_name()
             .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let lower = path.to_lowercase();
+        self.full.ai_chat = true;
         if lower.ends_with(".txt") || lower.ends_with(".md") {
-            match std::fs::read_to_string(&path) {
+            match std::fs::read_to_string(path) {
                 Ok(text) => {
                     let prompt = if self.full.ai_input.trim().is_empty() {
                         format!("Summarize this file ({name}):\n\n{}",
@@ -3952,7 +4872,6 @@ impl State {
             }
             return;
         }
-        // Gambar -> vision dengan prompt input (atau deskripsikan)
         let provider = self.full.ai_provider;
         let key = self.full.ai_key.trim().to_string();
         if provider == 3 || key.is_empty() {
@@ -3960,7 +4879,7 @@ impl State {
                 "Add an API key above to send image attachments.".into()));
             return;
         }
-        match std::fs::read(&path) {
+        match std::fs::read(path) {
             Ok(bytes) => {
                 let prompt = if self.full.ai_input.trim().is_empty() {
                     format!("Describe this image ({name}).")
@@ -3970,6 +4889,7 @@ impl State {
                 self.full.ai_input.clear();
                 self.full.ai_msgs.push((true, format!("📎 {name}\n{prompt}")));
                 self.full.ai_busy = true;
+                self.full.page_scroll = f32::MAX / 2.0;
                 let model = if self.full.ai_model.trim().is_empty() {
                     DEFAULT_MODELS[provider].to_string()
                 } else {

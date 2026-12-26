@@ -41,14 +41,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
-const IDLE_W: f32 = 252.0;
-const IDLE_H: f32 = 44.0;
+const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
+const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
 /* Pill lirik idle melebar mengikuti panjang baris aktif
    (diukur DirectWrite), dibatasi supaya tetap di dalam jendela. */
-const LYRIC_PILL_MAX_W: f32 = 660.0;
-const LYRIC_PILL_PAD: f32 = 88.0; // thumb+gap kiri 48, eq+gap kanan 40
+const LYRIC_PILL_MAX_W: f32 = 643.0;
+const LYRIC_PILL_PAD: f32 = 123.0; // pad total preview: 26+30+8 kiri, 8+25+26 kanan
 const OPEN_H: f32 = 252.0;
 /* Notifications sama preview: panel 560x330, expand 840x520. */
 const NOTIF_W: f32 = 560.0;
@@ -101,6 +101,7 @@ enum Drag {
     NotifScroll,
     ListScroll,
     DockScroll,
+    LyricScroll,
 }
 
 struct State {
@@ -132,7 +133,7 @@ struct State {
     pomo_running: bool,
     pomo_sessions: u32,
     water_ml: u32,
-    todos: Vec<(bool, String)>,
+    todos: Vec<(bool, String, i64)>, // done, task, tanggal (hari sejak epoch)
     notif_rx: Receiver<Vec<Notif>>,
     notifs: Vec<Notif>,
     seen_notif: std::collections::HashSet<u32>,
@@ -162,6 +163,8 @@ struct State {
     lyric_pill_fade: f32, // 0..1 progres crossfade baris lirik pill
     lyric_last_active: usize, // hysteresis: baris aktif terakhir
     lyric_active_key: String, // lagu pemilik lyric_last_active
+    lyric_scroll: f32, // scroll daftar lirik panel
+    lyric_hold_until: u64, // scroll manual: tahan auto-scroll 4 dtk
     hover_latch: bool, // latch: kursor diam tidak membuka ulang pill
     hover_hold_w: f32, // >0: tahan panel terbuka selebar ini (toggle lirik off)
     last_cursor: (i32, i32),
@@ -760,31 +763,48 @@ fn state_path() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     std::path::Path::new(&base).join("NotchNative").join("state.txt")
 }
-fn load_state() -> (u32, Vec<(bool, String)>) {
+fn today_days() -> i64 {
+    let lt = unsafe { GetLocalTime() };
+    days_from_civil(lt.wYear as i64, lt.wMonth as i64, lt.wDay as i64)
+}
+fn load_state() -> (u32, Vec<(bool, String, i64)>) {
     let mut water = 0u32;
     let mut todos = Vec::new();
     if let Ok(text) = std::fs::read_to_string(state_path()) {
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("water_ml=") {
                 water = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("todo2=") {
+                // Format baru: done|hari-epoch|task (task di-escape,
+                // boleh mengandung | dan tab).
+                let mut it = v.splitn(3, '|');
+                let done = it.next().unwrap_or("0") == "1";
+                let date = it.next().and_then(|d| d.parse::<i64>().ok())
+                    .unwrap_or_else(today_days);
+                let task = unesc_field(it.next().unwrap_or(""));
+                if !task.trim().is_empty() {
+                    todos.push((done, task, date));
+                }
             } else if let Some(v) = line.strip_prefix("todo=") {
+                // Format lama todo=done|task: migrasi ke hari ini.
                 let (done, task) = v.split_once('|').unwrap_or(("0", v));
                 if !task.trim().is_empty() {
-                    todos.push((done == "1", task.to_string()));
+                    todos.push((done == "1", task.to_string(), today_days()));
                 }
             }
         }
     }
     (water, todos)
 }
-fn save_state(water_ml: u32, todos: &[(bool, String)]) {
+fn save_state(water_ml: u32, todos: &[(bool, String, i64)]) {
     let path = state_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut out = format!("water_ml={water_ml}\n");
-    for (done, task) in todos {
-        out += &format!("todo={}|{}\n", if *done { 1 } else { 0 }, task.replace('\n', " "));
+    for (done, task, date) in todos {
+        out += &format!("todo2={}|{}|{}\n", if *done { 1 } else { 0 }, date,
+                        esc_field(task));
     }
     let _ = std::fs::write(path, out);
 }
@@ -1091,39 +1111,68 @@ impl State {
         let view_h = (oh - 72.0) - 88.0;
         (content - view_h).max(0.0)
     }
-    /* Lebar pill idle: standar, atau mengikuti baris lirik aktif
-       saat lirik on + musik play (thumb + teks + equalizer).
-       Diukur ulang hanya saat baris berganti. */
-    fn idle_width(&mut self) -> f32 {
-        if self.toast.is_some() || !self.lyrics_on || !self.media.playing {
-            // Fit-content seperti preview: tanpa equalizer pill
-            // menyusut, tidak menyisakan celah kosong di kanan.
-            return if self.media.playing { IDLE_W } else { 224.0 };
+    /* Skala pill idle dari setting Notch size (auto/100=1,
+       115/130/150). Diterapkan ke seluruh pill idle (lebar,
+       tinggi, padding, maskot, ring, font, eq, pill lirik);
+       panel terbuka tetap ukuran terkunci preview. */
+    fn idle_scale(&self) -> f32 {
+        match self.full.value("notchSize").as_str() {
+            "115" => 1.15,
+            "130" => 1.30,
+            "150" => 1.50,
+            _ => 1.0,
         }
-        let Some((idx, active)) = self.lyric_active() else { return IDLE_W };
+    }
+    fn idle_h(&self) -> f32 { IDLE_H * self.idle_scale() }
+    /* Lebar pill idle fit-content preview: padding 26, gap 8,
+       maskot 42, ring 22, persen 12.5, jam 24, eq 25 (hanya
+       saat play + toggle equalizer), min 210. Toggle maskot/
+       baterai (ringMode off) / eq dihormati. Pill lirik:
+       thumb 30 + teks 16 + pad total 123, maks 643, min 210. */
+    fn idle_width(&mut self) -> f32 {
+        let sc = self.idle_scale();
+        if self.toast.is_some() || !self.lyrics_on || !self.media.playing {
+            let mut w = 52.0; // padding 26 x2
+            let mut parts = 0;
+            if self.full.on("mascot") { w += 42.0; parts += 1; }
+            let (pct, _) = battery();
+            if pct.is_some() && self.full.value("ringMode") != "off" {
+                w += 22.0 + 8.0
+                    + self.measure_text(&format!("{}%", pct.unwrap()), 12.5, true);
+                parts += 1;
+            }
+            let lt = unsafe { GetLocalTime() };
+            let clock = format!("{:02}:{:02}", lt.wHour, lt.wMinute);
+            w += self.measure_text(&clock, 24.0, true);
+            parts += 1;
+            if self.media.playing && self.full.on("equalizer") {
+                w += 25.0; parts += 1;
+            }
+            w += 8.0 * (parts - 1).max(0) as f32;
+            return (w.max(IDLE_W)) * sc;
+        }
+        let Some((idx, active)) = self.lyric_active() else {
+            return IDLE_W * sc;
+        };
         let line = self.lyric_lines[idx[active]].1.trim().to_string();
         if line.is_empty() {
-            return IDLE_W;
+            return IDLE_W * sc;
         }
         if line != self.lyric_pill_line {
             let max_text = LYRIC_PILL_MAX_W - LYRIC_PILL_PAD;
             let mut text = line.clone();
-            if self.measure_text(&text, 14.5, true) > max_text {
-                // Baris sangat panjang: potong seperlunya + ellipsis
-                // sampai muat di lebar maksimum, bukan 30 karakter.
+            if self.measure_text(&text, 16.0, true) > max_text {
                 let mut chars: Vec<char> = line.chars().collect();
                 while chars.len() > 8 {
                     chars.pop();
                     text = chars.iter().collect::<String>().trim_end().to_string() + "…";
-                    if self.measure_text(&text, 14.5, true) <= max_text {
+                    if self.measure_text(&text, 16.0, true) <= max_text {
                         break;
                     }
                 }
             }
-            self.lyric_pill_w = (self.measure_text(&text, 14.5, true) + LYRIC_PILL_PAD)
+            self.lyric_pill_w = (self.measure_text(&text, 16.0, true) + LYRIC_PILL_PAD)
                 .clamp(IDLE_W, LYRIC_PILL_MAX_W);
-            /* Crossfade ke baris baru (hanya saat pill idle tampil;
-               kalau panel terbuka, ganti langsung tanpa fade). */
             if !self.expanded && !self.lyric_pill_text.is_empty() {
                 self.lyric_pill_prev = std::mem::replace(&mut self.lyric_pill_text, text);
                 self.lyric_pill_fade = 0.0;
@@ -1134,7 +1183,7 @@ impl State {
             }
             self.lyric_pill_line = line;
         }
-        self.lyric_pill_w
+        self.lyric_pill_w * sc
     }
     fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: D2D1_COLOR_F) {
         unsafe {
@@ -1216,71 +1265,73 @@ impl State {
     /* Kucing idle persis mockup preview: badan terisi gelap
        #26262b, garis pink, mata putih, hidung/mulut/kumis,
        ekor melengkung kanan. (cat() outline dipakai toast.) */
-    fn cat_preview(&self, x: f32, cy: f32, a: f32) {
+    fn cat_preview(&self, x: f32, cy: f32, a: f32, s: f32) {
         let pink = color(0.98, 0.31, 0.42, a);
         let fur = color(0.15, 0.15, 0.17, a);
         // ekor
-        self.line(x + 27.0, cy + 9.0, x + 33.0, cy + 4.0, 2.4, pink);
-        self.line(x + 33.0, cy + 4.0, x + 34.0, cy - 4.0, 2.4, pink);
+        self.line(x + 27.0 * s, cy + 9.0 * s, x + 33.0 * s, cy + 4.0 * s, 2.4 * s, pink);
+        self.line(x + 33.0 * s, cy + 4.0 * s, x + 34.0 * s, cy - 4.0 * s, 2.4 * s, pink);
         // telinga
-        for (ex, dir) in [(x + 6.0, -1.0f32), (x + 24.0, 1.0f32)] {
+        for (ex, dir) in [(x + 6.0 * s, -1.0f32), (x + 24.0 * s, 1.0f32)] {
             unsafe {
                 if let Ok(geo) = self.factory.CreatePathGeometry() {
                     if let Ok(sink) = geo.Open() {
-                        sink.BeginFigure(Vector2 { X: ex, Y: cy - 4.0 }, D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLine(Vector2 { X: ex + dir * 2.0, Y: cy - 13.0 });
-                        sink.AddLine(Vector2 { X: ex + dir * -6.0, Y: cy - 8.0 });
+                        sink.BeginFigure(Vector2 { X: ex, Y: cy - 4.0 * s }, D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLine(Vector2 { X: ex + dir * 2.0 * s, Y: cy - 13.0 * s });
+                        sink.AddLine(Vector2 { X: ex + dir * -6.0 * s, Y: cy - 8.0 * s });
                         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                         let _ = sink.Close();
                         self.rt.FillGeometry(&geo, &self.brush(fur), None);
-                        self.rt.DrawGeometry(&geo, &self.brush(pink), 1.5, None);
+                        self.rt.DrawGeometry(&geo, &self.brush(pink), 1.5 * s, None);
                     }
                 }
             }
         }
         // kepala
         unsafe {
-            let e = D2D1_ELLIPSE { point: Vector2 { X: x + 15.0, Y: cy + 1.0 },
-                                   radiusX: 12.5, radiusY: 11.0 };
+            let e = D2D1_ELLIPSE { point: Vector2 { X: x + 15.0 * s, Y: cy + 1.0 * s },
+                                   radiusX: 12.5 * s, radiusY: 11.0 * s };
             self.rt.FillEllipse(&e, &self.brush(fur));
-            self.rt.DrawEllipse(&e, &self.brush(pink), 1.5, None);
+            self.rt.DrawEllipse(&e, &self.brush(pink), 1.5 * s, None);
         }
-        for ex in [x + 11.0, x + 19.0] {
-            self.circle(ex, cy, 1.6, color(1.0, 1.0, 1.0, a), true);
+        for ex in [x + 11.0 * s, x + 19.0 * s] {
+            self.circle(ex, cy, 1.6 * s, color(1.0, 1.0, 1.0, a), true);
         }
-        self.tri(x + 15.0, cy + 3.5, 1.6, 1.0, pink);
-        self.line(x + 15.0, cy + 5.0, x + 12.5, cy + 6.5, 1.1, color(1.0,1.0,1.0,a));
-        self.line(x + 15.0, cy + 5.0, x + 17.5, cy + 6.5, 1.1, color(1.0,1.0,1.0,a));
+        self.tri(x + 15.0 * s, cy + 3.5 * s, 1.6 * s, 1.0, pink);
+        self.line(x + 15.0 * s, cy + 5.0 * s, x + 12.5 * s, cy + 6.5 * s, 1.1 * s, color(1.0,1.0,1.0,a));
+        self.line(x + 15.0 * s, cy + 5.0 * s, x + 17.5 * s, cy + 6.5 * s, 1.1 * s, color(1.0,1.0,1.0,a));
         for (x1, y1, x2, y2) in [(2.0,2.0,7.0,3.0),(2.5,6.0,7.0,5.0),
                                   (28.0,2.0,23.0,3.0),(27.5,6.0,23.0,5.0)] {
-            self.line(x + x1, cy + y1, x + x2, cy + y2, 1.0, color(1.0,1.0,1.0,0.65*a));
+            self.line(x + x1 * s, cy + y1 * s, x + x2 * s, cy + y2 * s, 1.0 * s, color(1.0,1.0,1.0,0.65*a));
         }
     }
     /* Ring baterai idle persis preview: lingkaran hijau redup,
        arc terang sebanding persen, petir di tengah. */
-    fn batt_ring(&self, cx: f32, cy: f32, pct: u8, charging: bool, a: f32) {
-        let r = 9.0;
+    fn batt_ring(&self, cx: f32, cy: f32, pct: u8, charging: bool, a: f32, s: f32) {
+        let r = 9.5 * s; // diameter luar 22 (ring preview)
         unsafe {
             let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
-            self.rt.DrawEllipse(&e, &self.brush(color(0.19,0.82,0.35,0.25*a)), 3.2, None);
+            self.rt.DrawEllipse(&e, &self.brush(color(0.19,0.82,0.35,0.25*a)), 3.2 * s, None);
         }
         let steps = ((pct as f32 / 100.0) * 40.0).ceil() as i32;
         for i in 0..steps {
             let t0 = -std::f32::consts::FRAC_PI_2 + (i as f32 / 40.0) * std::f32::consts::TAU;
             let t1 = -std::f32::consts::FRAC_PI_2 + ((i + 1) as f32 / 40.0) * std::f32::consts::TAU;
             self.line(cx + r * t0.cos(), cy + r * t0.sin(),
-                      cx + r * t1.cos(), cy + r * t1.sin(), 3.2,
+                      cx + r * t1.cos(), cy + r * t1.sin(), 3.2 * s,
                       color(0.19, 0.82, 0.35, a));
         }
         if charging {
-            self.text("⚡", cx - 7.0, cy - 7.0, 14.0, 11.0, true,
+            self.text("⚡", cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 11.0 * s, true,
                       color(0.19, 0.82, 0.35, a), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
-    fn eq(&self, x: f32, cy: f32, t: f32, a: f32) {
+    fn eq(&self, x: f32, cy: f32, t: f32, a: f32, s: f32) {
+        // Preview: 4 bar lebar 4, gap 3 (total 25), tinggi maks 20.
         for i in 0..4 {
-            let h = 4.0 + 9.0 * (0.5 + 0.5 * (t * 6.0 + i as f32 * 1.7).sin());
-            self.rrect(x + i as f32 * 6.0, cy - h / 2.0, 3.5, h, 1.7, color(1.0, 1.0, 1.0, 0.9 * a));
+            let h = (4.0 + 16.0 * (0.5 + 0.5 * (t * 6.0 + i as f32 * 1.7).sin())) * s;
+            self.rrect(x + i as f32 * 7.0 * s, cy - h / 2.0, 4.0 * s, h,
+                       2.0 * s, color(1.0, 1.0, 1.0, 0.9 * a));
         }
     }
     /* Slider: track + fill + thumb. Rect sama dipakai hit-test. */
@@ -1414,7 +1465,7 @@ impl State {
             vol,
             pin: (x + 24.0, 24.0),
             lyric_btn: (x + 52.0, ctrl_y),
-            lyric_col: (x + 356.0, (self.w - 380.0).max(0.0)),
+            lyric_col: (x + 352.0, (self.w - 352.0 - 18.0).max(0.0)), // divider x336, list x352 preview
         }
     }
 
@@ -1595,14 +1646,37 @@ impl State {
         Some((idx, active))
     }
 
-    fn draw_lyrics(&self, a: f32) {
-        let g = self.music_geom();
-        let (lx, lw) = g.lyric_col;
+    /* Baris lirik panel: (indeks lyric_lines, y relatif, tinggi).
+       Semua baris bermakna, wrap (tidak truncate), font 16.5,
+       padding 7/11 preview. Satu sumber geometri draw+klik. */
+    fn lyric_rows(&self) -> Vec<(usize, f32, f32)> {
+        let (_, lw) = self.music_geom().lyric_col;
+        let text_w = (lw - 22.0).max(40.0);
+        let mut rows = Vec::new();
+        let mut y = 0.0f32;
+        for (i, (_, t)) in self.lyric_lines.iter().enumerate() {
+            if !t.chars().any(|c| c.is_alphanumeric()) {
+                continue;
+            }
+            let h = self.wrap_height(t.trim(), text_w, 16.5, true) + 14.0;
+            rows.push((i, y, h));
+            y += h;
+        }
+        rows
+    }
+    fn lyric_view(&self) -> (f32, f32, f32, f32) {
+        // (list_x, list_w, top, bottom) divider 336, list x352.
+        let (lx, lw) = self.music_geom().lyric_col;
+        (lx, lw, 14.0, (self.h - 72.0).max(60.0))
+    }
+    fn draw_lyrics(&mut self, a: f32) {
+        let (lx, lw, top, bottom) = self.lyric_view();
         if lw < 80.0 {
             return;
         }
-        let yo = self.full_y();
-        self.line(lx - 12.0, 44.0 + yo, lx - 12.0, 182.0 + yo, 1.0, color(0.25, 0.25, 0.28, a));
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        self.line(x + 336.0, 44.0, x + 336.0, bottom, 1.0,
+                  color(1.0, 1.0, 1.0, a * 0.12));
         let status = if !self.media.available {
             Some("Lyrics will appear here")
         } else if self.lyric_state == "loading" || self.lyric_state.is_empty() {
@@ -1613,27 +1687,69 @@ impl State {
             None
         };
         if let Some(text) = status {
-            self.text(text, lx, 100.0 + yo, lw, 15.0, false,
-                      color(0.62, 0.62, 0.66, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.text(text, lx, (top + bottom) / 2.0 - 11.0, lw, 16.0, true,
+                      color(0.914, 0.894, 0.847, a * 0.42),
+                      DWRITE_TEXT_ALIGNMENT_CENTER);
             return;
         }
-        if let Some((idx, active)) = self.lyric_active() {
-            let show = 6usize;
-            let start = active.saturating_sub(2).min(idx.len().saturating_sub(show));
-            for n in 0..show {
-                let Some(&i) = idx.get(start + n) else { break };
-                let y = 42.0 + yo + n as f32 * 24.0;
-                let dist = (start + n).abs_diff(active);
-                if start + n == active {
-                    self.text(&truncate(&self.lyric_lines[i].1, 34), lx, y, lw, 16.5, true,
-                              color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-                } else {
-                    let alpha = a * (0.62 - 0.13 * dist.min(3) as f32);
-                    self.text(&truncate(&self.lyric_lines[i].1, 38), lx, y + 2.0, lw, 13.5, false,
-                              color(0.75, 0.75, 0.78, alpha), DWRITE_TEXT_ALIGNMENT_LEADING);
+        let rows = self.lyric_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let total = rows.last().map(|r| r.1 + r.2).unwrap_or(0.0);
+        let view_h = bottom - top;
+        let max_scroll = (total - view_h).max(0.0);
+        let synced = self.lyric_state == "synced";
+        let active_row = if synced {
+            self.lyric_active().and_then(|(idx, active)| {
+                let line_idx = idx[active];
+                rows.iter().position(|r| r.0 == line_idx)
+            })
+        } else {
+            None // plain: tanpa highlight/seek salah
+        };
+        // Auto-scroll center baris aktif, kecuali hold manual 4 dtk.
+        let now = unsafe {
+            windows::Win32::System::SystemInformation::GetTickCount64()
+        };
+        if let Some(ar) = active_row {
+            if now >= self.lyric_hold_until {
+                let (_, ry, rh) = rows[ar];
+                let target = (ry + rh / 2.0 - view_h / 2.0).clamp(0.0, max_scroll);
+                self.lyric_scroll += (target - self.lyric_scroll) * 0.22;
+                if (target - self.lyric_scroll).abs() < 0.5 {
+                    self.lyric_scroll = target;
                 }
             }
         }
+        self.lyric_scroll = self.lyric_scroll.clamp(0.0, max_scroll);
+        let scroll = self.lyric_scroll;
+        let (mx, my) = self.full.mouse;
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(lx, top, lw, view_h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        for (n, (i, ry, rh)) in rows.iter().enumerate() {
+            let y = top + ry - scroll;
+            if y + rh < top || y > bottom {
+                continue;
+            }
+            let is_active = Some(n) == active_row;
+            let hover = mx >= lx && mx <= lx + lw && my >= y && my <= y + rh;
+            if is_active {
+                self.rrect(lx, y, lw, rh, 10.0, color(0.0, 0.0, 0.0, a * 0.55));
+            } else if hover {
+                self.rrect(lx, y, lw, rh, 10.0, color(1.0, 1.0, 1.0, a * 0.07));
+            }
+            let c = if is_active {
+                color(1.0, 1.0, 1.0, a)
+            } else {
+                color(0.914, 0.894, 0.847, a * 0.42) // rgba(233,228,216,.42)
+            };
+            self.text_wrap(self.lyric_lines[*i].1.trim(), lx + 11.0, y + 7.0,
+                           lw - 22.0, 16.5, true, c);
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
     }
 
     fn draw_music(&mut self, x: f32, w: f32, a: f32, slide: f32) {
@@ -1875,13 +1991,14 @@ impl State {
     fn draw(&mut self, hwnd: HWND) {
         let (w, h) = (self.w, self.h);
         let x = (WIN_W as f32 - w) / 2.0;
-        let open = ((h - IDLE_H) / (self.open_size().1 - IDLE_H)).clamp(0.0, 1.0);
+        let idle_h = self.idle_h();
+        let open = ((h - idle_h) / (self.open_size().1 - idle_h).max(1.0)).clamp(0.0, 1.0);
         unsafe {
             let rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
             let _ = self.rt.BindDC(self.mem_dc, &rc);
             self.rt.BeginDraw();
             self.rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-            let radius = 22.0 + 18.0 * open;
+            let radius = 30.0 * self.idle_scale() + (40.0 - 30.0 * self.idle_scale()) * open; // radius bawah idle 30 preview
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: rect(x, -radius, w, h + radius), radiusX: radius, radiusY: radius },
                 &self.brush(color(0.0, 0.0, 0.0, 0.96)),
@@ -1896,73 +2013,92 @@ impl State {
                     let label = if count > 1 {
                         format!("{} · {} new", n.app, count)
                     } else { n.app.clone() };
-                    self.text(&truncate(&label, 30), x + 48.0, 6.0, w - 60.0, 13.0, true,
+                    self.text(&truncate(&label, 30), x + 48.0, h / 2.0 - 17.0, w - 60.0, 13.0, true,
                               color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
                     self.text(&truncate(&format!("{} {}", n.title, n.body), 38),
-                              x + 48.0, 23.0, w - 60.0, 12.5, false,
+                              x + 48.0, h / 2.0 + 1.0, w - 60.0, 12.5, false,
                               color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
                 } else if self.lyrics_on && self.media.playing
                     && self.lyric_active().is_some()
                 {
-                    /* Pill lirik (hanya setelah toggle): thumb album
-                       + baris aktif, equalizer kanan. */
+                    /* Pill lirik preview: thumb 30 r8, teks 16,
+                       pad total 123, eq 25 kanan, padding 26. */
+                    let sc = self.idle_scale();
                     let line = self.lyric_active()
                         .map(|(idx, active)| self.lyric_lines[idx[active]].1.clone())
                         .unwrap_or_default();
-                    // Teks penuh; pill sudah melebar mengikuti baris ini.
                     let shown = if self.lyric_pill_line == line.trim()
                         && !self.lyric_pill_text.is_empty() {
                         self.lyric_pill_text.clone()
                     } else { line };
-                    if !self.draw_art(x + 12.0, h / 2.0 - 14.0, 28.0, a) {
-                        self.cat(x + 26.0, h / 2.0, 0.8, a);
+                    self.rrect(x + 26.0 * sc, h / 2.0 - 15.0 * sc, 30.0 * sc, 30.0 * sc,
+                               8.0 * sc, color(0.16, 0.16, 0.18, a));
+                    if !self.draw_art(x + 26.0 * sc, h / 2.0 - 15.0 * sc, 30.0 * sc, a) {
+                        self.cat(x + 41.0 * sc, h / 2.0, 0.8 * sc, a);
                     }
-                    /* Ganti baris: lama geser naik memudar, baru
-                       naik masuk (crossfade 0,45 dtk, smoothstep). */
                     let f = self.lyric_pill_fade.clamp(0.0, 1.0);
                     let e = f * f * (3.0 - 2.0 * f);
                     if f < 1.0 && !self.lyric_pill_prev.is_empty() {
-                        self.text(&self.lyric_pill_prev.clone(), x + 48.0,
-                                  h / 2.0 - 10.0 - e * 8.0, w - LYRIC_PILL_PAD,
-                                  14.5, true, color(1.0, 1.0, 1.0, a * (1.0 - e)),
+                        self.text(&self.lyric_pill_prev.clone(), x + 64.0 * sc,
+                                  h / 2.0 - 11.0 * sc - e * 8.0 * sc,
+                                  (w - LYRIC_PILL_PAD * sc).max(0.0),
+                                  16.0 * sc, true, color(1.0, 1.0, 1.0, a * (1.0 - e)),
                                   DWRITE_TEXT_ALIGNMENT_LEADING);
                     }
-                    self.text(&shown, x + 48.0, h / 2.0 - 10.0 + (1.0 - e) * 8.0,
-                              w - LYRIC_PILL_PAD, 14.5, true,
+                    self.text(&shown, x + 64.0 * sc,
+                              h / 2.0 - 11.0 * sc + (1.0 - e) * 8.0 * sc,
+                              (w - LYRIC_PILL_PAD * sc).max(0.0), 16.0 * sc, true,
                               color(1.0, 1.0, 1.0, a * e),
                               DWRITE_TEXT_ALIGNMENT_LEADING);
-                    self.eq(x + w - 30.0, h / 2.0, t, a);
+                    if self.full.on("equalizer") {
+                        self.eq(x + w - 51.0 * sc, h / 2.0, t, a, sc);
+                    }
                 } else if w < 100.0 {
                     self.cat(x + w / 2.0, h / 2.0, 1.0, a);
                 } else {
-                /* Idle persis mockup preview: urutan kucing,
-                   ring baterai, persen, jam, equalizer (hanya
-                   saat musik play), gap 7-9px, padding 20px
-                   kiri/kanan, lebar fit-content. */
-                let mut cx = x + 20.0;
+                /* Idle skala preview: padding 26, gap 8, maskot
+                   42x34, ring 22, persen 12.5 #7ee2a8, jam 24,
+                   eq 25x20 hanya saat play. Semua x skala
+                   Notch size. Lebar fit-content (idle_width). */
+                let sc = self.idle_scale();
+                let mut cx = x + 26.0 * sc;
+                let mut first = true;
                 if self.full.on("mascot") {
-                    self.cat_preview(cx, h / 2.0 + 2.0, a);
-                    cx += 43.0;
+                    // cat_preview basis 34 lebar -> skala 42/34.
+                    self.cat_preview(cx, h / 2.0 + 2.0 * sc, a, sc * 42.0 / 34.0);
+                    cx += 42.0 * sc;
+                    first = false;
                 }
                 let (pct, charging) = battery();
                 if let Some(p) = pct {
-                    self.batt_ring(cx + 9.5, h / 2.0, p, charging, a);
-                    cx += 24.0;
-                    self.text(&format!("{}%", p), cx, h / 2.0 - 9.0, 38.0, 13.5, true,
-                              color(0.45, 0.85, 0.55, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-                    cx += 45.0;
+                    if self.full.value("ringMode") != "off" {
+                        if !first { cx += 8.0 * sc; }
+                        self.batt_ring(cx + 11.0 * sc, h / 2.0, p, charging, a, sc);
+                        cx += 22.0 * sc + 8.0 * sc;
+                        let pct_s = format!("{}%", p);
+                        let pct_w = self.measure_text(&pct_s, 12.5, true) * sc;
+                        self.text(&pct_s, cx, h / 2.0 - 8.0 * sc, pct_w + 4.0,
+                                  12.5 * sc, true,
+                                  color(0.494, 0.886, 0.659, a),
+                                  DWRITE_TEXT_ALIGNMENT_LEADING);
+                        cx += pct_w;
+                        first = false;
+                    }
                 }
-                self.text(&clock, cx, h / 2.0 - 13.0, 62.0, 20.0, true,
-                          color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-                cx += 70.0;
-                if self.media.playing {
-                    self.eq(cx, h / 2.0, t, a);
+                if !first { cx += 8.0 * sc; }
+                let clock_w = self.measure_text(&clock, 24.0, true) * sc;
+                self.text(&clock, cx, h / 2.0 - 15.0 * sc, clock_w + 4.0,
+                          24.0 * sc, true, color(1.0, 1.0, 1.0, a),
+                          DWRITE_TEXT_ALIGNMENT_LEADING);
+                cx += clock_w;
+                if self.media.playing && self.full.on("equalizer") {
+                    self.eq(cx + 8.0 * sc, h / 2.0, t, a, sc);
                 }
                 }
             }
             if open > 0.35 {
                 let a = ((open - 0.35) / 0.65).clamp(0.0, 1.0);
-                let ha = if (self.page == 5 && !self.full.ai_chat) || self.full.all_open { 0.0 } else { a };
+                let ha = if self.page == 5 || self.full.all_open { 0.0 } else { a }; // Ask AI: header generik mati (pill + chat preview)
                 // Pin kiri atas: aktif = lingkaran aksen penuh.
                 let g = self.music_geom();
                 if self.pinned {
@@ -1986,7 +2122,7 @@ impl State {
                 let batt = pct.map(|p| format!("{}{}%  ", if charging { "⚡" } else { "" }, p))
                     .unwrap_or_default();
                 let mut head_left = x + 46.0;
-                if !self.full.all_open && self.page != 0 && !(self.page == 5 && !self.full.ai_chat) {
+                if !self.full.all_open && self.page != 0 && self.page != 5 {
                     // Warna judul inline preview (bukan warna dock):
                     // Prayer/OCR biru, Clipboard/Notes/Notifications
                     // kuning, Calendar merah, Translate hijau,
@@ -2027,9 +2163,9 @@ impl State {
                           avail, head_size, true,
                           color(1.0, 1.0, 1.0, ha), DWRITE_TEXT_ALIGNMENT_CENTER);
                 if self.media.playing {
-                    self.eq(x + w - 68.0, 24.0, t, ha);
+                    self.eq(x + w - 68.0, 24.0, t, ha, 1.0);
                 }
-                {
+                if self.page != 5 {
                     // Tombol expand/collapse kanan atas semua halaman
                     // (28px, preview): 680x364, Notifications 840x520.
                     let (bx, by) = (x + w - 26.0, 25.0);
@@ -2070,7 +2206,7 @@ impl State {
                                   color(0.65, 0.65, 0.68, a), DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
-                if !(self.page == 5 && !self.full.ai_chat) {
+                if self.page != 5 {
                     self.draw_dock(x, w, h, a);
                 }
                 self.draw_overlays(x, w, h, a);
@@ -2157,9 +2293,8 @@ impl State {
                 // kursor benar-benar keluar dari rect ini, jadi
                 // pill yang melebar saat collapse / ganti baris
                 // tidak membuka lagi kursor yang diam/wiggle.
-                let idle_target_w = if self.toast.is_none() && self.lyrics_on
-                    && self.media.playing { self.lyric_pill_w } else { IDLE_W };
-                let inside_idle = in_rect(idle_target_w, IDLE_H);
+                let idle_target_w = self.idle_width();
+                let inside_idle = in_rect(idle_target_w, self.idle_h());
                 if self.expanded {
                     /* Toggle lirik off: panel menyusut 650->494
                        terpusat, tepi kiri geser kanan melewati
@@ -2198,6 +2333,9 @@ impl State {
                         || self.pinned || self.drag != Drag::None
                         || !self.full.focus.is_empty();
                 }
+                if self.expanded && self.last_cursor != (pt.x, pt.y) {
+                    self.full.needs_draw = true; // hover X/baris lirik
+                }
                 self.last_cursor = (pt.x, pt.y);
                 let mut wr2 = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut wr2);
@@ -2209,7 +2347,14 @@ impl State {
            GetAsyncKeyState edge-triggered. Panel tetap terbuka. */
         {
             let esc = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
-            if esc && !self.esc_down && self.expanded && self.page == 5 {
+            if esc && !self.esc_down && self.full.focus == "todo" {
+                // Esc batalkan Add/Edit inline, panel tetap terbuka.
+                self.full.todo_adding = false;
+                self.full.todo_edit = None;
+                self.full.todo_input.clear();
+                self.full.focus = "";
+                self.full.needs_draw = true;
+            } else if esc && !self.esc_down && self.expanded && self.page == 5 {
                 if self.full.ai_chat {
                     self.full.ai_chat = false;
                     self.hover_hold_w = 720.0;
@@ -2268,6 +2413,8 @@ impl State {
                 self.lyric_lines = lines;
                 self.lyric_last_active = 0;
                 self.lyric_active_key.clear();
+                self.lyric_scroll = 0.0;
+                self.lyric_hold_until = 0;
             }
         }
         if self.lyrics_on {
@@ -2373,9 +2520,9 @@ impl State {
         let (tw, th) = if self.expanded {
             (open_w, open_h)
         } else if minimal {
-            (64.0, 55.0)
+            (64.0 * self.idle_scale(), self.idle_h())
         } else {
-            (idle_w, IDLE_H)
+            (idle_w, self.idle_h())
         };
         /* Pill lirik idle: spring lebar lebih lambat (settle
            ±0,85 dtk, bukan ±0,55) supaya ganti baris terasa smooth,
@@ -2450,7 +2597,7 @@ impl State {
         let g = self.music_geom();
         // Pill Ask AI: header (pin/expand) tidak digambar, jadi
         // kliknya jangan ditelan handler header tak terlihat.
-        if self.page == 5 && !self.full.ai_chat && !self.full.all_open {
+        if self.page == 5 && !self.full.all_open {
             return self.full_click(cx, cy);
         }
         if (cx - g.pin.0).hypot(cy - g.pin.1) <= 15.0 {
@@ -2500,25 +2647,14 @@ impl State {
                     self.hover_hold_w = if self.lyrics_on { 0.0 } else { LYRICS_W };
                     return true;
                 }
-                if self.lyrics_on && self.lyric_state == "synced" {
-                    let (lx, lw) = g.lyric_col;
-                    let yo = self.full_y();
-                    if cx >= lx - 6.0 && cx <= lx + lw && cy >= 38.0 + yo && cy < 42.0 + yo + 6.0 * 24.0 {
-                        if let Some((idx, active)) = self.lyric_active() {
-                            let show = 6usize;
-                            let start = active.saturating_sub(2)
-                                .min(idx.len().saturating_sub(show));
-                            let n = ((cy - 42.0 - yo) / 24.0).floor().max(0.0) as usize;
-                            if let Some(&i) = idx.get(start + n) {
-                                let t = self.lyric_lines[i].0;
-                                self.media.position = t;
-                                self.media_at = unsafe {
-                                    windows::Win32::System::SystemInformation::GetTickCount64()
-                                };
-                                media_seek(t);
-                                return true;
-                            }
-                        }
+                if self.lyrics_on {
+                    let (lx, lw, top, bottom) = self.lyric_view();
+                    if cx >= lx && cx <= lx + lw && cy >= top && cy <= bottom {
+                        // Drag = scroll manual (hold 4 dtk);
+                        // klik tanpa geser = seek (drag_end).
+                        self.drag = Drag::LyricScroll;
+                        self.full.drag_start = (cx, cy, self.lyric_scroll, false);
+                        return true;
                     }
                 }
                 if (cx - g.prev.0).hypot(cy - g.prev.1) <= 18.0 {
@@ -2619,12 +2755,44 @@ impl State {
                     }
                 }
             }
+            Drag::LyricScroll => {
+                let (sx, sy, start, _) = self.full.drag_start;
+                if (cx - sx).abs() + (cy - sy).abs() > 5.0 {
+                    self.full.drag_start.3 = true;
+                }
+                if self.full.drag_start.3 {
+                    self.lyric_scroll = (start + (sy - cy)).max(0.0);
+                    self.lyric_hold_until = unsafe {
+                        windows::Win32::System::SystemInformation::GetTickCount64()
+                    } + 4000;
+                }
+            }
             Drag::ListScroll | Drag::DockScroll => self.full_drag(cx, cy),
             Drag::None => {}
         }
     }
 
     fn drag_end(&mut self) {
+        if self.drag == Drag::LyricScroll && !self.full.drag_start.3
+            && self.lyric_state == "synced"
+        {
+            // Klik baris lirik: seek + reset hold (auto-scroll lagi).
+            let (_, cy, _, _) = self.full.drag_start;
+            let (_, _, top, _) = self.lyric_view();
+            for (i, ry, rh) in self.lyric_rows() {
+                let y = top + ry - self.lyric_scroll;
+                if cy >= y && cy <= y + rh {
+                    let t = self.lyric_lines[i].0;
+                    self.media.position = t;
+                    self.media_at = unsafe {
+                        windows::Win32::System::SystemInformation::GetTickCount64()
+                    };
+                    media_seek(t);
+                    self.lyric_hold_until = 0;
+                    break;
+                }
+            }
+        }
         self.full_drag_end();
         if self.drag == Drag::Seek && self.media.duration > 0.0 {
             media_seek(self.media.position);
@@ -3259,6 +3427,8 @@ fn run() -> std::result::Result<(), String> {
                 lyric_pill_fade: 1.0,
                 lyric_last_active: 0,
                 lyric_active_key: String::new(),
+                lyric_scroll: 0.0,
+                lyric_hold_until: 0,
                 hover_latch: false,
                 hover_hold_w: 0.0,
                 last_cursor: (-1, -1),
