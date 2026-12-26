@@ -132,6 +132,8 @@ struct State {
     lyric_pill_w: f32,
     lyric_pill_prev: String, // baris sebelumnya untuk crossfade
     lyric_pill_fade: f32, // 0..1 progres crossfade baris lirik pill
+    lyric_last_active: usize, // hysteresis: baris aktif terakhir
+    lyric_active_key: String, // lagu pemilik lyric_last_active
     hover_latch: bool, // latch: kursor diam tidak membuka ulang pill
     hover_hold_w: f32, // >0: tahan panel terbuka selebar ini (toggle lirik off)
     last_cursor: (i32, i32),
@@ -355,6 +357,27 @@ fn spawn_media_poll() -> Receiver<MediaInfo> {
                     let end = tl.EndTime().map(|p| p.Duration as f64 / 1e7).unwrap_or(0.0);
                     info.duration = (end - start).max(0.0);
                     info.position = (info.position - start).clamp(0.0, info.duration.max(0.0));
+                    /* Position adalah snapshot per LastUpdatedTime, dan
+                       banyak app (Chrome/Spotify) hanya memperbaruinya
+                       sesekali. Tanpa koreksi umur snapshot, ekstrapolasi
+                       di UI lari ke depan lalu reset mundur tiap poll
+                       (sawtooth) — baris lirik aktif flip-flop antara
+                       dua baris. Tambahkan umur snapshot saat playing. */
+                    if info.playing {
+                        if let Ok(updated) = tl.LastUpdatedTime() {
+                            // DateTime: 100ns sejak 1601-01-01 UTC.
+                            let updated_unix =
+                                updated.UniversalTime as f64 / 1e7 - 11_644_473_600.0;
+                            let now_unix = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                            let age = now_unix - updated_unix;
+                            if (0.0..=30.0).contains(&age) {
+                                info.position = (info.position + age)
+                                    .clamp(0.0, info.duration.max(0.0));
+                            }
+                        }
+                    }
                 }
                 if info.title.is_empty() && info.artist.is_empty() {
                     info.available = false;
@@ -976,6 +999,20 @@ impl State {
                 active += 1;
             }
         }
+        /* Hysteresis: baris aktif tidak mundur hanya karena posisi
+           sumber berosilasi di sekitar batas baris (flip-flop dua
+           baris + lebar pill ikut berosilasi). Mundur hanya bila
+           posisi benar-benar jauh sebelum baris terakhir (seek
+           mundur sungguhan). */
+        if self.lyric_active_key == self.lyric_key
+            && active < self.lyric_last_active
+            && self.lyric_last_active < idx.len()
+        {
+            let last_t = self.lyric_lines[idx[self.lyric_last_active]].0;
+            if pos > last_t - 2.5 {
+                active = self.lyric_last_active;
+            }
+        }
         Some((idx, active))
     }
 
@@ -1415,8 +1452,23 @@ impl State {
             }
         }
         while let Ok(info) = self.media_rx.try_recv() {
+            /* Anti-sawtooth: lagu sama + tetap playing, posisi poll
+               yang mundur sedikit dari ekstrapolasi jangan langsung
+               dipakai (itu yang membuat lirik flip-flop); geser
+               mundur pelan-pelan saja. Mundur jauh = seek sungguhan,
+               langsung diterima. */
+            let same = info.playing && self.media.playing
+                && info.title == self.media.title
+                && info.artist == self.media.artist;
+            let prev_pos = self.media_position();
             self.media = info;
             self.media_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+            if same {
+                let back = prev_pos - self.media.position;
+                if back > 0.25 && back < 3.0 {
+                    self.media.position = prev_pos - 0.2;
+                }
+            }
         }
         /* Lirik hanya dicari setelah toggle dinyalakan (aturan
            toggle-only), dan dicari ulang tiap lagu ganti. */
@@ -1435,6 +1487,14 @@ impl State {
             if key == self.lyric_key {
                 self.lyric_state = state;
                 self.lyric_lines = lines;
+                self.lyric_last_active = 0;
+                self.lyric_active_key.clear();
+            }
+        }
+        if self.lyrics_on {
+            if let Some((_, active)) = self.lyric_active() {
+                self.lyric_last_active = active;
+                self.lyric_active_key = self.lyric_key.clone();
             }
         }
         while let Ok(list) = self.notif_rx.try_recv() {
@@ -2131,6 +2191,8 @@ fn run() -> std::result::Result<(), String> {
                 lyric_pill_w: IDLE_W,
                 lyric_pill_prev: String::new(),
                 lyric_pill_fade: 1.0,
+                lyric_last_active: 0,
+                lyric_active_key: String::new(),
                 hover_latch: false,
                 hover_hold_w: 0.0,
                 last_cursor: (-1, -1),
