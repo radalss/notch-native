@@ -1,13 +1,19 @@
-# Notch Native (prototipe)
+# Notch Native
 
-Prototipe full native Rust (Win32 + Direct2D), terpisah dari
-Notch Island (Tauri/WebView2). Tujuan: membandingkan RAM dan
-smoothness animasi tanpa browser engine.
+Konversi bertahap Notch Island (Tauri/WebView2) ke full native
+Rust (Win32 + Direct2D), tanpa browser engine. Rencana dan status
+per tahap: [NATIVE-ROADMAP.md](NATIVE-ROADMAP.md).
 
-- Hover pill: expand (spring), keluar: collapse
-- Klik panel: ganti halaman Music/Pomodoro/Water/TodoList
-- Klik kanan: keluar
-- Panel menampilkan frame time rata-rata + working set proses
+Tahap 1 (shell harian):
 
-Ini prototipe perbandingan, bukan pengganti Notch Island:
-belum ada musik/notifikasi/settings asli.
+- Hover pill: expand, keluar: collapse tanpa bounce, pin menahan terbuka
+- Idle: kucing + jam + baterai, equalizer hanya saat musik play
+- Music asli dari Windows media session: seek, prev/play/next,
+  slider volume yang bisa di-drag
+- Dock Music/Pomodoro/Water/TodoList beda warna, klik untuk pindah
+- Pomodoro jalan, Water + Todo persisten di
+  `%APPDATA%\NotchNative\state.txt`
+- Single-instance, tray menu / klik kanan pill untuk keluar
+- Panel menampilkan frame time + working set untuk perbandingan RAM
+
+Versi WebView2 tetap fallback sampai native setara.
