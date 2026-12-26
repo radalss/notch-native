@@ -1553,6 +1553,33 @@ impl State {
         groups
     }
     fn clear_notifs(&mut self, app: Option<&str>) {
+        // Animasi hapus: ghost kartu vacuum berurutan ke tombol
+        // Clear all / trash grup (lurus, tanpa muter, sama WebView).
+        if self.expanded && self.page == 15 {
+            let pad = if self.notif_full { 34.0 } else { 26.0 };
+            let px = (WIN_W as f32 - self.w) / 2.0;
+            let list_x = px + pad;
+            let list_w = self.w - pad * 2.0;
+            let now = crate::full::now_tick();
+            let mut cy = 88.0 - self.notif_scroll;
+            let mut idx = 0u64;
+            for (gapp, items) in self.notif_groups_full() {
+                let card_h = self.notif_card_h(&gapp, &items, list_w);
+                if app.map(|a| a == gapp).unwrap_or(true)
+                    && cy + card_h >= 84.0 && cy <= self.h - 68.0 {
+                    let (tx, ty) = match app {
+                        Some(_) => (list_x + list_w - 23.0, cy + 22.0),
+                        None => (list_x + list_w - 40.0, 67.0),
+                    };
+                    self.full.ghosts.push((
+                        gapp.clone(), list_x, cy, list_w, card_h,
+                        tx, ty, now + idx * 60,
+                    ));
+                    idx += 1;
+                }
+                cy += card_h + 8.0;
+            }
+        }
         let (removed, kept): (Vec<Notif>, Vec<Notif>) = self.history.drain(..)
             .partition(|n| app.map(|a| n.app == a).unwrap_or(true));
         self.history = kept;
@@ -2581,7 +2608,7 @@ impl State {
         }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0
             || (self.notif_scroll_target - self.notif_scroll).abs() > 0.05;
-        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.undo.is_some() || self.full.needs_draw || self.full.timer_running {
+        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.undo.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
             self.second = sec;
             self.draw(hwnd);
         }
@@ -2988,13 +3015,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_MOUSEHWHEEL => {
+            // Swipe dua jari horizontal: ganti halaman / scroll dock.
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                    st.full_hwheel(delta);
+                    st.draw(hwnd);
+                }
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             // Scroll daftar Notifications (wheel + two-finger).
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
-                    if st.expanded && st.page == 15 && !st.full.all_open {
+                    if unsafe { GetAsyncKeyState(0x10) } < 0 {
+                        // Shift+wheel = swipe horizontal.
+                        st.full_hwheel(-delta);
+                        st.draw(hwnd);
+                    } else if st.expanded && st.page == 15 && !st.full.all_open {
                         let max = st.notif_max_scroll();
                         st.notif_scroll_target =
                             (st.notif_scroll_target - delta / 120.0 * 56.0)

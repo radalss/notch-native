@@ -26,6 +26,10 @@ pub struct Full {
     pub shelf_new_count: usize,
     pub shelf_ghosts: Vec<(String, u64, f32)>, // vacuum hapus: path, mulai, y asal
     pub shelf_clear_at: Option<u64>, // vacuum clear-all berurutan
+    pub swipe_acc: f32, // akumulasi swipe dua jari horizontal
+    pub swipe_until: u64, // cooldown ganti halaman via swipe
+    // Ghost vacuum hapus/clear-all: label, x, y, w, h, target x/y, mulai
+    pub ghosts: Vec<(String, f32, f32, f32, f32, f32, f32, u64)>,
     pub clip: Vec<(bool, String)>,
     pub clip_search: String,
     pub last_clip: String,
@@ -139,6 +143,7 @@ impl Full {
             shelf: Vec::new(), shelf_scroll: 0.0, shelf_confirm: false,
             shelf_drag_over: false, shelf_success_at: 0, shelf_new_at: 0,
             shelf_new_count: 0, shelf_ghosts: Vec::new(), shelf_clear_at: None,
+            swipe_acc: 0.0, swipe_until: 0, ghosts: Vec::new(),
             clip: Vec::new(), clip_search: String::new(),
             last_clip: String::new(),
             notes: vec![String::new()], note_idx: 0,
@@ -177,6 +182,10 @@ impl Full {
             ("mascot", true), ("hideFullscreen", true), ("todayPage", true),
             ("dailyBackup", true), ("pageIcons", true),
             ("equalizer", true), ("showLyrics", true),
+            ("datetime", true), ("batteryPct", true),
+            ("lyricPill", true), ("albumArtPill", true),
+            ("todoShowDone", true), ("aiKeepHistory", true),
+            ("shelfRemember", true), ("notificationsPage", true),
         ] {
             f.set.insert(k.into(), v);
         }
@@ -703,6 +712,7 @@ impl State {
 
     /* Toast cat reminder + HUD volume/caps di atas dock. */
     pub fn draw_overlays(&mut self, x: f32, w: f32, h: f32, a: f32) {
+        self.draw_ghosts(a);
         if let Some((title, body, _)) = self.full.toast_msg.clone() {
             let tw = 380.0f32.min(w - 40.0);
             let tx = x + (w - tw) / 2.0;
@@ -720,6 +730,32 @@ impl State {
             self.rrect(tx, ty, tw, 46.0, 16.0, color(0.14, 0.14, 0.16, a * 0.98));
             self.txt_c(&label, tx, ty + 6.0, tw, 12.5, true, (1.0, 1.0, 1.0), a);
             self.slider(tx + 24.0, ty + 34.0, tw - 48.0, frac, a);
+        }
+    }
+    /* Ghost vacuum: kartu lurus menyusut ke tombol clear/trash,
+       tanpa muter (sama WebView), stagger dari waktu mulai. */
+    pub fn draw_ghosts(&mut self, a: f32) {
+        let now = now_tick();
+        self.full.ghosts.retain(|g| now < g.7 + 560);
+        let ghosts = self.full.ghosts.clone();
+        for (label, gx, gy, gw, gh, tx, ty, start) in ghosts {
+            if now < start {
+                continue;
+            }
+            let t = ((now - start) as f32 / 560.0).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            let scale = 1.0 - e * 0.94;
+            let cx = gx + gw / 2.0 + (tx - (gx + gw / 2.0)) * e;
+            let cy = gy + gh / 2.0 + (ty - (gy + gh / 2.0)) * e;
+            let (w2, h2) = (gw * scale, gh * scale);
+            let alpha = a * (1.0 - e) * 0.9;
+            self.rrect(cx - w2 / 2.0, cy - h2 / 2.0, w2, h2, 14.0 * scale,
+                       color(1.0, 1.0, 1.0, alpha * 0.16));
+            if scale > 0.35 {
+                self.txt(&truncate(&label, 40), cx - w2 / 2.0 + 14.0,
+                         cy - 8.0, (w2 - 24.0).max(10.0), 13.0, true,
+                         (1.0, 1.0, 1.0), alpha);
+            }
         }
     }
     pub fn toast(&mut self, title: &str, body: &str) {
@@ -2305,6 +2341,51 @@ impl State {
         }
         self.full.needs_draw = true;
     }
+    /* Swipe dua jari horizontal (WM_MOUSEHWHEEL / Shift+wheel):
+       di atas dock = scroll dock, di panel = ganti halaman
+       (akumulasi + cooldown, sama WebView). Delta positif =
+       swipe kiri = halaman berikutnya. */
+    pub fn full_hwheel(&mut self, delta: f32) {
+        if !self.expanded || self.full.all_open {
+            return;
+        }
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
+        let (mx, my) = self.full.mouse;
+        if self.page != 5 && my >= dy && my <= dy + 58.0
+            && mx >= dx && mx <= dx + dock_w {
+            self.full.dock_scroll =
+                (self.full.dock_scroll + delta / 120.0 * 62.0).max(0.0);
+            self.full.needs_draw = true;
+            return;
+        }
+        let now = now_tick();
+        if now < self.full.swipe_until {
+            return;
+        }
+        if self.full.swipe_acc * delta < 0.0 {
+            self.full.swipe_acc = 0.0;
+        }
+        self.full.swipe_acc += delta;
+        if self.full.swipe_acc.abs() >= 200.0 {
+            let dir: i32 = if self.full.swipe_acc > 0.0 { 1 } else { -1 };
+            self.full.swipe_acc = 0.0;
+            self.full.swipe_until = now + 450;
+            let next = (self.page as i32 + dir).clamp(0, 15) as usize;
+            if next != self.page {
+                self.goto(next);
+                // Dock mengikuti halaman aktif supaya labelnya kelihatan.
+                let view_w = dock_w - 227.0;
+                let slot_x = next as f32 * 62.0;
+                if slot_x < self.full.dock_scroll {
+                    self.full.dock_scroll = slot_x;
+                } else if slot_x + 62.0 > self.full.dock_scroll + view_w {
+                    self.full.dock_scroll = slot_x + 62.0 - view_w;
+                }
+            }
+            self.full.needs_draw = true;
+        }
+    }
     pub fn full_drag(&mut self, cx: f32, cy: f32) {
         let (sx, sy, start, _) = self.full.drag_start;
         let moved = (cx - sx).abs() + (cy - sy).abs() > 5.0;
@@ -2631,6 +2712,25 @@ impl State {
                     return true;
                 }
                 if hit(cx, cy, bx + 200.0, 52.0, 72.0, 38.0) {
+                    // Animasi clear-all: ghost baris vacuum berurutan
+                    // ke tombol Clear (pinned tetap, tidak ikut).
+                    let list_top = if self.full.on("clipboardCapture") { 122.0 } else { 134.0 };
+                    let now = now_tick();
+                    let mut idx = 0u64;
+                    for (row, (pinned, text)) in self.full.clip.iter().enumerate() {
+                        if *pinned {
+                            continue;
+                        }
+                        let gy = list_top - self.full.page_scroll + row as f32 * 46.0;
+                        if gy + 40.0 >= list_top && gy <= self.content_bottom() {
+                            self.full.ghosts.push((
+                                text.replace('\n', " "), x + pad, gy,
+                                w - pad * 2.0, 40.0,
+                                bx + 236.0, 71.0, now + idx * 60,
+                            ));
+                            idx += 1;
+                        }
+                    }
                     self.full.clip.retain(|(p, _)| *p);
                     self.full.save();
                     return true;
@@ -4099,83 +4199,126 @@ pub enum Row {
 }
 
 pub fn settings_rows(menu: usize) -> Vec<Row> {
+    // Baris per menu sama preview notch-preview__5.html
+    // (label + key settings WebView), Tools menu ekstra native.
     match menu {
         0 => vec![
             Row::Toggle("Start with Windows", "Open Notch Island when you sign in.", "autostart"),
-            Row::Toggle("Mascot", "Show the cat in the idle pill.", "mascot"),
-            Row::Toggle("Hide in full screen", "Hide the notch while a full-screen app or game runs.", "hideFullscreen"),
-            Row::Toggle("Reminder sounds", "Play a sound with reminders.", "reminderSounds"),
             Row::Cycle("Notch size", "notchSize", &["auto", "100", "115", "130", "150"]),
+            Row::Toggle("Minimal notch", "Cat only, or almost hidden at the top edge.", "minimal"),
+            Row::Toggle("Mascot", "Show the cat in the idle pill.", "mascot"),
+            Row::Toggle("Date & time", "Show the full date and clock in the header.", "datetime"),
+            Row::Toggle("Reminder sounds", "Play a sound with reminders.", "sounds"),
+            Row::Toggle("Hide in full screen", "Hide the notch while a full-screen app or game runs.", "fullscreen"),
         ],
         1 => vec![
+            Row::Toggle("Minimal notch", "Cat only, or almost hidden at the top edge.", "minimal"),
+            Row::Toggle("Mascot", "Show the cat in the idle pill.", "mascot"),
+            Row::Toggle("Date & time", "Show the full date and clock in the header.", "datetime"),
+            Row::Toggle("Battery percentage", "Show the battery percent next to the ring.", "batteryPct"),
+            Row::Toggle("Equalizer bars", "Show the equalizer while music plays.", "equalizer"),
             Row::Cycle("Display mode", "displayMode", &["standard", "minimalistic"]),
+            Row::Cycle("Minimal style", "minimalStyle", &["cat", "hidden"]),
+            Row::Cycle("Idle cat", "idleCatMode", &["off", "1", "5", "15"]),
+            Row::Cycle("Layer mode", "layerMode", &["clickthrough", "behind", "top"]),
             Row::Cycle("Ring next to clock", "ringMode", &["auto", "battery", "water", "todo", "off"]),
-            Row::Toggle("Click-through", "Clicks pass through the idle pill.", "clickThrough"),
-            Row::Toggle("Idle cat only", "Shrink to just the cat after idle time.", "idleCat"),
         ],
         2 => vec![
+            Row::Info("Choose which pages appear in the dock. Open any page from the All grid; Settings stays pinned on the right."),
             Row::Toggle("Today page", "Show the Today summary page.", "todayPage"),
+            Row::Toggle("Notifications page", "Show the notification history page.", "notificationsPage"),
             Row::Toggle("Page icons", "Show icons in the dock.", "pageIcons"),
-            Row::Info("Pages can be opened from the All grid in the dock. Settings stays pinned on the right."),
         ],
         3 => vec![
-            Row::Cycle("Appearance", "appearance", &["classic", "floating", "glass"]),
-            Row::Toggle("Open on click", "Open the panel on click instead of hover.", "openOnClick"),
+            Row::Cycle("Notch style", "notchStyle", &["classic", "floating"]),
+            Row::Toggle("Glass", "Frosted glass surface.", "glass"),
+            Row::Cycle("Open notch", "openMode", &["hover", "click"]),
+            Row::Toggle("Page icons", "Show icons in the dock.", "pageIcons"),
+            Row::Cycle("Animation speed", "animSpeed", &["slow", "normal", "fast"]),
             Row::Toggle("Motion blur", "Blur page transitions (uses more GPU).", "motionBlur"),
+            Row::Cycle("Accent colour", "accent", &["pink", "gold", "blue", "green", "purple"]),
+            Row::Toggle("Soft background", "Softer panel background.", "softBg"),
+            Row::Toggle("Reduce motion", "Calmer animations.", "reducedMotion"),
+            Row::Toggle("Cat mascot", "Show the cat in the idle pill.", "mascot"),
+            Row::Cycle("Fur colour", "catFur", &["black", "white", "orange", "grey"]),
+            Row::Cycle("Eye colour", "catEyes", &["white", "green", "blue", "amber"]),
+            Row::Cycle("Accessory", "catAccessory", &["none", "bow", "hat", "glasses"]),
+            Row::Cycle("Mascot size", "catSize", &["80", "100", "120"]),
         ],
         4 => vec![
             Row::Toggle("Show lyrics", "Allow the lyric toggle on the Music page.", "showLyrics"),
-            Row::Toggle("Equalizer", "Show the equalizer while music plays.", "equalizer"),
+            Row::Cycle("Show lyrics earlier", "lyricOffset", &["0", "0.3", "0.6", "1"]),
+            Row::Toggle("Lyrics in pill", "Current line in the idle pill after the toggle.", "lyricPill"),
+            Row::Toggle("Album art in pill", "Album thumbnail next to the lyric line.", "albumArtPill"),
             Row::Info("Lyrics appear only after you press the quote button. Title, artist and duration are sent to LRCLIB."),
         ],
         5 => vec![
             Row::Toggle("Show notifications", "Pop new Windows notifications in the pill.", "showNotifs"),
-            Row::Toggle("Message preview", "Show message text in the pill and history.", "notifPreview"),
-            Row::Toggle("Notification bell badge", "Yellow bell when a notification arrives.", "bellBadge"),
+            Row::Toggle("Show message preview", "Show message text in the pill and history.", "notifPreview"),
+            Row::Toggle("Today page", "Show the Today summary page.", "todayPage"),
+            Row::Toggle("Notifications page", "Show the notification history page.", "notificationsPage"),
+            Row::Toggle("Notification popup", "Pop the pill when a notification arrives.", "windowsToast"),
+            Row::Toggle("Bell badge", "Yellow bell when a notification arrives.", "bellBadge"),
+            Row::Toggle("Reminder sounds", "Play a sound with reminders.", "sounds"),
             Row::Action("Clear notification history", "clearHistory"),
         ],
         6 => vec![
             Row::Cycle("Left widget", "widgetLeft", &["weather", "week", "prayer", "water", "focus", "world", "battery", "moon", "countdown"]),
             Row::Cycle("Right widget", "widgetRight", &["week", "weather", "prayer", "water", "focus", "world", "battery", "moon", "countdown"]),
-            Row::Cycle("Temperature unit", "tempUnit", &["c", "f"]),
+            Row::Cycle("Temperature", "tempUnit", &["c", "f"]),
         ],
         7 => vec![
             Row::Info("Provider, model and API key are set on the Ask AI page. The key is stored only on this PC and never enters backups."),
+            Row::Toggle("Keep conversation context", "Send earlier messages with each question.", "aiKeepHistory"),
             Row::Toggle("Ask AI shortcut", "Ctrl+Alt+Space opens Ask AI.", "aiShortcut"),
             Row::Action("Clear AI chat", "clearAi"),
         ],
         8 => vec![
-            Row::Toggle("To-do reminders", "Remind about open tasks.", "todoReminder"),
-            Row::Info("Tasks are stored only on this PC."),
+            Row::Toggle("Reminder when task starts", "Remind at the task start time.", "todoReminderStart"),
+            Row::Toggle("Reminder when time is up", "Remind when the task time is up.", "todoReminderEnd"),
+            Row::Cycle("Snooze", "todoSnooze", &["5", "10", "15"]),
+            Row::Cycle("Week starts on", "weekStart", &["monday", "sunday"]),
+            Row::Cycle("Default view", "todoDefaultView", &["month", "week"]),
+            Row::Toggle("Show completed tasks", "Keep done tasks visible.", "todoShowDone"),
+            Row::Toggle("Confirm before deleting", "Ask before a task is deleted.", "todoConfirmDelete"),
         ],
         9 => vec![
             Row::Cycle("Focus minutes", "pomoFocus", &["15", "25", "30", "45", "50"]),
             Row::Cycle("Break minutes", "pomoBreak", &["5", "10", "15"]),
-            Row::Toggle("Pomodoro notification", "Cat reminder when a session ends.", "pomoNotify"),
+            Row::Toggle("Notify when done", "Cat reminder when a session ends.", "pomoNotify"),
+            Row::Toggle("Reminder sounds", "Play a sound with reminders.", "sounds"),
         ],
         10 => vec![
-            Row::Cycle("Daily goal (ml)", "waterGoal", &["1500", "2000", "2500", "3000"]),
             Row::Toggle("Water reminder", "Remind you to drink during active hours.", "waterReminder"),
+            Row::Cycle("Daily goal (ml)", "waterGoal", &["1500", "2000", "2500", "3000"]),
             Row::Action("Reset today's water", "resetWater"),
         ],
         11 => vec![
+            Row::Cycle("Location", "prayerLocation", &["indonesia", "gps"]),
             Row::Cycle("City", "prayerCity", &["Pringsewu", "Bandar Lampung", "Jakarta", "Surabaya", "Medan", "Makassar"]),
-            Row::Toggle("Prayer reminder", "Cat reminder at prayer time.", "prayerReminder"),
-            Row::Toggle("Reminder 10 minutes before", "Also remind 10 minutes early.", "prayerEarly"),
+            Row::Toggle("Reminder at prayer time", "Cat reminder at prayer time.", "prayerReminder"),
+            Row::Toggle("Reminder 10 minutes before", "Also remind 10 minutes early.", "prayerBefore10"),
+            Row::Toggle("Reminder sound", "Play a sound with the prayer reminder.", "prayerSound"),
+            Row::Toggle("Pause media at prayer time", "Pause music when prayer time comes.", "prayerPauseMedia"),
             Row::Info("Times from Aladhan, Kemenag method (20)."),
         ],
         12 => vec![
-            Row::Toggle("Remember shelf after restart", "Keep shelf files between restarts.", "shelfRemember"),
+            Row::Cycle("Click a file to", "shelfClick", &["open", "copy"]),
+            Row::Toggle("Start with empty shelf", "Clear the shelf on every start.", "shelfStartEmpty"),
+            Row::Toggle("Clipboard history", "Keep a local clipboard history (max 60).", "clipboardCapture"),
+            Row::Toggle("Remember after restart", "Keep shelf files between restarts.", "shelfRemember"),
+            Row::Toggle("Smart OCR shortcut", "Ctrl+Alt+T opens OCR.", "ocrShortcut"),
             Row::Action("Clear shelf", "clearShelf"),
-            Row::Info("Drag files onto the pill to add them to the shelf."),
         ],
         13 => vec![
-            Row::Toggle("Volume HUD", "Show a popup when volume changes.", "hudVolume"),
-            Row::Toggle("Brightness HUD", "Show a popup when brightness changes.", "hudBrightness"),
-            Row::Toggle("Caps Lock HUD", "Show a popup when Caps Lock toggles.", "hudCaps"),
-            Row::Toggle("Battery toast", "Toast when charging starts or stops.", "batteryToast"),
-            Row::Toggle("Device toast", "Toast when a device connects.", "deviceToast"),
-            Row::Toggle("Cat reminders", "Cat toast for timer, water and prayer.", "catReminders"),
+            Row::Toggle("Volume", "Show a popup when volume changes.", "hudVolume"),
+            Row::Toggle("Brightness", "Show a popup when brightness changes.", "hudBrightness"),
+            Row::Toggle("Caps Lock", "Show a popup when Caps Lock toggles.", "hudCaps"),
+            Row::Toggle("Input language", "Show a popup when the input language changes.", "hudLanguage"),
+            Row::Toggle("Battery", "Toast when charging starts or stops.", "batteryToast"),
+            Row::Toggle("Wi-Fi", "Show a popup when Wi-Fi changes.", "hudWifi"),
+            Row::Toggle("Bluetooth headset", "Toast when a Bluetooth headset connects.", "hudBluetooth"),
+            Row::Toggle("Other devices", "Toast when a device connects.", "deviceToast"),
         ],
         14 => vec![
             Row::Toggle("Daily backup", "Back up once a day to Documents\\Notch Island Backups (keep 7).", "dailyBackup"),
@@ -4184,7 +4327,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Info("Backups never contain your API key."),
         ],
         15 => vec![
-            Row::Info("Hover the pill to open it. Pin keeps it open. The grid button in the dock shows all pages; the dock scrolls sideways."),
+            Row::Info("Hover the pill to open it. Pin keeps it open. The grid button in the dock shows all pages; the dock scrolls sideways. Swipe two fingers sideways to change page."),
             Row::Info("Music: quote button toggles synced lyrics; click a lyric line to seek. Volume slider is on the right."),
             Row::Info("Shelf: drag files onto the pill. Clipboard: turn on capture first. OCR: copy a screenshot, then Ctrl+V on the OCR page."),
             Row::Info("Ask AI: pick a provider and paste your own API key. Everything else stays on this PC."),
@@ -4192,8 +4335,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
         16 => vec![
             Row::Toggle("Clipboard capture", "Keep a local clipboard history (max 60).", "clipboardCapture"),
             Row::Toggle("Smart OCR shortcut", "Ctrl+Alt+T opens OCR.", "ocrShortcut"),
-            Row::Toggle("Volume HUD", "Show a popup when volume changes.", "hudVolume"),
-            Row::Toggle("Cat reminders", "Cat toast for timer, water and prayer.", "catReminders"),
+            Row::Toggle("Ask AI shortcut", "Ctrl+Alt+Space opens Ask AI.", "aiShortcut"),
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
