@@ -963,6 +963,31 @@ impl State {
         }
         size * 1.35
     }
+    /* Seperti text_wrap tapi rata tengah (status OCR). */
+    fn text_wrap_c(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
+                   c: D2D1_COLOR_F) -> f32 {
+        unsafe {
+            let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            if let Ok(fmt) = self.dwrite.CreateTextFormat(
+                w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"),
+            ) {
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let wide: Vec<u16> = s.encode_utf16().collect();
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &fmt, w, 400.0) {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let h = if layout.GetMetrics(&mut m).is_ok() { m.height } else { size * 1.35 };
+                    self.rt.DrawTextLayout(
+                        Vector2 { X: x, Y: y }, &layout, &self.brush(c),
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    return h;
+                }
+            }
+        }
+        size * 1.35
+    }
     fn wrap_height(&self, s: &str, w: f32, size: f32, bold: bool) -> f32 {
         if s.is_empty() { return 0.0; }
         unsafe {
@@ -1863,10 +1888,18 @@ impl State {
                             color(1.0, 1.0, 1.0, ha), true);
                 self.line(g.pin.0, g.pin.1 + 1.0, g.pin.0, g.pin.1 + 7.0, 2.0,
                           color(1.0, 1.0, 1.0, ha));
-                // Header: baterai + tanggal lengkap + jam, eq saat play.
+                // Header anti-tabrakan (v0.4.2): judul halaman di kiri
+                // direservasi selebar teks aslinya, tanggal lengkap +
+                // baterai + jam hanya digambar di ruang tersisa antara
+                // judul dan kontrol kanan (eq + tombol expand), dengan
+                // ukuran font diturunkan bertahap sampai muat menurut
+                // ukuran DirectWrite. Tanggal tidak pernah disingkat
+                // dan tidak pernah menimpa judul di lebar panel mana
+                // pun (494/560/620/650/680/720/840).
                 let (pct, charging) = battery();
                 let batt = pct.map(|p| format!("{}{}%  ", if charging { "⚡" } else { "" }, p))
                     .unwrap_or_default();
+                let mut head_left = x + 46.0;
                 if !self.full.all_open && self.page != 0 && !(self.page == 5 && !self.full.ai_chat) {
                     let tc = match self.page {
                         15 => color(1.0, 0.84, 0.04, ha),
@@ -1874,14 +1907,29 @@ impl State {
                         _ => page_color(self.page, ha),
                     };
                     let title = if self.page == 12 { "Quick Notes" } else { PAGES[self.page] };
-                    self.text(title, x + 46.0, 13.0, 170.0, 18.0, true,
+                    let title_size = if w >= 560.0 { 17.0 } else { 15.5 };
+                    let title_w = self.measure_text(title, title_size, true);
+                    self.text(title, x + 46.0, 13.0, title_w + 4.0, title_size, true,
                               tc, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    head_left = x + 46.0 + title_w + 14.0;
                 }
-                self.text(&format!("{}{}  {}", batt, full_date(), clock),
-                          x + 44.0, 14.0, w - 88.0, 14.5, true,
+                // Kontrol kanan: expand di x+w-26 (r14), eq tepat di
+                // kirinya bila musik play.
+                let head_right = if self.media.playing { x + w - 78.0 } else { x + w - 48.0 };
+                let head = format!("{}{}  {}", batt, full_date(), clock);
+                let avail = (head_right - head_left).max(40.0);
+                let mut head_size = 9.5f32;
+                for cand in [14.5f32, 13.5, 12.5, 11.5, 10.5] {
+                    if self.measure_text(&head, cand, true) <= avail {
+                        head_size = cand;
+                        break;
+                    }
+                }
+                self.text(&head, head_left, 14.0 + (14.5 - head_size) * 0.5,
+                          avail, head_size, true,
                           color(1.0, 1.0, 1.0, ha), DWRITE_TEXT_ALIGNMENT_CENTER);
                 if self.media.playing {
-                    self.eq(x + w - 86.0, 24.0, t, ha);
+                    self.eq(x + w - 68.0, 24.0, t, ha);
                 }
                 {
                     // Tombol expand/collapse kanan atas semua halaman
@@ -2262,6 +2310,15 @@ impl State {
             unsafe {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0,
                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // Settings yang terbuka harus tetap di depan panel
+                // (v0.4.2): re-assert topmost pill di atas tidak
+                // boleh mengubur Settings di belakang Notifications.
+                // Pill sendiri tetap aktif/hover seperti biasa.
+                if self.full.settings_hwnd != 0 {
+                    let sh = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
+                    let _ = SetWindowPos(sh, Some(HWND_TOPMOST), 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
             if self.expanded && self.page == 0 && self.drag != Drag::Volume {
                 if let Some(v) = volume_get() {

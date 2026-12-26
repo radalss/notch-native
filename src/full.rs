@@ -40,6 +40,8 @@ pub struct Full {
     pub weather_rx: Receiver<Option<(f32, f32, f32, i32)>>,
     pub weather_tx: Sender<Option<(f32, f32, f32, i32)>>,
     pub weather_at: u64,
+    pub weather_loading: bool,
+    pub weather_fail_at: u64,
     pub prayer: Vec<(String, String)>,
     pub prayer_rx: Receiver<Vec<(String, String)>>,
     pub prayer_tx: Sender<Vec<(String, String)>>,
@@ -124,6 +126,7 @@ impl Full {
             cal_rx, cal_tx,
             weather: None, weather_state: "Loading…",
             weather_rx, weather_tx, weather_at: 0,
+            weather_loading: false, weather_fail_at: 0,
             prayer: Vec::new(), prayer_rx, prayer_tx, prayer_at: 0,
             ai_provider: 0, ai_model: DEFAULT_MODELS[0].into(),
             ai_key: String::new(), ai_input: String::new(),
@@ -132,7 +135,7 @@ impl Full {
             tr_from: 0, tr_to: 1, tr_in: String::new(), tr_out: String::new(),
             tr_busy: false, tr_rx, tr_tx,
             ocr_text: String::new(),
-            ocr_status: "Paste an image (Ctrl+V) or drop it here. Text is read on this PC / with your AI key.".into(),
+            ocr_status: "Text is read on this PC with your AI key.".into(),
             todo_input: String::new(),
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
@@ -365,12 +368,26 @@ pub fn json_escape(s: &str) -> String {
 }
 
 pub fn json_num(json: &str, key: &str) -> Option<f64> {
+    /* Lewati kemunculan yang nilainya bukan angka: Open-Meteo
+       menaruh "current_units":{"temperature_2m":"°C",...} SEBELUM
+       "current":{"temperature_2m":24.3,...}, jadi kemunculan
+       pertama gagal parse dan cuaca selalu "Could not load"
+       (v0.4.2). Cari terus sampai ketemu nilai numerik. */
     let pat = format!("\"{key}\":");
-    let start = json.find(&pat)? + pat.len();
-    let rest = json[start..].trim_start();
-    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    let mut from = 0usize;
+    while let Some(pos) = json[from..].find(&pat) {
+        let start = from + pos + pat.len();
+        let rest = json[start..].trim_start();
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .unwrap_or(rest.len());
+        if end > 0 {
+            if let Ok(v) = rest[..end].parse::<f64>() {
+                return Some(v);
+            }
+        }
+        from = start;
+    }
+    None
 }
 
 pub fn today_ymd() -> (i64, i64, i64, u16, u16) {
@@ -491,7 +508,9 @@ impl State {
             }
         }
         if hover(all_cx) || self.full.all_open {
-            self.txt_c("All", all_cx - 27.0, dy + 36.0, 54.0, 9.5, true,
+            // Label di dalam dock (v0.4.2): ikon naik, label di
+            // dy+32..47, jauh dari tepi bawah panel (h-6).
+            self.txt_c("All", all_cx - 27.0, dy + 32.0, 54.0, 9.5, true,
                        (all_c.r, all_c.g, all_c.b), a);
         }
         // Panah scroll
@@ -522,10 +541,13 @@ impl State {
             let c = if active { page_color(i, a) }
                     else if hov { color(1.0, 1.0, 1.0, a) }
                     else { color(0.78, 0.78, 0.80, a) };
-            let iy = if hov { dy + 16.0 } else { dy + 20.0 };
+            let iy = if hov { dy + 15.0 } else { dy + 20.0 };
             self.dock_icon(i, cx, iy, c);
             if hov {
-                self.txt_c(PAGES[i], cx - 40.0, dy + 38.0, 80.0, 9.5, true,
+                // Label utuh: vertikal di dalam dock, horizontal
+                // di-clamp ke area scroll supaya tidak kepotong clip.
+                let lx = (cx - 40.0).clamp(view_x, (view_x + view_w - 80.0).max(view_x));
+                self.txt_c(PAGES[i], lx, dy + 32.0, 80.0, 9.5, true,
                            (c.r, c.g, c.b), a);
             }
         }
@@ -536,9 +558,10 @@ impl State {
         let set_cx = dx + dock_w - 27.0;
         let sc = if hover(set_cx) { page_color(16, a) }
                  else { color(0.78, 0.78, 0.80, a) };
-        self.dock_icon(16, set_cx, if hover(set_cx) { dy + 16.0 } else { dy + 20.0 }, sc);
+        self.dock_icon(16, set_cx, if hover(set_cx) { dy + 15.0 } else { dy + 20.0 }, sc);
         if hover(set_cx) {
-            self.txt_c("Settings", set_cx - 40.0, dy + 38.0, 80.0, 9.5, true,
+            // Clamp ke dalam dock: label tidak keluar tepi kanan.
+            self.txt_c("Settings", dx + dock_w - 84.0, dy + 32.0, 80.0, 9.5, true,
                        (sc.r, sc.g, sc.b), a);
         }
     }
@@ -678,14 +701,26 @@ impl State {
         self.h - 72.0
     }
 
+    /* Y tombol Pomodoro: normal (252) rapat di 146..180, dock di
+       188 — sebelumnya 176..210 ketutup dock (v0.4.2). Expand
+       tetap 240..274, dock 300. Dipakai draw + klik. */
+    fn pomo_btn_y(&self) -> f32 {
+        if self.page_full { 176.0 + self.full_y() } else { 146.0 }
+    }
     fn draw_pomo(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         let yo = self.full_y();
+        // Normal dirapatkan (jam 44, semua naik); expand seperti semula.
+        let (time_y, time_s, label_y, prog_y, dot_y) = if self.page_full {
+            (52.0 + yo, 56.0, 118.0 + yo, 142.0 + yo, 160.0 + yo)
+        } else {
+            (44.0, 44.0, 96.0, 116.0, 131.0)
+        };
         let label = if self.pomo_focus { "Focus" } else { "Break" };
         self.txt_c(&format!("{:02}:{:02}", (self.pomo_left / 60.0) as u32,
                             (self.pomo_left % 60.0) as u32),
-                   x + slide, 52.0 + yo, w, 56.0, true, (1.0, 1.0, 1.0), a);
+                   x + slide, time_y, w, time_s, true, (1.0, 1.0, 1.0), a);
         self.txt_c(&format!("{} · session {}", label, self.pomo_sessions + 1),
-                   x + slide, 118.0 + yo, w, 15.0, false, GREY, a);
+                   x + slide, label_y, w, 15.0, false, GREY, a);
         // Progress + dots sesi
         let total = if self.pomo_focus {
             self.full.value("pomoFocus").parse::<f32>().unwrap_or(25.0) * 60.0
@@ -693,14 +728,14 @@ impl State {
             self.full.value("pomoBreak").parse::<f32>().unwrap_or(5.0) * 60.0
         };
         let f = (1.0 - self.pomo_left / total.max(1.0)).clamp(0.0, 1.0);
-        self.rrect(x + 90.0, 142.0 + yo, w - 180.0, 5.0, 2.5, color(0.29, 0.29, 0.31, a));
+        self.rrect(x + 90.0, prog_y, w - 180.0, 5.0, 2.5, color(0.29, 0.29, 0.31, a));
         if f > 0.0 {
-            self.rrect(x + 90.0, 142.0 + yo, ((w - 180.0) * f).max(5.0), 5.0, 2.5,
+            self.rrect(x + 90.0, prog_y, ((w - 180.0) * f).max(5.0), 5.0, 2.5,
                        page_color(1, a));
         }
         for i in 0..4 {
             let done = (self.pomo_sessions % 4) as usize > i;
-            self.circle(x + w / 2.0 - 27.0 + i as f32 * 18.0, 160.0 + yo, 4.0,
+            self.circle(x + w / 2.0 - 27.0 + i as f32 * 18.0, dot_y, 4.0,
                         if done { page_color(1, a) } else { color(0.3, 0.3, 0.32, a) }, true);
         }
         let labels = [if self.pomo_running { "Pause" } else { "Start" }, "Reset", "Skip"];
@@ -708,15 +743,35 @@ impl State {
             let bx = x + w / 2.0 - 156.0 + i as f32 * 108.0;
             let bg = if i == 0 { PAGE_COLORS[1] } else { (0.17, 0.17, 0.18) };
             let fg = if i == 0 { (0.08, 0.08, 0.08) } else { (1.0, 1.0, 1.0) };
-            self.btn(label, bx, 176.0 + yo, 100.0, 34.0, bg, fg, a);
+            self.btn(label, bx, self.pomo_btn_y(), 100.0, 34.0, bg, fg, a);
         }
     }
 
+    /* Rect tombol Water (draw + klik sama). Normal (494x266,
+       dock di 202): +250/+500 berdampingan, Reset lebar di
+       bawahnya 146..180 — sebelumnya Reset di 202 persis di
+       bawah dock (v0.4.2). Expand tetap bertumpuk, digeser
+       naik sedikit: 180/220/260..294, dock 300. */
+    fn water_btn(&self, x: f32, i: usize) -> (f32, f32, f32, f32) {
+        if self.page_full {
+            (x + 196.0, 116.0 + self.full_y() + i as f32 * 40.0, 120.0, 34.0)
+        } else {
+            match i {
+                0 => (x + 196.0, 104.0, 128.0, 34.0),
+                1 => (x + 332.0, 104.0, 122.0, 34.0),
+                _ => (x + 196.0, 146.0, 258.0, 34.0),
+            }
+        }
+    }
     fn draw_water(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         let yo = self.full_y();
         let goal: u32 = self.full.value("waterGoal").parse().unwrap_or(1500);
         // Ring
-        let (cx, cy, r) = (x + 110.0 + slide, 118.0 + yo, 46.0);
+        let (cx, cy, r) = if self.page_full {
+            (x + 110.0 + slide, 118.0 + yo, 46.0)
+        } else {
+            (x + 110.0 + slide, 112.0, 42.0)
+        };
         self.circle(cx, cy, r, color(0.22, 0.22, 0.24, a), false);
         let f = (self.water_ml as f32 / goal.max(1) as f32).clamp(0.0, 1.0);
         let steps = (f * 40.0) as i32;
@@ -731,19 +786,25 @@ impl State {
         self.txt_c(&format!("of {:.1} L", goal as f32 / 1000.0),
                    cx - 50.0, cy + 12.0, 100.0, 12.0, false, GREY, a);
         let bx = x + 196.0 + slide;
-        self.txt(&format!("{} ml today", self.water_ml), bx, 66.0 + yo, 220.0,
+        let (title_y, rem_y) = if self.page_full {
+            (66.0 + yo, 90.0 + yo)
+        } else {
+            (58.0, 80.0)
+        };
+        self.txt(&format!("{} ml today", self.water_ml), bx, title_y, 220.0,
                  17.0, true, (1.0, 1.0, 1.0), a);
         self.txt(if self.full.on("waterReminder") {
                      "Reminder on"
                  } else {
                      "Reminder off (Settings > Water)"
-                 }, bx, 90.0 + yo, 240.0, 12.5, false, GREY, a);
+                 }, bx, rem_y, 258.0, 12.5, false, GREY, a);
         for (i, label) in ["+250 ml", "+500 ml", "Reset"].iter().enumerate() {
-            let by = 118.0 + yo + i as f32 * 42.0;
+            let (bbx, by, bw, bh) = self.water_btn(x + slide, i);
             let bg = if i < 2 { PAGE_COLORS[2] } else { (0.17, 0.17, 0.18) };
             let fg = if i < 2 { (0.05, 0.10, 0.16) } else { (1.0, 1.0, 1.0) };
-            self.btn(label, bx, by, 120.0, 34.0, bg, fg, a);
+            self.btn(label, bbx, by, bw, bh, bg, fg, a);
         }
+        let _ = w;
     }
 
     fn draw_shelf(&mut self, x: f32, w: f32, a: f32, slide: f32) {
@@ -1134,7 +1195,8 @@ impl State {
     }
 
     fn draw_timer(&mut self, x: f32, w: f32, a: f32, slide: f32) {
-        let yo = self.full_y() / 2.0;
+        // Normal naik 8px: caption 226..244 -> 218..236, dock 242.
+        let yo = if self.page_full { self.full_y() / 2.0 } else { -8.0 };
         let left = self.full.timer_left.max(0.0);
         self.txt_c(&format!("{}:{:02}", (left / 60.0) as u32, (left % 60.0) as u32),
                    x + slide, 56.0 + yo, w, 52.0, true, (1.0, 1.0, 1.0), a);
@@ -1362,11 +1424,15 @@ impl State {
                        "clip_search", x + pad + slide, 52.0, w - pad * 2.0 - 96.0, 38.0, a);
         self.btn("Clear", x + w - pad - 88.0, 52.0, 88.0, 38.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        if !self.full.on("clipboardCapture") {
-            self.txt("Clipboard capture is off. Turn it on in Settings > Shelf & tools, or copy something and reopen.",
-                     x + pad + slide, 100.0, w - pad * 2.0, 11.5, false, GREY, a);
+        let capture_off = !self.full.on("clipboardCapture");
+        if capture_off {
+            // Wrap 2 baris utuh (sebelumnya kepotong tepi kanan).
+            self.text_wrap(
+                "Clipboard capture is off. Turn it on in Settings > Clipboard & OCR, or copy something and reopen.",
+                x + pad + slide, 98.0, w - pad * 2.0, 11.5, false,
+                color(GREY.0, GREY.1, GREY.2, a));
         }
-        let list_top = 122.0;
+        let list_top = if capture_off { 134.0 } else { 122.0 };
         let bottom = self.content_bottom();
         let q = self.full.clip_search.to_lowercase();
         let items: Vec<(usize, bool, String)> = self.full.clip.iter().enumerate()
@@ -1405,7 +1471,7 @@ impl State {
 
     fn draw_ocr(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         let pad = 26.0;
-        let drop_h = if self.page_full { 120.0 } else { 86.0 };
+        let drop_h = if self.page_full { 120.0 } else { 96.0 };
         self.rrect(x + pad + slide, 52.0, w - pad * 2.0, drop_h, 16.0,
                    color(1.0, 1.0, 1.0, a * 0.04));
         self.dock_icon(9, x + w / 2.0 + slide, 52.0 + drop_h / 2.0 - 14.0,
@@ -1413,8 +1479,12 @@ impl State {
         self.txt_c("Paste image (Ctrl+V) or drop it here",
                    x + slide, 52.0 + drop_h / 2.0 + 2.0, w, 13.5, true,
                    (1.0, 1.0, 1.0), a);
-        self.txt_c(&truncate(&self.full.ocr_status, 76),
-                   x + slide, 52.0 + drop_h / 2.0 + 22.0, w, 11.5, false, GREY, a);
+        // Status wrap rata tengah utuh (sebelumnya truncate +
+        // kepotong tepi kanan).
+        self.text_wrap_c(&self.full.ocr_status.clone(),
+                         x + pad + 16.0 + slide, 52.0 + drop_h / 2.0 + 20.0,
+                         w - pad * 2.0 - 32.0, 11.5, false,
+                         color(GREY.0, GREY.1, GREY.2, a));
         let out_y = 52.0 + drop_h + 12.0;
         let out_h = (self.content_bottom() - out_y - 44.0).max(40.0);
         self.rrect(x + pad + slide, out_y, w - pad * 2.0, out_h, 13.0,
@@ -1471,7 +1541,7 @@ impl State {
         self.rrect(ex, 52.0, ew, eh, 14.0, color(0.11, 0.11, 0.12, a));
         let note = self.full.notes.get(self.full.note_idx).cloned().unwrap_or_default();
         if note.is_empty() {
-            self.txt("Write a quick note… (stored only on this PC)",
+            self.txt("Write a quick note…",
                      ex + 14.0, 64.0, ew - 28.0, 13.5, false, GREY, a);
         } else {
             self.text_wrap(&note, ex + 14.0, 64.0, ew - 28.0, 14.5, false,
@@ -1593,12 +1663,14 @@ impl State {
     pub fn full_click(&mut self, cx: f32, cy: f32) -> bool {
         let x = (WIN_W as f32 - self.w) / 2.0;
         let w = self.w;
-        let yo = if self.page == 10 { self.full_y() / 2.0 } else { self.full_y() };
+        let yo = if self.page == 10 {
+            if self.page_full { self.full_y() / 2.0 } else { -8.0 }
+        } else { self.full_y() };
         match self.page {
             1 => {
                 for i in 0..3 {
                     let bx = x + w / 2.0 - 156.0 + i as f32 * 108.0;
-                    if hit(cx, cy, bx, 176.0 + yo, 100.0, 34.0) {
+                    if hit(cx, cy, bx, self.pomo_btn_y(), 100.0, 34.0) {
                         match i {
                             0 => self.pomo_running = !self.pomo_running,
                             1 => {
@@ -1616,9 +1688,9 @@ impl State {
                 false
             }
             2 => {
-                let bx = x + 196.0;
                 for i in 0..3 {
-                    if hit(cx, cy, bx, 118.0 + yo + i as f32 * 42.0, 120.0, 34.0) {
+                    let (bx, by, bw, bh) = self.water_btn(x, i);
+                    if hit(cx, cy, bx, by, bw, bh) {
                         match i {
                             0 => self.water_ml += 250,
                             1 => self.water_ml += 500,
@@ -1697,7 +1769,7 @@ impl State {
                 let items: Vec<usize> = self.full.clip.iter().enumerate()
                     .filter(|(_, (_, t))| q.is_empty() || t.to_lowercase().contains(&q))
                     .map(|(i, _)| i).collect();
-                let list_top = 122.0;
+                let list_top = if self.full.on("clipboardCapture") { 122.0 } else { 134.0 };
                 let row = ((cy - list_top + self.full.page_scroll) / 46.0) as i32;
                 if cy >= list_top && row >= 0 && (row as usize) < items.len() {
                     let i = items[row as usize];
@@ -2148,20 +2220,36 @@ impl State {
     pub fn ensure_data(&mut self) {
         let now = now_tick();
         if (self.page == 6 || self.page == 14)
+            && !self.full.weather_loading
             && (self.full.weather.is_none() || now - self.full.weather_at > 900_000) {
             self.full.weather_at = now;
+            self.full.weather_loading = true;
+            if self.full.weather.is_none() {
+                self.full.weather_state = "Loading…";
+            }
             let tx = self.full.weather_tx.clone();
             std::thread::spawn(move || {
-                let json = https_get("api.open-meteo.com",
-                    "/v1/forecast?latitude=-5.36&longitude=104.97&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FJakarta&forecast_days=1");
-                let out = json.as_deref().and_then(|j| {
-                    let temp = json_num(j, "temperature_2m")? as f32;
-                    let code = json_num(j, "weather_code")? as i32;
-                    // daily arrays: ambil angka pertama setelah key
-                    let hi = json_array_first(j, "temperature_2m_max").unwrap_or(temp);
-                    let lo = json_array_first(j, "temperature_2m_min").unwrap_or(temp);
-                    Some((temp, hi, lo, code))
-                });
+                // Retry sampai 3x (jeda 1,2 dtk): fetch pertama
+                // gagal sesaat tidak lagi mengunci "Could not load".
+                let mut out = None;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                    }
+                    let json = https_get("api.open-meteo.com",
+                        "/v1/forecast?latitude=-5.36&longitude=104.97&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FJakarta&forecast_days=1");
+                    out = json.as_deref().and_then(|j| {
+                        let temp = json_num(j, "temperature_2m")? as f32;
+                        let code = json_num(j, "weather_code")? as i32;
+                        // daily arrays: ambil angka pertama setelah key
+                        let hi = json_array_first(j, "temperature_2m_max").unwrap_or(temp);
+                        let lo = json_array_first(j, "temperature_2m_min").unwrap_or(temp);
+                        Some((temp, hi, lo, code))
+                    });
+                    if out.is_some() {
+                        break;
+                    }
+                }
                 let _ = tx.send(out);
             });
         }
@@ -2374,14 +2462,26 @@ impl State {
         }
         // Hasil jaringan
         while let Ok(out) = self.full.weather_rx.try_recv() {
+            self.full.weather_loading = false;
             match out {
                 Some(w) => {
                     self.full.weather = Some(w);
                     self.full.weather_state = "Partly cloudy";
                 }
-                None => self.full.weather_state = "Could not load weather",
+                None => {
+                    self.full.weather_state = "Could not load weather";
+                    self.full.weather_fail_at = now;
+                    self.full.weather_at = 0;
+                }
             }
             self.full.needs_draw = true;
+        }
+        // Retry otomatis saat halaman Widgets/Today terbuka dan
+        // fetch sebelumnya gagal (jeda 15 dtk, tidak spam).
+        if self.expanded && (self.page == 6 || self.page == 14)
+            && self.full.weather.is_none() && !self.full.weather_loading
+            && now.saturating_sub(self.full.weather_fail_at) > 15_000 {
+            self.ensure_data();
         }
         while let Ok(list) = self.full.prayer_rx.try_recv() {
             if !list.is_empty() {
@@ -2971,13 +3071,26 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
 }
 
 impl State {
+    /* Bawa Settings ke depan + fokus (v0.4.2): restore bila
+       minimize, tegaskan topmost + ukuran 816x728 (scaling
+       125% tidak boleh menyusutkan window), foreground, fokus.
+       Pill tetap aktif. */
+    fn raise_settings(&mut self, hwnd: HWND) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 816, 728,
+                                 SWP_NOMOVE | SWP_SHOWWINDOW);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+        self.draw_settings(hwnd);
+    }
     pub fn open_settings(&mut self) {
         unsafe {
             if self.full.settings_hwnd != 0 {
                 let hwnd = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-                self.draw_settings(hwnd);
+                self.raise_settings(hwnd);
                 return;
             }
             let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -3012,9 +3125,7 @@ impl State {
             ) {
                 self.full.settings_hwnd = hwnd.0 as isize;
                 SETTINGS_HWND.with(|c| c.set(self.full.settings_hwnd));
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-                self.draw_settings(hwnd);
+                self.raise_settings(hwnd);
             }
         }
     }
@@ -3055,28 +3166,31 @@ impl State {
             for row in &rows {
                 match row {
                     Row::Toggle(label, desc, key) => {
-                        self.rrect(263.0, ry, 522.0, 62.0, 16.0,
+                        // Kartu 263..763, toggle berakhir 743:
+                        // margin kanan 53px dari tepi window 816,
+                        // tidak kepotong di scaling 125% (v0.4.2).
+                        self.rrect(263.0, ry, 500.0, 62.0, 16.0,
                                    color(1.0, 1.0, 1.0, 0.05));
                         self.txt(label, 283.0, ry + 10.0, 380.0, 14.5, true,
                                  (1.0, 1.0, 1.0), a);
-                        self.txt(desc, 283.0, ry + 32.0, 420.0, 12.0, false, GREY, a);
+                        self.txt(desc, 283.0, ry + 32.0, 400.0, 12.0, false, GREY, a);
                         let on = self.full.on(key);
                         // Switch
-                        self.rrect(785.0 - 52.0, ry + 16.0, 52.0, 30.0, 15.0,
+                        self.rrect(743.0 - 52.0, ry + 16.0, 52.0, 30.0, 15.0,
                                    if on { color(0.19, 0.82, 0.35, a) }
                                    else { color(0.30, 0.30, 0.32, a) });
-                        self.circle(if on { 785.0 - 15.0 } else { 785.0 - 37.0 },
+                        self.circle(if on { 743.0 - 15.0 } else { 743.0 - 37.0 },
                                     ry + 31.0, 12.0, color(1.0, 1.0, 1.0, a), true);
                         ry += 72.0;
                     }
                     Row::Cycle(label, key, options) => {
-                        self.rrect(263.0, ry, 522.0, 62.0, 16.0,
+                        self.rrect(263.0, ry, 500.0, 62.0, 16.0,
                                    color(1.0, 1.0, 1.0, 0.05));
                         self.txt(label, 283.0, ry + 20.0, 300.0, 14.5, true,
                                  (1.0, 1.0, 1.0), a);
                         let val = self.full.value(key);
                         let shown = if val.is_empty() { options[0] } else { &val };
-                        self.btn(&format!("{shown}  ›"), 785.0 - 150.0, ry + 14.0,
+                        self.btn(&format!("{shown}  ›"), 743.0 - 150.0, ry + 14.0,
                                  150.0, 34.0, (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
                         ry += 72.0;
                     }
@@ -3086,10 +3200,10 @@ impl State {
                         ry += 52.0;
                     }
                     Row::Info(text) => {
-                        let h = self.wrap_height(text, 482.0, 13.0, false) + 28.0;
-                        self.rrect(263.0, ry, 522.0, h, 16.0,
+                        let h = self.wrap_height(text, 460.0, 13.0, false) + 28.0;
+                        self.rrect(263.0, ry, 500.0, h, 16.0,
                                    color(1.0, 1.0, 1.0, 0.05));
-                        self.text_wrap(text, 283.0, ry + 14.0, 482.0, 13.0, false,
+                        self.text_wrap(text, 283.0, ry + 14.0, 460.0, 13.0, false,
                                        color(0.85, 0.85, 0.87, a));
                         ry += h + 10.0;
                     }
@@ -3162,7 +3276,7 @@ impl State {
         for row in &rows {
             match row {
                 Row::Toggle(_, _, key) => {
-                    if hit(cx, cy, 263.0, ry, 522.0, 62.0) {
+                    if hit(cx, cy, 263.0, ry, 500.0, 62.0) {
                         let now = !self.full.on(key);
                         self.full.set.insert(key.to_string(), now);
                         self.full.save();
@@ -3172,7 +3286,7 @@ impl State {
                     ry += 72.0;
                 }
                 Row::Cycle(_, key, options) => {
-                    if hit(cx, cy, 263.0, ry, 522.0, 62.0) {
+                    if hit(cx, cy, 263.0, ry, 500.0, 62.0) {
                         let cur = self.full.value(key);
                         let idx = options.iter().position(|o| *o == cur).unwrap_or(0);
                         let next = options[(idx + 1) % options.len()];
@@ -3190,7 +3304,7 @@ impl State {
                     ry += 52.0;
                 }
                 Row::Info(text) => {
-                    ry += self.wrap_height(text, 482.0, 13.0, false) + 38.0;
+                    ry += self.wrap_height(text, 460.0, 13.0, false) + 38.0;
                 }
             }
         }
@@ -3294,6 +3408,16 @@ pub fn set_autostart(on: bool) {
 
 pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // WM_DPICHANGED: scaling berubah (mis. 125%) — ukuran
+        // tetap 816x728 di posisi saran sistem, pane kanan
+        // tidak menyusut/kepotong (v0.4.2).
+        0x02E0 => {
+            let suggested = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST),
+                                 suggested.left, suggested.top, 816, 728,
+                                 SWP_NOACTIVATE | SWP_NOZORDER);
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let cx = (lp.0 & 0xFFFF) as i16 as f32;
             let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;

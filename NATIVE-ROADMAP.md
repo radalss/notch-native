@@ -71,3 +71,27 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
 ## Tahap 5 — pensiun WebView2
 - Paritas dicek per halaman vs versi WebView2 di PC Aru
 - Code signing dipertimbangkan di final (SmartScreen)
+
+## v0.4.2 — fix video review Aru (2026-12-26)
+- Header anti-tabrakan semua halaman/lebar: judul direservasi
+  selebar teks asli, baterai + tanggal lengkap English + jam
+  hanya di ruang tersisa sebelum eq/expand, font turun bertahap
+  menurut ukuran DirectWrite (tanggal tidak disingkat)
+- Pomodoro normal dirapatkan: Start/Reset/Skip utuh di atas
+  dock (expand tetap); Water normal +250/+500 berdampingan +
+  Reset lebar kelihatan; caption Timer normal tidak masuk dock
+- Cuaca Widgets: parser JSON melewati `current_units`
+  ("temperature_2m":"°C") ke nilai numerik `current` — akar
+  "Could not load weather"; retry 3x di thread + retry otomatis
+  saat halaman terbuka setelah gagal (jeda 15 dtk)
+- Label hover dock utuh di dalam dock/panel + clamp horizontal
+  (termasuk Settings di tepi kanan)
+- Settings: pane kanan menyempit (kartu s.d. 763, toggle/cycle
+  berakhir 743 dari 816), ukuran 816x728 ditegaskan saat dibuka
+  + WM_DPICHANGED (scaling 125%); selalu restore + topmost +
+  foreground + fokus saat dibuka, dan re-assert topmost pill
+  tiap detik tidak lagi mengubur Settings di belakang panel
+- Teks bantuan Clipboard wrap 2 baris, status OCR wrap rata
+  tengah, placeholder Notes muat — tidak kepotong tepi kanan
+- Compile-verified (cargo check target Windows + CI release);
+  perilaku visual/native tetap perlu tes PC Aru
