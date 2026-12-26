@@ -873,14 +873,24 @@ impl State {
         /* Mode lirik: kolom musik 336px di kiri, lirik di kanan
            (panel melebar ke 650), sama seperti versi WebView2. */
         let col = if self.lyrics_on { 336.0f32.min(self.w) } else { self.w };
+        /* Mode lirik kolom musik menyempit ke 336: kontrol dirapatkan
+           (jarak 40, bukan 52) dan slider volume dipendekkan supaya
+           track-nya tidak menimpa glyph next. Mode lirik: next di
+           x+208 (glyph berakhir ±218), slider x+234..286, speaker
+           di x+302 — semua berjarak, tidak ada yang bertabrakan. */
+        let (gap, vol) = if self.lyrics_on {
+            (40.0, (x + 234.0, 152.0, 52.0))
+        } else {
+            (52.0, (x + col - 118.0, 152.0, 72.0))
+        };
         MusicGeom {
             x,
             col,
             seek: (x + 92.0, 118.0, (col - 184.0).max(40.0)),
-            prev: (x + col / 2.0 - 52.0, 152.0),
+            prev: (x + col / 2.0 - gap, 152.0),
             play: (x + col / 2.0, 152.0),
-            next: (x + col / 2.0 + 52.0, 152.0),
-            vol: (x + col - 118.0, 152.0, 72.0),
+            next: (x + col / 2.0 + gap, 152.0),
+            vol,
             pin: (x + 24.0, 24.0),
             lyric_btn: (x + 52.0, 152.0),
             lyric_col: (x + 356.0, (self.w - 380.0).max(0.0)),
@@ -1519,15 +1529,15 @@ impl State {
                         }
                     }
                 }
-                if (cx - g.prev.0).hypot(cy - g.prev.1) <= 20.0 {
+                if (cx - g.prev.0).hypot(cy - g.prev.1) <= 18.0 {
                     media_control("prev");
                     return true;
                 }
-                if (cx - g.play.0).hypot(cy - g.play.1) <= 22.0 {
+                if (cx - g.play.0).hypot(cy - g.play.1) <= 20.0 {
                     media_control("play");
                     return true;
                 }
-                if (cx - g.next.0).hypot(cy - g.next.1) <= 20.0 {
+                if (cx - g.next.0).hypot(cy - g.next.1) <= 18.0 {
                     media_control("next");
                     return true;
                 }
