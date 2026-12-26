@@ -538,24 +538,7 @@ impl State {
     fn media_position(&self) -> f64 {
         let mut pos = self.media.position;
         if self.media.playing {
-            while let Ok(list) = self.notif_rx.try_recv() {
-            let now0 = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-            let fresh: Vec<Notif> = list.iter()
-                .filter(|n| !self.seen_notif.contains(&n.id)).cloned().collect();
-            let first = self.seen_notif.is_empty() && self.notifs.is_empty();
-            for n in &list { self.seen_notif.insert(n.id); }
-            if !fresh.is_empty() && !first {
-                // Burst merge: satu pill per app, teks terbaru + count.
-                let latest = fresh.last().unwrap().clone();
-                let count = fresh.iter().filter(|n| n.app == latest.app).count() as u32;
-                self.toast = Some((latest, count, now0 + 4500));
-            }
-            self.notifs = list.into_iter().rev().take(50).collect();
-        }
-        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-        if let Some((_, _, until)) = self.toast {
-            if now > until { self.toast = None; }
-        }
+            let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
             pos += now.saturating_sub(self.media_at) as f64 / 1000.0;
         }
         if self.media.duration > 0.0 {
@@ -818,7 +801,24 @@ impl State {
             self.media = info;
             self.media_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
         }
+        while let Ok(list) = self.notif_rx.try_recv() {
+        let now0 = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        let fresh: Vec<Notif> = list.iter()
+            .filter(|n| !self.seen_notif.contains(&n.id)).cloned().collect();
+        let first = self.seen_notif.is_empty() && self.notifs.is_empty();
+        for n in &list { self.seen_notif.insert(n.id); }
+        if !fresh.is_empty() && !first {
+            // Burst merge: satu pill per app, teks terbaru + count.
+            let latest = fresh.last().unwrap().clone();
+            let count = fresh.iter().filter(|n| n.app == latest.app).count() as u32;
+            self.toast = Some((latest, count, now0 + 4500));
+        }
+        self.notifs = list.into_iter().rev().take(50).collect();
+    }
         let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        if let Some((_, _, until)) = self.toast {
+            if now > until { self.toast = None; }
+        }
         let dt = ((now.saturating_sub(self.last_tick)) as f32 / 1000.0).clamp(0.001, 0.05);
         if self.last_tick > 0 {
             let ms = dt * 1000.0;
