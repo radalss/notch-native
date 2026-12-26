@@ -34,7 +34,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Ukuran logis sama dengan Notch Island (panel 494, dock 252).
@@ -54,6 +54,10 @@ const NOTIF_W: f32 = 560.0;
 const NOTIF_H: f32 = 330.0;
 const NOTIF_FULL_W: f32 = 840.0;
 const NOTIF_FULL_H: f32 = 520.0;
+/* Expand halaman lain tetap di pill 680x364 (mockup ACC
+   2026-12-26, sama preview); Notifications 840x520. */
+const FULL_W: f32 = 680.0;
+const FULL_H: f32 = 364.0;
 const WM_TRAY: u32 = WM_APP + 1;
 
 const PAGES: [&str; 5] = ["Music", "Pomodoro", "Water", "TodoList", "Notifications"];
@@ -132,6 +136,8 @@ struct State {
     notif_scroll: f32,
     notif_scroll_target: f32,
     notif_full: bool, // expand 840x520 seperti preview
+    page_full: bool, // expand 680x364 halaman Music/Pomodoro/Water/Todo
+    esc_down: bool, // edge-trigger Esc (jendela tidak fokus)
     notif_drag: Option<(f32, f32, f32, f32, bool)>, // start x,y, scroll awal, klik tertunda?
     hover_hold_h: f32,
     undo: Option<UndoClear>,
@@ -967,11 +973,22 @@ impl State {
     fn open_size(&self) -> (f32, f32) {
         if self.page == 4 {
             if self.notif_full { (NOTIF_FULL_W, NOTIF_FULL_H) } else { (NOTIF_W, NOTIF_H) }
+        } else if self.page_full {
+            (FULL_W, FULL_H)
         } else if self.page == 0 && self.lyrics_on {
             (LYRICS_W, OPEN_H)
         } else {
             (OPEN_W, OPEN_H)
         }
+    }
+    /* Expand aktif halaman ini (Notifications 840x520, lain 680x364). */
+    fn is_full(&self) -> bool {
+        if self.page == 4 { self.notif_full } else { self.page_full }
+    }
+    /* Konten halaman 680x364 digeser turun supaya di tengah area
+       antara header dan dock, bukan nempel atas. */
+    fn full_y(&self) -> f32 {
+        if self.page_full && self.page != 4 { 64.0 } else { 0.0 }
     }
     /* Layout daftar Notifications sama preview: kartu per app,
        grup terbuka menampilkan item di dalam kartu yang sama.
@@ -1181,21 +1198,22 @@ impl State {
            track-nya tidak menimpa glyph next. Mode lirik: next di
            x+208 (glyph berakhir ±218), slider x+234..286, speaker
            di x+302 — semua berjarak, tidak ada yang bertabrakan. */
+        let yo = self.full_y();
         let (gap, vol) = if self.lyrics_on {
-            (40.0, (x + 234.0, 152.0, 52.0))
+            (40.0, (x + 234.0, 152.0 + yo, 52.0))
         } else {
-            (52.0, (x + col - 118.0, 152.0, 72.0))
+            (52.0, (x + col - 118.0, 152.0 + yo, 72.0))
         };
         MusicGeom {
             x,
             col,
-            seek: (x + 92.0, 118.0, (col - 184.0).max(40.0)),
-            prev: (x + col / 2.0 - gap, 152.0),
-            play: (x + col / 2.0, 152.0),
-            next: (x + col / 2.0 + gap, 152.0),
+            seek: (x + 92.0, 118.0 + yo, (col - 184.0).max(40.0)),
+            prev: (x + col / 2.0 - gap, 152.0 + yo),
+            play: (x + col / 2.0, 152.0 + yo),
+            next: (x + col / 2.0 + gap, 152.0 + yo),
             vol,
             pin: (x + 24.0, 24.0),
-            lyric_btn: (x + 52.0, 152.0),
+            lyric_btn: (x + 52.0, 152.0 + yo),
             lyric_col: (x + 356.0, (self.w - 380.0).max(0.0)),
         }
     }
@@ -1383,7 +1401,8 @@ impl State {
         if lw < 80.0 {
             return;
         }
-        self.line(lx - 12.0, 44.0, lx - 12.0, 182.0, 1.0, color(0.25, 0.25, 0.28, a));
+        let yo = self.full_y();
+        self.line(lx - 12.0, 44.0 + yo, lx - 12.0, 182.0 + yo, 1.0, color(0.25, 0.25, 0.28, a));
         let status = if !self.media.available {
             Some("Lyrics will appear here")
         } else if self.lyric_state == "loading" || self.lyric_state.is_empty() {
@@ -1394,7 +1413,7 @@ impl State {
             None
         };
         if let Some(text) = status {
-            self.text(text, lx, 100.0, lw, 15.0, false,
+            self.text(text, lx, 100.0 + yo, lw, 15.0, false,
                       color(0.62, 0.62, 0.66, a), DWRITE_TEXT_ALIGNMENT_CENTER);
             return;
         }
@@ -1403,7 +1422,7 @@ impl State {
             let start = active.saturating_sub(2).min(idx.len().saturating_sub(show));
             for n in 0..show {
                 let Some(&i) = idx.get(start + n) else { break };
-                let y = 42.0 + n as f32 * 24.0;
+                let y = 42.0 + yo + n as f32 * 24.0;
                 let dist = (start + n).abs_diff(active);
                 if start + n == active {
                     self.text(&truncate(&self.lyric_lines[i].1, 34), lx, y, lw, 16.5, true,
@@ -1421,10 +1440,11 @@ impl State {
         let g = self.music_geom();
         let m = self.media.clone();
         let w = g.col;
+        let yo = self.full_y();
         // Album art asli; fallback nada bila sesi tidak memberi art.
-        if !self.draw_art(x + 40.0 + slide, 44.0, 62.0, a) {
-            self.rrect(x + 40.0 + slide, 44.0, 62.0, 62.0, 12.0, color(0.16, 0.16, 0.18, a));
-            self.text("♪", x + 40.0 + slide, 58.0, 62.0, 30.0, false,
+        if !self.draw_art(x + 40.0 + slide, 44.0 + yo, 62.0, a) {
+            self.rrect(x + 40.0 + slide, 44.0 + yo, 62.0, 62.0, 12.0, color(0.16, 0.16, 0.18, a));
+            self.text("♪", x + 40.0 + slide, 58.0 + yo, 62.0, 30.0, false,
                       color(0.98, 0.31, 0.42, a), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         let (title, artist) = if m.available {
@@ -1432,18 +1452,18 @@ impl State {
         } else {
             ("No music playing".into(), "Play a song in Spotify, YouTube, or another app".into())
         };
-        self.text(&title, x + 118.0 + slide, 52.0, w - 150.0, 18.0, true,
+        self.text(&title, x + 118.0 + slide, 52.0 + yo, w - 150.0, 18.0, true,
                   color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-        self.text(&artist, x + 118.0 + slide, 78.0, w - 150.0, 14.0, false,
+        self.text(&artist, x + 118.0 + slide, 78.0 + yo, w - 150.0, 14.0, false,
                   color(0.62, 0.62, 0.66, a), DWRITE_TEXT_ALIGNMENT_LEADING);
         // Seek + waktu.
         let pos = self.media_position();
         let frac = if m.duration > 0.0 { (pos / m.duration) as f32 } else { 0.0 };
-        self.text(&fmt_time(pos), x + 40.0, 108.0, 48.0, 14.0, false,
+        self.text(&fmt_time(pos), x + 40.0, 108.0 + yo, 48.0, 14.0, false,
                   color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
         self.slider(g.seek.0, g.seek.1, g.seek.2, frac, a);
         self.text(&format!("-{}", fmt_time((m.duration - pos).max(0.0))),
-                  x + w - 88.0, 108.0, 48.0, 14.0, false,
+                  x + w - 88.0, 108.0 + yo, 48.0, 14.0, false,
                   color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_TRAILING);
         // Kontrol tengah + volume kanan (slider selalu tampil).
         let white = color(1.0, 1.0, 1.0, a);
@@ -1641,46 +1661,49 @@ impl State {
         match self.page {
             0 => self.draw_music(x, w, aa, slide),
             1 => {
+                let yo = self.full_y();
                 let label = if self.pomo_focus { "Focus" } else { "Break" };
                 self.text(&format!("{:02}:{:02}", (self.pomo_left / 60.0) as u32,
                                    (self.pomo_left % 60.0) as u32),
-                          x + slide, 48.0, w, 52.0, true,
+                          x + slide, 48.0 + yo, w, 52.0, true,
                           color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                 self.text(&format!("{} · session {}", label, self.pomo_sessions + 1),
-                          x + slide, 112.0, w, 15.0, false,
+                          x + slide, 112.0 + yo, w, 15.0, false,
                           color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                 for (i, label) in ["Start/Pause", "Reset", "Skip"].iter().enumerate() {
                     let bx = x + w / 2.0 - 156.0 + i as f32 * 108.0;
-                    self.rrect(bx, 140.0, 100.0, 34.0, 17.0, color(0.13, 0.13, 0.15, aa));
-                    self.text(label, bx, 148.0, 100.0, 13.5, true,
+                    self.rrect(bx, 140.0 + yo, 100.0, 34.0, 17.0, color(0.13, 0.13, 0.15, aa));
+                    self.text(label, bx, 148.0 + yo, 100.0, 13.5, true,
                               page_color(1, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
             }
             2 => {
+                let yo = self.full_y();
                 self.text(&format!("{:.1} / 1.5 L", self.water_ml as f32 / 1000.0),
-                          x + slide, 52.0, w, 44.0, true,
+                          x + slide, 52.0 + yo, w, 44.0, true,
                           color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                self.rrect(x + 90.0, 112.0, w - 180.0, 8.0, 4.0, color(0.2, 0.2, 0.22, aa));
+                self.rrect(x + 90.0, 112.0 + yo, w - 180.0, 8.0, 4.0, color(0.2, 0.2, 0.22, aa));
                 let f = (self.water_ml as f32 / 1500.0).clamp(0.0, 1.0);
                 if f > 0.0 {
-                    self.rrect(x + 90.0, 112.0, ((w - 180.0) * f).max(8.0), 8.0, 4.0, page_color(2, aa));
+                    self.rrect(x + 90.0, 112.0 + yo, ((w - 180.0) * f).max(8.0), 8.0, 4.0, page_color(2, aa));
                 }
                 for (i, label) in ["+250 ml", "Reset"].iter().enumerate() {
                     let bx = x + w / 2.0 - 104.0 + i as f32 * 108.0;
-                    self.rrect(bx, 140.0, 100.0, 34.0, 17.0, color(0.13, 0.13, 0.15, aa));
-                    self.text(label, bx, 148.0, 100.0, 13.5, true,
+                    self.rrect(bx, 140.0 + yo, 100.0, 34.0, 17.0, color(0.13, 0.13, 0.15, aa));
+                    self.text(label, bx, 148.0 + yo, 100.0, 13.5, true,
                               page_color(2, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
             }
             3 => {
+                let yo = self.full_y();
                 if self.todos.is_empty() {
-                    self.text("No tasks today", x + slide, 64.0, w, 24.0, true,
+                    self.text("No tasks today", x + slide, 64.0 + yo, w, 24.0, true,
                               color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                     self.text("Tasks live in %APPDATA%\\NotchNative\\state.txt (todo=0|text)",
-                              x + slide, 104.0, w, 13.0, false,
+                              x + slide, 104.0 + yo, w, 13.0, false,
                               color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                 } else {
-                    for (i, (done, task)) in self.todos.iter().take(4).enumerate() {
+                    for (i, (done, task)) in self.todos.iter().take(if self.page_full { 7 } else { 4 }).enumerate() {
                         let ty = 52.0 + i as f32 * 32.0;
                         self.circle(x + 70.0 + slide, ty + 10.0, 8.0,
                                     if *done { page_color(3, aa) } else { color(0.55, 0.55, 0.58, aa) },
@@ -1797,21 +1820,22 @@ impl State {
                           x + 44.0, 14.0, w - 88.0, 14.5, true,
                           color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
                 if self.media.playing {
-                    self.eq(x + w - if self.page == 4 { 86.0 } else { 58.0 }, 24.0, t, a);
+                    self.eq(x + w - 86.0, 24.0, t, a);
                 }
-                if self.page == 4 {
-                    // Tombol expand/collapse kanan atas (28px, preview).
+                {
+                    // Tombol expand/collapse kanan atas semua halaman
+                    // (28px, preview): 680x364, Notifications 840x520.
                     let (bx, by) = (x + w - 26.0, 25.0);
-                    if self.notif_full {
-                        self.circle(bx, by, 14.0, page_color(4, a), true);
+                    if self.is_full() {
+                        self.circle(bx, by, 14.0, page_color(self.page, a), true);
                     } else {
                         self.circle(bx, by, 14.0, color(1.0, 1.0, 1.0, a * 0.08), true);
                         self.circle(bx, by, 14.0, color(1.0, 1.0, 1.0, a * 0.16), false);
                     }
-                    let ec = if self.notif_full { color(1.0, 1.0, 1.0, a) }
+                    let ec = if self.is_full() { color(1.0, 1.0, 1.0, a) }
                              else { color(0.82, 0.82, 0.84, a) };
                     // Panah expand dua sudut / collapse saat full.
-                    let d = if self.notif_full { -1.0 } else { 1.0 };
+                    let d = if self.is_full() { -1.0 } else { 1.0 };
                     for (sx, sy) in [(1.0f32, -1.0f32), (-1.0, 1.0)] {
                         let (px2, py2) = (bx + sx * 5.0 * d, by + sy * 5.0 * d);
                         self.line(px2 - sx * 4.0, py2, px2, py2, 2.0, ec);
@@ -1967,6 +1991,7 @@ impl State {
                     self.hover_hold_w = 0.0;
                     self.hover_hold_h = 0.0;
                     self.notif_full = false;
+                    self.page_full = false;
                     if !inside_idle {
                         self.hover_latch = false;
                     }
@@ -1979,6 +2004,24 @@ impl State {
                 }
                 self.last_cursor = (pt.x, pt.y);
             }
+        }
+        /* Esc = collapse expand (mockup). Jendela tidak fokus
+           (noactivate) jadi WM_KEYDOWN tidak sampai; poll
+           GetAsyncKeyState edge-triggered. Panel tetap terbuka. */
+        {
+            let esc = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+            if esc && !self.esc_down && self.expanded && self.is_full() {
+                if self.page == 4 {
+                    self.notif_full = false;
+                    self.hover_hold_w = NOTIF_FULL_W;
+                    self.hover_hold_h = NOTIF_FULL_H;
+                } else {
+                    self.page_full = false;
+                    self.hover_hold_w = FULL_W;
+                    self.hover_hold_h = FULL_H;
+                }
+            }
+            self.esc_down = esc;
         }
         while let Ok(info) = self.media_rx.try_recv() {
             /* Anti-sawtooth: lagu sama + tetap playing, posisi poll
@@ -2180,6 +2223,26 @@ impl State {
             self.pinned = !self.pinned;
             return true;
         }
+        // Expand/collapse kanan atas semua halaman.
+        if (cx - (x + self.w - 26.0)).hypot(cy - 25.0) <= 16.0 {
+            if self.page == 4 {
+                self.notif_full = !self.notif_full;
+                if !self.notif_full {
+                    self.hover_hold_w = NOTIF_FULL_W;
+                    self.hover_hold_h = NOTIF_FULL_H;
+                }
+                self.notif_scroll_target =
+                    self.notif_scroll_target.min(self.notif_max_scroll());
+            } else {
+                self.page_full = !self.page_full;
+                if !self.page_full {
+                    // Panel menyusut menjauhi kursor: tahan terbuka.
+                    self.hover_hold_w = FULL_W;
+                    self.hover_hold_h = FULL_H;
+                }
+            }
+            return true;
+        }
         // Dock
         let dock_w = 400.0;
         let dx = x + (self.w - dock_w) / 2.0;
@@ -2190,6 +2253,7 @@ impl State {
                 self.page = page;
                 self.page_t = 0.0;
                 self.notif_full = false;
+                self.page_full = false;
             }
             return true;
         }
@@ -2203,12 +2267,13 @@ impl State {
                 }
                 if self.lyrics_on && self.lyric_state == "synced" {
                     let (lx, lw) = g.lyric_col;
-                    if cx >= lx - 6.0 && cx <= lx + lw && cy >= 38.0 && cy < 42.0 + 6.0 * 24.0 {
+                    let yo = self.full_y();
+                    if cx >= lx - 6.0 && cx <= lx + lw && cy >= 38.0 + yo && cy < 42.0 + yo + 6.0 * 24.0 {
                         if let Some((idx, active)) = self.lyric_active() {
                             let show = 6usize;
                             let start = active.saturating_sub(2)
                                 .min(idx.len().saturating_sub(show));
-                            let n = ((cy - 42.0) / 24.0).floor().max(0.0) as usize;
+                            let n = ((cy - 42.0 - yo) / 24.0).floor().max(0.0) as usize;
                             if let Some(&i) = idx.get(start + n) {
                                 let t = self.lyric_lines[i].0;
                                 self.media.position = t;
@@ -2248,7 +2313,7 @@ impl State {
             1 => {
                 for i in 0..3 {
                     let bx = x + self.w / 2.0 - 156.0 + i as f32 * 108.0;
-                    if cx >= bx && cx <= bx + 100.0 && cy >= 140.0 && cy <= 174.0 {
+                    if cx >= bx && cx <= bx + 100.0 && cy >= 140.0 + self.full_y() && cy <= 174.0 + self.full_y() {
                         match i {
                             0 => self.pomo_running = !self.pomo_running,
                             1 => {
@@ -2268,7 +2333,7 @@ impl State {
             2 => {
                 for i in 0..2 {
                     let bx = x + self.w / 2.0 - 104.0 + i as f32 * 108.0;
-                    if cx >= bx && cx <= bx + 100.0 && cy >= 140.0 && cy <= 174.0 {
+                    if cx >= bx && cx <= bx + 100.0 && cy >= 140.0 + self.full_y() && cy <= 174.0 + self.full_y() {
                         if i == 0 {
                             self.water_ml += 250;
                         } else {
@@ -2281,7 +2346,7 @@ impl State {
                 false
             }
             3 => {
-                for i in 0..self.todos.len().min(4) {
+                for i in 0..self.todos.len().min(if self.page_full { 7 } else { 4 }) {
                     let ty = 52.0 + i as f32 * 32.0;
                     if cy >= ty - 4.0 && cy <= ty + 24.0 && cx >= x + 50.0 && cx <= x + self.w - 40.0 {
                         self.todos[i].0 = !self.todos[i].0;
@@ -2292,18 +2357,6 @@ impl State {
                 false
             }
             _ => {
-                // Expand/collapse 840x520 kanan atas.
-                if (cx - (x + self.w - 26.0)).hypot(cy - 25.0) <= 16.0 {
-                    self.notif_full = !self.notif_full;
-                    if !self.notif_full {
-                        // Panel menyusut menjauhi kursor: tahan terbuka.
-                        self.hover_hold_w = NOTIF_FULL_W;
-                        self.hover_hold_h = NOTIF_FULL_H;
-                    }
-                    self.notif_scroll_target =
-                        self.notif_scroll_target.min(self.notif_max_scroll());
-                    return true;
-                }
                 // Undo toast melayang di atas dock (tengah).
                 if let Some(u) = &self.undo {
                     let uy = self.h - 104.0;
@@ -2889,6 +2942,8 @@ fn run() -> std::result::Result<(), String> {
                 notif_scroll: 0.0,
                 notif_scroll_target: 0.0,
                 notif_full: false,
+                page_full: false,
+                esc_down: false,
                 notif_drag: None,
                 hover_hold_h: 0.0,
                 undo: None,

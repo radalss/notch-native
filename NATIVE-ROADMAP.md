@@ -44,7 +44,11 @@ Sudah native: Music, Pomodoro, Water, TodoList, Notifications.
 Belum: Widgets, Prayer, Shelf, Ask AI, Clipboard, OCR, Timer,
 Calendar, Notes, Translate, Today, Settings.
 - Dock scroll + label hover + All-pages grid (17 tile), swipe
-  dua jari antar halaman, expand 680x364 per halaman
+  dua jari antar halaman
+- [x] Expand 680x364 halaman yang sudah native (Music,
+  Pomodoro, Water, TodoList; Notifications 840x520), tombol
+  expand kanan atas semua halaman, klik lagi/Esc collapse
+  panel tetap terbuka (mockup ACC 2026-12-26)
 - Widgets (cuaca Open-Meteo, minggu ini), Prayer (Aladhan, arc),
   Today (ringkasan notif + minggu ini), Timer, Calendar ICS
 - Shelf drag-drop file + drag-out, Clipboard history, Notes,
