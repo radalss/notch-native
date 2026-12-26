@@ -711,7 +711,7 @@ fn list_devices() -> Vec<DeviceInfo> {
         use windows::core::GUID;
         use windows::Win32::Media::Audio::{eAll, DEVICE_STATE_ACTIVE};
         use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
-        use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+        // PROPERTYKEY: windows 0.61 di Win32::Foundation (glob di atas).
         let key = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             if let Ok(collection) = enumerator.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE) {
