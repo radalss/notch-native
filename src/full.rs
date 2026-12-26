@@ -569,12 +569,24 @@ impl State {
             self.txt_c("All", all_cx - 27.0, dy + 32.0, 54.0, 9.5, true,
                        (all_c.r, all_c.g, all_c.b), a);
         }
-        // Panah scroll
+        // Panah scroll persis preview .dock-arrow: tombol
+        // 22x46 radius 14, bg putih 5% (hover 13%), chevron
+        // SVG 15px path m14.5 5.5-6 6.5 6 6.5 (viewBox 24,
+        // stroke 2.2 round) -> offset dari tengah tombol:
+        // ujung (+-1.6, +-4.1), titik (-+2.2, 0), stroke 1.4.
         for (cx, dir) in [(dx + 81.0, -1.0f32), (dx + dock_w - 112.0, 1.0)] {
-            let c = if hover(cx) { color(1.0, 1.0, 1.0, a) }
-                    else { color(0.62, 0.62, 0.65, a) };
-            self.line(cx + dir * 3.0, dy + 22.0, cx - dir * 3.0, dy + 29.0, 2.2, c);
-            self.line(cx - dir * 3.0, dy + 29.0, cx + dir * 3.0, dy + 36.0, 2.2, c);
+            let hov = hover(cx);
+            self.rrect(cx - 11.0, dy + 6.0, 22.0, 46.0, 14.0,
+                       color(1.0, 1.0, 1.0, a * if hov { 0.13 } else { 0.05 }));
+            let c = if hov { color(1.0, 1.0, 1.0, a) }
+                    else { color(0.655, 0.655, 0.682, a) }; // #a7a7ad
+            let (ex, tx) = (cx - dir * 1.6, cx + dir * 2.2);
+            self.line(ex, dy + 24.9, tx, dy + 29.0, 1.4, c);
+            self.line(tx, dy + 29.0, ex, dy + 33.1, 1.4, c);
+            // Ujung round seperti stroke-linecap preview.
+            for (px, py) in [(ex, dy + 24.9), (tx, dy + 29.0), (ex, dy + 33.1)] {
+                self.circle(px, py, 0.7, c, true);
+            }
         }
         // Tengah scroll: halaman 0..15 (Settings pinned kanan)
         let view_x = dx + 98.0;

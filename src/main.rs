@@ -1271,11 +1271,15 @@ impl State {
                     });
                     sink.AddLine(pt(30.0, 4.0));
                     sink.AddLine(pt(28.0, 13.0));
+                    // SVG a12.5 12.5 0 1 1: large-arc + sweep=1.
+                    // Sweep SVG (y ke bawah) = CLOCKWISE di D2D;
+                    // counter-clockwise membuat arc dagu melengkung
+                    // ke atas menembus kepala -> kucing kepotong bawah.
                     sink.AddArc(&D2D1_ARC_SEGMENT {
                         point: pt(10.0, 13.0),
                         size: D2D_SIZE_F { width: 12.5 * s, height: 12.5 * s },
                         rotationAngle: 0.0,
-                        sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
                         arcSize: D2D1_ARC_SIZE_LARGE,
                     });
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
