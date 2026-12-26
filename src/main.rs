@@ -1857,20 +1857,30 @@ impl State {
                 } else if w < 100.0 {
                     self.cat(x + w / 2.0, h / 2.0, 1.0, a);
                 } else {
+                /* Idle rapi simetris (screenshot 2026-12-26: grup
+                   kanan mepet tepi, kucing kebesaran): padding
+                   kiri/kanan sama 22px seperti preview, baterai
+                   dan equalizer satu grup dengan gap 8px, jam di
+                   tengah ruang tersisa. Equalizer hanya saat
+                   musik play; tanpa eq baterai geser ke tepi
+                   padding yang sama, tidak meninggalkan celah. */
                 if self.full.on("mascot") {
-                    self.cat(x + 32.0, h / 2.0, 0.95, a);
+                    self.cat(x + 36.0, h / 2.0, 0.82, a);
                 }
-                self.text(&clock, x + w / 2.0 - 60.0, h / 2.0 - 13.0, 120.0, 20.0, true,
+                let right_edge = x + w - 22.0;
+                let eq_w = if self.media.playing { 30.0 } else { 0.0 };
+                let batt_right = right_edge - eq_w;
+                let clock_cx = (x + 58.0 + batt_right - 58.0) / 2.0;
+                self.text(&clock, clock_cx - 40.0, h / 2.0 - 13.0, 80.0, 20.0, true,
                           color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
                 let (pct, charging) = battery();
                 if let Some(p) = pct {
                     self.text(&format!("{}{}%", if charging { "⚡" } else { "" }, p),
-                              x + w - 86.0, h / 2.0 - 9.0, 52.0, 13.5, true,
+                              batt_right - 52.0, h / 2.0 - 9.0, 52.0, 13.5, true,
                               color(0.45, 0.85, 0.55, a), DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
-                /* Equalizer idle hanya saat musik play. */
                 if self.media.playing {
-                    self.eq(x + w - 30.0, h / 2.0, t, a);
+                    self.eq(right_edge - 21.5, h / 2.0, t, a);
                 }
                 }
             }
@@ -2563,6 +2573,25 @@ struct MusicGeom {
     lyric_col: (f32, f32),
 }
 
+
+/* Logo app: icon.ico tertanam di exe lewat build.rs (resource
+   id 1). Dipakai exe (Explorer/taskbar), tray, dan window class
+   pill + Settings. Fallback ikon bawaan Windows bila resource
+   gagal dimuat, supaya app tetap jalan. */
+pub(crate) fn app_icon(small: bool) -> HICON {
+    unsafe {
+        let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        let name = PCWSTR(1usize as *const u16);
+        if small {
+            if let Ok(h) = LoadImageW(Some(hinst), name, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) {
+                return HICON(h.0);
+            }
+        }
+        LoadIconW(Some(hinst), name)
+            .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
+    }
+}
+
 fn tray_icon(hwnd: HWND, add: bool) {
     unsafe {
         let mut nid = NOTIFYICONDATAW {
@@ -2571,7 +2600,7 @@ fn tray_icon(hwnd: HWND, add: bool) {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: app_icon(true),
             ..Default::default()
         };
         let tip: Vec<u16> = "Notch Native".encode_utf16().collect();
@@ -2870,11 +2899,11 @@ fn run() -> std::result::Result<(), String> {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: app_icon(false),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: CreateSolidBrush(COLORREF(0)),
             lpszClassName: class,
-            hIconSm: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIconSm: app_icon(true),
             ..Default::default()
         };
         SetLastError(WIN32_ERROR(0));

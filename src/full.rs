@@ -3103,11 +3103,11 @@ impl State {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: hinst,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hIcon: app_icon(false),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 hbrBackground: CreateSolidBrush(COLORREF(0)),
                 lpszClassName: class,
-                hIconSm: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hIconSm: app_icon(true),
                 ..Default::default()
             };
             let _ = RegisterClassExW(&wc);
