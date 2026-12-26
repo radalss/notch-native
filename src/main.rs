@@ -2363,14 +2363,15 @@ impl State {
                 volume_set(self.volume);
             }
             Drag::NotifScroll => {
-                if let Some((sx, sy, start_scroll, _, moved)) = &mut self.notif_drag {
-                    if (cx - *sx).abs() + (cy - *sy).abs() > 5.0 {
-                        *moved = true;
+                if let Some((sx, sy, start_scroll, _, mut moved)) = self.notif_drag {
+                    if (cx - sx).abs() + (cy - sy).abs() > 5.0 {
+                        moved = true;
                     }
-                    if *moved {
+                    self.notif_drag = Some((sx, sy, start_scroll, 0.0, moved));
+                    if moved {
                         let max = self.notif_max_scroll();
                         self.notif_scroll_target =
-                            (*start_scroll + (*sy - cy)).clamp(0.0, max);
+                            (start_scroll + (sy - cy)).clamp(0.0, max);
                         self.notif_scroll = self.notif_scroll_target;
                     }
                 }
