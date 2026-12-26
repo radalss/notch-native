@@ -44,13 +44,14 @@ const OPEN_W: f32 = 494.0;
 const OPEN_H: f32 = 252.0;
 const WM_TRAY: u32 = WM_APP + 1;
 
-const PAGES: [&str; 4] = ["Music", "Pomodoro", "Water", "TodoList"];
+const PAGES: [&str; 5] = ["Music", "Pomodoro", "Water", "TodoList", "Notifications"];
 /* Warna dock aktif per halaman, sama dengan versi WebView2. */
-const PAGE_COLORS: [(f32, f32, f32); 4] = [
+const PAGE_COLORS: [(f32, f32, f32); 5] = [
     (0.98, 0.31, 0.42), // Music pink
     (1.00, 0.27, 0.23), // Pomodoro merah
     (0.30, 0.70, 1.00), // Water biru
     (0.19, 0.82, 0.35), // Todo hijau
+    (1.00, 0.45, 0.40), // Notifications coral
 ];
 
 #[derive(Clone, Default)]
@@ -100,6 +101,10 @@ struct State {
     pomo_sessions: u32,
     water_ml: u32,
     todos: Vec<(bool, String)>,
+    notif_rx: Receiver<Vec<Notif>>,
+    notifs: Vec<Notif>,
+    seen_notif: std::collections::HashSet<u32>,
+    toast: Option<(Notif, u32, u64)>, // notif, burst count, until tick
 }
 
 thread_local! {
@@ -252,6 +257,56 @@ fn media_seek(secs: f64) {
                 .and_then(|op| op.get());
         }
     });
+}
+
+#[derive(Clone, Default)]
+struct Notif { id: u32, app: String, title: String, body: String }
+
+/* Notifikasi Windows (UserNotificationListener), poll thread sendiri.
+   Butuh izin akses notifikasi; bila ditolak, daftar kosong. */
+fn spawn_notif_poll() -> Receiver<Vec<Notif>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        use windows::UI::Notifications::KnownNotificationBindings;
+        use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
+        use windows::UI::Notifications::NotificationKinds;
+        let listener = match UserNotificationListener::Current() { Ok(l) => l, Err(_) => return };
+        let _ = listener.RequestAccessAsync().and_then(|op| op.get());
+        let _ = UserNotificationListenerAccessStatus::Allowed;
+        loop {
+            let mut out = Vec::new();
+            if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|op| op.get()) {
+                if let Ok(items) = list.First() {
+                    // IVectorView iterable via IntoIterator in windows crate
+                    let _ = items;
+                }
+                for n in list {
+                    let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName())
+                        .map(|v| v.to_string()).unwrap_or_default();
+                    let mut texts = Vec::new();
+                    if let Ok(visual) = n.Notification().and_then(|x| x.Visual()) {
+                        if let Ok(binding) = visual.GetBinding(&KnownNotificationBindings::ToastGeneric().unwrap_or_default()) {
+                            if let Ok(els) = binding.GetTextElements() {
+                                for el in els {
+                                    if let Ok(t) = el.Text() { texts.push(t.to_string()); }
+                                }
+                            }
+                        }
+                    }
+                    out.push(Notif {
+                        id: n.Id().unwrap_or(0),
+                        app,
+                        title: texts.first().cloned().unwrap_or_default(),
+                        body: texts.get(1).cloned().unwrap_or_default(),
+                    });
+                }
+            }
+            if tx.send(out).is_err() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+        }
+    });
+    rx
 }
 
 /* ---- persistensi sederhana: %APPDATA%\NotchNative\state.txt ---- */
@@ -408,9 +463,14 @@ impl State {
                 self.tri(cx, cy - 2.0, 5.0, 1.0, c);
                 self.circle(cx, cy + 3.0, 5.0, c, true);
             }
-            _ => { // Todo: centang
+            3 => { // Todo: centang
                 self.line(cx - 6.0, cy + 0.5, cx - 2.0, cy + 4.5, 2.4, c);
                 self.line(cx - 2.0, cy + 4.5, cx + 6.5, cy - 5.0, 2.4, c);
+            }
+            _ => { // Notifications: lonceng
+                self.circle(cx, cy - 1.0, 6.0, c, false);
+                self.line(cx - 6.0, cy + 4.0, cx + 6.0, cy + 4.0, 2.2, c);
+                self.circle(cx, cy + 7.0, 1.8, c, true);
             }
         }
     }
@@ -478,7 +538,24 @@ impl State {
     fn media_position(&self) -> f64 {
         let mut pos = self.media.position;
         if self.media.playing {
-            let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+            while let Ok(list) = self.notif_rx.try_recv() {
+            let now0 = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+            let fresh: Vec<Notif> = list.iter()
+                .filter(|n| !self.seen_notif.contains(&n.id)).cloned().collect();
+            let first = self.seen_notif.is_empty() && self.notifs.is_empty();
+            for n in &list { self.seen_notif.insert(n.id); }
+            if !fresh.is_empty() && !first {
+                // Burst merge: satu pill per app, teks terbaru + count.
+                let latest = fresh.last().unwrap().clone();
+                let count = fresh.iter().filter(|n| n.app == latest.app).count() as u32;
+                self.toast = Some((latest, count, now0 + 4500));
+            }
+            self.notifs = list.into_iter().rev().take(50).collect();
+        }
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        if let Some((_, _, until)) = self.toast {
+            if now > until { self.toast = None; }
+        }
             pos += now.saturating_sub(self.media_at) as f64 / 1000.0;
         }
         if self.media.duration > 0.0 {
@@ -525,7 +602,7 @@ impl State {
                               page_color(2, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
             }
-            _ => {
+            3 => {
                 if self.todos.is_empty() {
                     self.text("No tasks today", x + slide, 64.0, w, 24.0, true,
                               color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -541,6 +618,29 @@ impl State {
                         self.text(&truncate(task, 44), x + 90.0 + slide, ty, w - 130.0, 16.0, false,
                                   if *done { color(0.5, 0.5, 0.53, aa) } else { color(1.0, 1.0, 1.0, aa) },
                                   DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
+                }
+            }
+            _ => {
+                if self.notifs.is_empty() {
+                    self.text("No notifications", x + slide, 64.0, w, 24.0, true,
+                              color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
+                    self.text("Windows notifications will appear here",
+                              x + slide, 104.0, w, 13.0, false,
+                              color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else {
+                    for (i, n) in self.notifs.iter().take(4).enumerate() {
+                        let ty = 48.0 + i as f32 * 36.0;
+                        self.circle(x + 62.0 + slide, ty + 12.0, 13.0, page_color(4, aa), true);
+                        let initial: String = n.app.chars().take(1).collect();
+                        self.text(&initial, x + 49.0 + slide, ty + 4.0, 26.0, 14.0, true,
+                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        self.text(&truncate(&format!("{} · {}", n.app, n.title), 46),
+                                  x + 86.0 + slide, ty, w - 126.0, 15.0, true,
+                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.text(&truncate(&n.body, 52),
+                                  x + 86.0 + slide, ty + 18.0, w - 126.0, 13.0, false,
+                                  color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
                     }
                 }
             }
@@ -566,6 +666,20 @@ impl State {
             let t = windows::Win32::System::SystemInformation::GetTickCount64() as f32 / 1000.0;
             if open < 0.55 {
                 let a = 1.0 - open / 0.55;
+                if let Some((n, count, _)) = &self.toast {
+                    self.circle(x + 26.0, h / 2.0, 13.0, page_color(4, a), true);
+                    let initial: String = n.app.chars().take(1).collect();
+                    self.text(&initial, x + 13.0, h / 2.0 - 8.0, 26.0, 14.0, true,
+                              color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let label = if *count > 1 {
+                        format!("{} · {} new", n.app, count)
+                    } else { n.app.clone() };
+                    self.text(&truncate(&label, 30), x + 48.0, 6.0, w - 60.0, 13.0, true,
+                              color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    self.text(&truncate(&format!("{} {}", n.title, n.body), 38),
+                              x + 48.0, 23.0, w - 60.0, 12.5, false,
+                              color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else {
                 self.cat(x + 32.0, h / 2.0, 0.95, a);
                 self.text(&clock, x + w / 2.0 - 60.0, h / 2.0 - 13.0, 120.0, 20.0, true,
                           color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -578,6 +692,7 @@ impl State {
                 /* Equalizer idle hanya saat musik play. */
                 if self.media.playing {
                     self.eq(x + w - 30.0, h / 2.0, t, a);
+                }
                 }
             }
             if open > 0.35 {
@@ -605,7 +720,7 @@ impl State {
                 }
                 self.draw_page(x, w, a);
                 // Dock: ikon + label, aktif beda warna per halaman.
-                let dock_w = 320.0;
+                let dock_w = 400.0;
                 let dx = x + (w - dock_w) / 2.0;
                 let dy = h - 52.0;
                 self.rrect(dx, dy, dock_w, 42.0, 21.0, color(0.11, 0.11, 0.12, a));
@@ -752,7 +867,7 @@ impl State {
             }
         }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0;
-        if animating || self.media.playing || self.pomo_running || sec != self.second {
+        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() {
             self.second = sec;
             self.draw(hwnd);
         }
@@ -770,7 +885,7 @@ impl State {
             return true;
         }
         // Dock
-        let dock_w = 320.0;
+        let dock_w = 400.0;
         let dx = x + (self.w - dock_w) / 2.0;
         let dy = self.h - 52.0;
         if cy >= dy && cy <= dy + 42.0 && cx >= dx && cx < dx + dock_w {
@@ -1321,6 +1436,10 @@ fn run() -> std::result::Result<(), String> {
                 pomo_sessions: 0,
                 water_ml: load_state().0,
                 todos: load_state().1,
+                notif_rx: spawn_notif_poll(),
+                notifs: Vec::new(),
+                seen_notif: std::collections::HashSet::new(),
+                toast: None,
             });
         });
         /* Tampilkan dulu baru present: UpdateLayeredWindow pada
