@@ -25,10 +25,11 @@ expand maks 680×364, Notifications 840×520, Settings 816×728).
 - Belum: album art asli, lirik, halaman lain, settings
 
 ## Tahap 2 — Music penuh + notifikasi
+- [x] 2a Notifikasi Windows (UserNotificationListener) + pill notif
+  inisial app, burst merge, halaman Notifications (history/Undo menyusul)
 - Album art asli (WIC decode thumbnail media session)
 - Lirik sinkron LRCLIB (HTTP native), panel lirik 650, klik baris seek
-- Notifikasi Windows (UserNotificationListener) + pill notif
-  ikon app, burst merge, history per app + Undo, halaman Notifications
+- History per app + Undo, ikon app asli
 - HUD volume/brightness/Caps, toast baterai/device
 
 ## Tahap 3 — halaman sisanya
