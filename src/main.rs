@@ -1729,7 +1729,7 @@ impl State {
             self.rt.PushAxisAlignedClip(
                 &rect(lx, top, lw, view_h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        for (n, (i, ry, rh)) in rows.iter().enumerate() {
+        for (n, &(i, ry, rh)) in rows.iter().enumerate() {
             let y = top + ry - scroll;
             if y + rh < top || y > bottom {
                 continue;
@@ -1746,7 +1746,7 @@ impl State {
             } else {
                 color(0.914, 0.894, 0.847, a * 0.42) // rgba(233,228,216,.42)
             };
-            self.text_wrap(self.lyric_lines[*i].1.trim(), lx + 11.0, y + 7.0,
+            self.text_wrap(self.lyric_lines[i].1.trim(), lx + 11.0, y + 7.0,
                            lw - 22.0, 16.5, true, c);
         }
         unsafe { self.rt.PopAxisAlignedClip(); }
