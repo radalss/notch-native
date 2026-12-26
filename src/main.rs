@@ -420,17 +420,17 @@ fn https_get(host: &str, path: &str) -> Option<String> {
                 PCWSTR(path_w.as_ptr()),
                 None,
                 None,
-                None,
+                std::ptr::null(),
                 WINHTTP_FLAG_SECURE,
             );
             if !req.is_null() {
-                if WinHttpSendRequest(req, None, 0, None, 0, 0, 0).as_bool()
-                    && WinHttpReceiveResponse(req, None).as_bool()
+                if WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+                    && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok()
                 {
                     let mut bytes: Vec<u8> = Vec::new();
                     loop {
                         let mut avail = 0u32;
-                        if !WinHttpQueryDataAvailable(req, &mut avail).as_bool() || avail == 0 {
+                        if !WinHttpQueryDataAvailable(req, &mut avail).is_ok() || avail == 0 {
                             break;
                         }
                         let mut buf = vec![0u8; avail as usize];
@@ -441,7 +441,7 @@ fn https_get(host: &str, path: &str) -> Option<String> {
                             avail,
                             &mut read,
                         )
-                        .as_bool()
+                        .is_ok()
                             || read == 0
                         {
                             break;
@@ -842,7 +842,7 @@ impl State {
                 dpiY: 96.0,
             };
             let bmp = self.rt.cast::<ID2D1RenderTarget>().ok()?.CreateBitmap(
-                D2D1_SIZE_U { width: ART_SIZE, height: ART_SIZE },
+                D2D_SIZE_U { width: ART_SIZE, height: ART_SIZE },
                 Some(art.px.as_ptr() as *const std::ffi::c_void),
                 ART_SIZE * 4,
                 &props,
