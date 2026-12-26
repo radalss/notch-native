@@ -13,13 +13,14 @@
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
-use windows::core::{w, Interface, Result};
+use windows::core::{w, HSTRING, Interface, Result};
 use windows_numerics::Vector2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -49,6 +50,8 @@ struct State {
     rt: ID2D1DCRenderTarget,
     mem_dc: HDC,
     dib: HBITMAP,
+    bits: *mut u32,
+    layered_fallback: bool,
     w: f32,
     h: f32,
     vw: f32,
@@ -146,6 +149,7 @@ impl State {
             );
         }
     }
+    #[allow(dead_code)] // dipakai lagi saat prototipe punya musik asli
     fn eq(&self, x: f32, cy: f32, t: f32) {
         unsafe {
             let white = self.brush(color(1.0, 1.0, 1.0, 0.9));
@@ -182,8 +186,8 @@ impl State {
                 self.cat(x + 34.0, h / 2.0, 0.95);
                 self.text(&clock, x + w / 2.0 - 60.0, h / 2.0 - 13.0, 120.0, 20.0, true,
                           color(1.0, 1.0, 1.0, a), true);
-                let t = self.last_tick as f32 / 1000.0;
-                self.eq(x + w - 52.0, h / 2.0, t);
+                /* Equalizer idle dihapus: hanya tampil saat musik
+                   play, prototipe ini tidak memutar musik. */
             }
             if open > 0.35 {
                 let a = ((open - 0.35) / 0.65).clamp(0.0, 1.0);
@@ -235,6 +239,35 @@ impl State {
             }
             let _ = self.rt.EndDraw(None, None);
 
+            /* DC render target di sebagian driver menulis RGB tapi
+               alpha 0: UpdateLayeredWindow lalu menampilkan nol
+               piksel (jendela tidak muncul sama sekali). Perbaiki
+               alpha langsung di DIB: piksel berwarna jadi opaque,
+               dan bila tengah pill alpha-nya 0, isi alpha area pill. */
+            if !self.bits.is_null() {
+                let px = std::slice::from_raw_parts_mut(
+                    self.bits, (WIN_W * WIN_H) as usize);
+                let cx = WIN_W / 2;
+                let cy = (h / 2.0) as i32;
+                let center = px[(cy * WIN_W + cx) as usize];
+                if center >> 24 == 0 {
+                    let x0 = x.max(0.0) as i32;
+                    let x1 = (x + w).min(WIN_W as f32) as i32;
+                    let y1 = h.min(WIN_H as f32) as i32;
+                    for yy in 0..y1 {
+                        for xx in x0..x1 {
+                            let p = &mut px[(yy * WIN_W + xx) as usize];
+                            if *p >> 24 == 0 { *p |= 0xF5 << 24; }
+                        }
+                    }
+                }
+                for p in px.iter_mut() {
+                    if *p & 0x00FF_FFFF != 0 && *p >> 24 == 0 {
+                        *p |= 0xFF << 24;
+                    }
+                }
+            }
+
             // Present ke jendela layered (alpha per piksel).
             let screen = GetDC(None);
             let mut dst = POINT { x: 0, y: 0 };
@@ -250,12 +283,19 @@ impl State {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let presented = UpdateLayeredWindow(
                 hwnd, Some(screen), Some(&mut dst), Some(&mut size),
                 Some(self.mem_dc), Some(&mut src), COLORREF(0),
                 Some(&blend), ULW_ALPHA,
             );
             ReleaseDC(None, screen);
+            if presented.is_err() && !self.layered_fallback {
+                /* Fallback: alpha jendela penuh + WM_PAINT BitBlt,
+                   supaya pill tetap muncul walau ULW ditolak. */
+                self.layered_fallback = true;
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         }
     }
 
@@ -334,6 +374,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            STATE.with(|s| {
+                if let Some(st) = s.borrow().as_ref() {
+                    if st.layered_fallback {
+                        let _ = BitBlt(hdc, 0, 0, WIN_W, WIN_H,
+                                       Some(st.mem_dc), 0, 0, SRCCOPY);
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
         WM_RBUTTONDOWN => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -346,8 +400,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
+    /* Error startup tidak boleh diam-diam keluar (subsystem windows
+       tidak punya konsol): tampilkan MessageBox supaya ketahuan. */
+    if let Err(e) = run() {
+        unsafe {
+            let msg = HSTRING::from(format!(
+                "Notch Native gagal start:\n{e}\n\nScreenshot pesan ini kirim ke Muse."));
+            MessageBoxW(None, &msg, w!("Notch Native"), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+fn run() -> Result<()> {
     unsafe {
+        /* Direct2D/DirectWrite factory butuh COM terinisialisasi;
+           tanpa ini pembuatan factory bisa gagal dan proses keluar
+           tanpa jendela apa pun. */
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
         let class = w!("NotchNativePrototype");
@@ -359,14 +429,23 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         RegisterClassW(&wc);
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        /* Tengah atas monitor utama (bukan virtual screen: di setup
+           multi-monitor SM_CXSCREEN bisa menaruh jendela di layar
+           yang tidak dilihat user). */
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut mi);
+        let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class,
             w!("Notch Native"),
             WS_POPUP,
-            (screen_w - WIN_W) / 2,
-            0,
+            mi.rcMonitor.left + (mon_w - WIN_W) / 2,
+            mi.rcMonitor.top,
             WIN_W,
             WIN_H,
             None,
@@ -411,6 +490,8 @@ fn main() -> Result<()> {
                 rt,
                 mem_dc,
                 dib,
+                bits: bits as *mut u32,
+                layered_fallback: false,
                 w: IDLE_W,
                 h: IDLE_H,
                 vw: 0.0,
@@ -424,12 +505,17 @@ fn main() -> Result<()> {
                 tracking: false,
             });
         });
+        /* Tampilkan dulu baru present: UpdateLayeredWindow pada
+           jendela yang belum pernah ditampilkan bisa tidak
+           menghasilkan apa-apa di sebagian konfigurasi. */
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 st.draw(hwnd);
             }
         });
-        let _ = ShowWindow(hwnd, SW_SHOW);
         SetTimer(Some(hwnd), 1, 8, None);
 
         let mut msg = MSG::default();
