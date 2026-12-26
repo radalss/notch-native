@@ -582,10 +582,14 @@ impl State {
             let iy = if hov || active { dy + 15.0 } else { dy + 20.0 };
             self.dock_icon(i, cx, iy, c);
             if hov || active {
-                // Label utuh: vertikal di dalam dock, horizontal
-                // di-clamp ke area scroll supaya tidak kepotong clip.
-                let lx = (cx - 40.0).clamp(view_x, (view_x + view_w - 80.0).max(view_x));
-                self.txt_c(PAGES[i], lx, dy + 32.0, 80.0, 9.5, true,
+                // Label terpusat persis di bawah ikon (cx).
+                // Clamp hanya selebar teks aslinya supaya tidak
+                // kepotong clip di tepi area scroll — clamp kotak
+                // 80px menggeser label Music 9px dari ikonnya.
+                let half = self.measure_text(PAGES[i], 9.5, true) / 2.0;
+                let center = cx.clamp(view_x + half,
+                                      (view_x + view_w - half).max(view_x + half));
+                self.txt_c(PAGES[i], center - 40.0, dy + 32.0, 80.0, 9.5, true,
                            (c.r, c.g, c.b), a);
             }
         }
@@ -598,8 +602,9 @@ impl State {
                  else { color(0.78, 0.78, 0.80, a) };
         self.dock_icon(16, set_cx, if hover(set_cx) { dy + 15.0 } else { dy + 20.0 }, sc);
         if hover(set_cx) {
-            // Clamp ke dalam dock: label tidak keluar tepi kanan.
-            self.txt_c("Settings", dx + dock_w - 84.0, dy + 32.0, 80.0, 9.5, true,
+            // Terpusat persis di bawah ikon Settings; teksnya
+            // cukup sempit untuk tetap di dalam dock.
+            self.txt_c("Settings", set_cx - 40.0, dy + 32.0, 80.0, 9.5, true,
                        (sc.r, sc.g, sc.b), a);
         }
     }
