@@ -1295,9 +1295,16 @@ impl State {
             self.line(x + x1*s, y + y1*s, x + x2*s, y + y2*s, 1.4*s, pink);
             self.line(x + x2*s, y + y2*s, x + x3*s, y + y3*s, 1.4*s, pink);
         }
-        // Mata putih
+        // Mata putih mengikuti kursor (offset pupil preview:
+        // maks 1.7 x 1.15 unit viewBox, di-lerp di step).
+        let (pux, puy) = if self.full.on("reducedMotion") {
+            (0.0, 0.0)
+        } else {
+            self.full.pupil
+        };
         for ex in [15.0, 23.0] {
-            self.circle(x + ex*s, y + 17.0*s, 1.7*s, color(1.0,1.0,1.0,a), true);
+            self.circle(x + (ex + pux)*s, y + (17.0 + puy)*s, 1.7*s,
+                        color(1.0,1.0,1.0,a), true);
         }
         // Hidung M18.2 20.4h1.6l-.8 1z
         unsafe {
@@ -2391,6 +2398,24 @@ impl State {
                 }
                 if self.expanded && self.last_cursor != (pt.x, pt.y) {
                     self.full.needs_draw = true; // hover X/baris lirik
+                }
+                // Pupil kucing mengikuti kursor global (preview:
+                // target clamp(dx/260)*1.7, clamp(dy/220)*1.15
+                // dari tengah maskot idle, lerp 0.14). Kucing
+                // terlihat di pill idle + halaman Ask AI.
+                if self.full.on("mascot") && !self.full.on("reducedMotion")
+                    && (!self.expanded || self.page == 5) {
+                    let cat_cx = px + 47.0 * self.idle_scale();
+                    let cat_cy = py + self.idle_h() / 2.0;
+                    let tx = ((pt.x as f32 - cat_cx) / 260.0).clamp(-1.0, 1.0) * 1.7;
+                    let ty = ((pt.y as f32 - cat_cy) / 220.0).clamp(-1.0, 1.0) * 1.15;
+                    let (ox, oy) = self.full.pupil;
+                    let nx = ox + (tx - ox) * 0.14;
+                    let ny = oy + (ty - oy) * 0.14;
+                    if (nx - ox).abs() > 0.005 || (ny - oy).abs() > 0.005 {
+                        self.full.pupil = (nx, ny);
+                        self.full.needs_draw = true;
+                    }
                 }
                 self.last_cursor = (pt.x, pt.y);
                 let mut wr2 = RECT::default();

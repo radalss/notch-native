@@ -106,6 +106,7 @@ pub struct Full {
     pub clip_poll_at: u64,
     pub backup_done_day: String,
     pub ocr_pending: bool,
+    pub pupil: (f32, f32), // offset pupil kucing mengikuti kursor (lerp)
     pub reminder_at: u64,
     pub prev_pomo_focus: bool,
     pub shortcut_down: bool,
@@ -174,7 +175,7 @@ impl Full {
             settings_drag: None, settings_mouse: (-1.0, -1.0),
             toast_msg: None, hud: None, last_vol: -1.0, caps: false,
             clip_poll_at: 0, backup_done_day: String::new(),
-            ocr_pending: false, reminder_at: 0, prev_pomo_focus: true,
+            ocr_pending: false, pupil: (0.0, 0.0), reminder_at: 0, prev_pomo_focus: true,
             shortcut_down: false,
         };
         // Default fresh install: extras/reminder off (aturan Aru).
