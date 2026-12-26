@@ -13,7 +13,7 @@
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
-use windows::core::{w, HSTRING, Interface, Result};
+use windows::core::{w, HSTRING, Interface, Result, PCWSTR};
 use windows_numerics::Vector2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -24,7 +24,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -67,6 +67,10 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /* Pesan yang diterima wndproc selama CreateWindowExW. Kalau
+       pembuatan gagal tapi daftar ini kosong, wndproc tidak pernah
+       dipanggil: veto dari luar proses (WH_CBT hook), bukan kode ini. */
+    static CREATE_LOG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -327,7 +331,28 @@ impl State {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(msg, WM_GETMINMAXINFO | WM_NCCREATE | WM_NCCALCSIZE | WM_CREATE) {
+        CREATE_LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.len() < 64 {
+                l.push(msg);
+            }
+        });
+    }
     match msg {
+        /* Eksplisit, jangan andalkan default: WM_NCCREATE wajib TRUE
+           dan WM_CREATE wajib 0. Return FALSE/-1 membatalkan
+           CreateWindowExW dengan GetLastError 0 persis seperti
+           laporan di PC Aru. */
+        WM_NCCREATE => {
+            let _ = DefWindowProcW(hwnd, msg, wp, lp);
+            LRESULT(1)
+        }
+        WM_CREATE => {
+            let _ = DefWindowProcW(hwnd, msg, wp, lp);
+            LRESULT(0)
+        }
+        WM_NCCALCSIZE | WM_GETMINMAXINFO => DefWindowProcW(hwnd, msg, wp, lp),
         WM_TIMER => {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
@@ -426,20 +451,42 @@ fn run() -> std::result::Result<(), String> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("NotchNativePrototype");
-        let wc = WNDCLASSW {
+        if instance.0.is_null() {
+            return Err("GetModuleHandleW: handle kosong".into());
+        }
+        let hinst = HINSTANCE(instance.0);
+        /* Nama class unik per proses: class lama yang terdaftar
+           (instance sebelumnya yang belum mati, atau class global
+           bernama sama dari modul lain) tidak bisa menabrak /
+           mengarahkan CreateWindowExW ke wndproc yang salah. */
+        let class_name: Vec<u16> = format!("NotchNativePrototype-{}", GetCurrentProcessId())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let class = PCWSTR(class_name.as_ptr());
+        /* RegisterClassExW dengan semua field terisi (cbSize, style,
+           ikon, brush latar): WNDCLASSW serba-nol memang sah di
+           atas kertas, tapi field kosong adalah variabel yang
+           gampang dihilangkan dari persamaan. */
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
-            hInstance: HINSTANCE(instance.0),
-            lpszClassName: class,
+            hInstance: hinst,
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: CreateSolidBrush(COLORREF(0)),
+            lpszClassName: class,
+            hIconSm: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
             ..Default::default()
         };
-        let atom = RegisterClassW(&wc);
+        SetLastError(WIN32_ERROR(0));
+        let atom = RegisterClassExW(&wc);
         if atom == 0 {
-            let err = windows::Win32::Foundation::GetLastError();
-            // 1410 = class already exists (instance lama), bukan fatal.
+            let err = GetLastError();
+            // 1410 = class already exists, bukan fatal.
             if err.0 != 1410 {
-                return Err(format!("RegisterClassW: win32 error {}", err.0));
+                return Err(format!("RegisterClassExW: win32 error {}", err.0));
             }
         }
         /* Tengah atas monitor utama (bukan virtual screen: di setup
@@ -452,32 +499,123 @@ fn run() -> std::result::Result<(), String> {
         };
         let _ = GetMonitorInfoW(monitor, &mut mi);
         let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
-        /* Error 0x00000000 kemarin berasal dari salah satu panggilan
-           handle Win32 yang gagal tanpa SetLastError. Jangan menyerah
-           di percobaan pertama: turunkan ex-style bertahap sampai
-           jendela benar-benar tercipta. */
-        let win_x = mi.rcMonitor.left + (mon_w - WIN_W) / 2;
-        let win_y = mi.rcMonitor.top;
+        let (win_x, win_y) = if mon_w > 0 {
+            (mi.rcMonitor.left + (mon_w - WIN_W) / 2, mi.rcMonitor.top)
+        } else {
+            // GetMonitorInfoW gagal: jangan pakai rect nol (-350,0).
+            ((GetSystemMetrics(SM_CXSCREEN) - WIN_W) / 2, 0)
+        };
+        /* CreateWindowExW mengembalikan NULL dengan GetLastError 0
+           di PC Aru untuk semua ex-style. Di sumber, wndproc sudah
+           meneruskan WM_NCCREATE/WM_CREATE ke DefWindowProc (return
+           TRUE/0), class name dan hInstance konsisten, posisi/ukuran
+           valid — jadi penyebab klasik gugur. Sisa penyebab
+           terdokumentasi untuk NULL+error 0: WH_CBT hook eksternal
+           memveto pembuatan window (mis. software overlay/keamanan
+           yang menolak window popup/layered dari exe tak dikenal),
+           atau class teracuni. Tangga di bawah melewati keduanya:
+           turunkan ex-style, lalu buat sebagai window overlapped
+           biasa dan restyle jadi popup/layered setelah tercipta,
+           terakhir class sistem STATIC yang di-subclass ke wndproc
+           kita. SetLastError(0) sebelum tiap percobaan supaya kode
+           yang terbaca benar-benar dari percobaan itu. */
         let mut hwnd = HWND::default();
-        let mut last_err = String::new();
-        for ex in [
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            WS_EX_LAYERED | WS_EX_TOPMOST,
-            WS_EX_TOPMOST,
-            WINDOW_EX_STYLE(0),
+        let mut restyle = false;
+        let mut attempts: Vec<String> = Vec::new();
+        for (label, ex, style, x, y, w, h) in [
+            ("layered+topmost+toolwindow/popup",
+             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+             WS_POPUP, win_x, win_y, WIN_W, WIN_H),
+            ("layered+topmost/popup",
+             WS_EX_LAYERED | WS_EX_TOPMOST,
+             WS_POPUP, win_x, win_y, WIN_W, WIN_H),
+            ("polos/popup",
+             WINDOW_EX_STYLE(0),
+             WS_POPUP, win_x, win_y, WIN_W, WIN_H),
+            ("polos/overlapped-default",
+             WINDOW_EX_STYLE(0),
+             WS_OVERLAPPEDWINDOW,
+             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
         ] {
+            SetLastError(WIN32_ERROR(0));
             match CreateWindowExW(
-                ex, class, w!("Notch Native"), WS_POPUP,
-                win_x, win_y, WIN_W, WIN_H,
-                None, None, Some(HINSTANCE(instance.0)), None,
+                ex, class, w!("Notch Native"), style, x, y, w, h,
+                None, None, Some(hinst), None,
             ) {
-                Ok(h) if !h.is_invalid() => { hwnd = h; break; }
-                Ok(_) => last_err = "CreateWindowExW: handle kosong".into(),
-                Err(e) => last_err = format!("CreateWindowExW: {e}"),
+                Ok(created) if !created.is_invalid() => {
+                    hwnd = created;
+                    restyle = label == "polos/overlapped-default";
+                    break;
+                }
+                Ok(_) => attempts.push(format!(
+                    "{label}: handle kosong, GetLastError {}",
+                    GetLastError().0)),
+                Err(e) => attempts.push(format!(
+                    "{label}: {e}, GetLastError {}", GetLastError().0)),
             }
         }
         if hwnd.is_invalid() {
-            return Err(last_err);
+            /* Terakhir: class sistem STATIC (selalu terdaftar) lalu
+               subclass ke wndproc kita. Melewati registrasi class
+               sendiri sepenuhnya. */
+            SetLastError(WIN32_ERROR(0));
+            match CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!("Notch Native"),
+                WS_POPUP, win_x, win_y, WIN_W, WIN_H,
+                None, None, Some(hinst), None,
+            ) {
+                Ok(created) if !created.is_invalid() => {
+                    SetLastError(WIN32_ERROR(0));
+                    let prev = SetWindowLongPtrW(
+                        created, GWLP_WNDPROC, wndproc as usize as isize);
+                    if prev == 0 && GetLastError().0 != 0 {
+                        attempts.push(format!(
+                            "STATIC/subclass: SetWindowLongPtrW error {}",
+                            GetLastError().0));
+                        let _ = DestroyWindow(created);
+                    } else {
+                        hwnd = created;
+                        restyle = true;
+                    }
+                }
+                Ok(_) => attempts.push(format!(
+                    "STATIC/popup: handle kosong, GetLastError {}",
+                    GetLastError().0)),
+                Err(e) => attempts.push(format!(
+                    "STATIC/popup: {e}, GetLastError {}", GetLastError().0)),
+            }
+        }
+        if hwnd.is_invalid() {
+            let msgs: Vec<String> = CREATE_LOG.with(|l| {
+                l.borrow().iter().map(|m| format!("0x{m:04X}")).collect()
+            });
+            return Err(format!(
+                "CreateWindowExW gagal semua percobaan:\n{}\n\
+                 atom={atom} instance={:p} pos=({win_x},{win_y}) \
+                 monitor=({},{})-({},{})\n\
+                 pesan ke wndproc saat create: [{}]{}",
+                attempts.join("\n"),
+                instance.0,
+                mi.rcMonitor.left, mi.rcMonitor.top,
+                mi.rcMonitor.right, mi.rcMonitor.bottom,
+                msgs.join(" "),
+                if msgs.is_empty() {
+                    " (wndproc tidak pernah dipanggil = veto hook eksternal)"
+                } else {
+                    ""
+                },
+            ));
+        }
+        if restyle {
+            /* Window tercipta sebagai overlapped/STATIC: ubah jadi
+               popup layered topmost di posisi pill sekarang. */
+            let _ = SetWindowLongPtrW(
+                hwnd, GWL_EXSTYLE,
+                (WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW).0 as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
+            let _ = SetWindowPos(
+                hwnd, Some(HWND_TOPMOST), win_x, win_y, WIN_W, WIN_H,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE);
         }
 
         let factory: ID2D1Factory = step("D2D1CreateFactory",
