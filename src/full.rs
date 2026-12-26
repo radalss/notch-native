@@ -513,6 +513,15 @@ impl State {
             return;
         }
         if page != self.page {
+            if page == 5 {
+                /* Klik Ask AI dari dock/All: panel menyusut ke
+                   pill 720x78, kursor masih di area panel lama
+                   (dock/grid di bawah) -> terbaca hover-keluar dan
+                   pill langsung nutup. Tahan terbuka selama kursor
+                   di area lama; lepas saat masuk pill / keluar. */
+                self.hover_hold_w = self.w.max(720.0);
+                self.hover_hold_h = self.h.max(FULL_H);
+            }
             if page == 5 && self.page != 16 {
                 self.ai_return_page = Some(self.page);
             }
@@ -1571,29 +1580,61 @@ impl State {
         self.card(x + pad + left_w + gap + slide, cy, right_w, ch, a);
         let lx = x + pad + 18.0 + slide;
         self.txt("NEXT PRAYER", lx, cy + 14.0, left_w - 36.0, 10.5, true, GREY, a);
-        let (next_name, next_time, countdown, frac) = self.next_prayer();
+        let (next_name, next_time, countdown, frac, prev_min, next_min) = self.next_prayer();
         self.txt(&next_name, lx, cy + 30.0, left_w - 36.0, 27.0, true,
                  (1.0, 1.0, 1.0), a);
         self.txt(&next_time, lx, cy + 64.0, 120.0, 19.0, true, (1.0, 1.0, 1.0), a);
         self.txt(&countdown, lx, cy + 88.0, left_w - 36.0, 13.0, false,
                  (0.78, 0.78, 0.80), a);
-        // Arc matahari: setengah lingkaran + titik proporsional
-        let arc_cx = lx + (left_w - 36.0) / 2.0;
-        let arc_cy = cy + ch - 52.0;
-        let arc_r = ((left_w - 60.0) / 2.0).min(120.0);
-        for i in 0..=40 {
-            let ang = std::f32::consts::PI * (1.0 - i as f32 / 40.0);
-            let done = i as f32 / 40.0 <= frac;
-            self.circle(arc_cx + ang.cos() * arc_r, arc_cy - ang.sin() * arc_r * 0.62,
-                        1.8, if done { color(0.39, 0.82, 1.0, a) }
-                             else { color(1.0, 1.0, 1.0, a * 0.18) }, true);
+        // Arc persis preview: svg viewBox 280x96, path
+        // M18 86 Q140 -42 262 86, horizon y86, track/done
+        // stroke 3 (#64d2ff), sun r6.5 #ffd60a (malam #a7c7e7),
+        // milestone jam HH.00 label 11.5 radial offset 15.
+        {
+            let inner_w = left_w - 36.0;
+            let sc = (inner_w / 280.0).min(80.0 / 96.0);
+            let ox = lx + (inner_w - 280.0 * sc) / 2.0;
+            let oy = cy + ch - 28.0 - 96.0 * sc - 2.0;
+            let qpt = |t: f32| {
+                let u = 1.0 - t;
+                (ox + (u*u*18.0 + 2.0*u*t*140.0 + t*t*262.0) * sc,
+                 oy + (u*u*86.0 + 2.0*u*t*(-42.0) + t*t*86.0) * sc)
+            };
+            self.line(ox + 10.0*sc, oy + 86.0*sc, ox + 270.0*sc, oy + 86.0*sc,
+                      1.5, color(1.0,1.0,1.0,a*0.14));
+            for i in 0..60 {
+                let (x1,y1) = qpt(i as f32/60.0);
+                let (x2,y2) = qpt((i+1) as f32/60.0);
+                let done = (i as f32 + 0.5)/60.0 <= frac;
+                self.line(x1,y1,x2,y2,3.0,
+                    if done { color(0.392,0.824,1.0,a) }
+                    else { color(1.0,1.0,1.0,a*0.16) });
+            }
+            // Milestone jam (step 60, span>8 jam step 120)
+            let span = (next_min - prev_min).max(1.0);
+            let step = if span > 480.0 { 120.0 } else { 60.0 };
+            let mut t = ((prev_min + 1.0) / step).ceil() * step;
+            while t < next_min {
+                let f = (t - prev_min) / span;
+                let (px,py) = qpt(f);
+                self.circle(px, py, 2.7, color(1.0,1.0,1.0,a*0.78), true);
+                let vx = (px - ox)/sc - 140.0;
+                let vy = (py - oy)/sc - 86.0;
+                let dist = (vx*vx + vy*vy).sqrt().max(1.0);
+                let lx2 = ((px - ox)/sc + vx/dist*15.0).clamp(22.0, 258.0);
+                let ly2 = ((py - oy)/sc + vy/dist*15.0).clamp(13.0, 82.0);
+                let hh = (((t/60.0).floor() as i32 % 24) + 24) % 24;
+                self.txt_c(&format!("{hh:02}.00"),
+                           ox + lx2*sc - 22.0, oy + ly2*sc - 7.0, 44.0,
+                           11.5, true, (1.0,1.0,1.0), a*0.82);
+                t += step;
+            }
+            let (sx,sy) = qpt(frac);
+            let night = next_name.starts_with("Fajr");
+            let sun = if night { (0.655,0.780,0.906) } else { (1.0,0.839,0.039) };
+            self.circle(sx, sy, 9.0, color(sun.0,sun.1,sun.2,a*0.30), true);
+            self.circle(sx, sy, 6.5, color(sun.0,sun.1,sun.2,a), true);
         }
-        self.line(arc_cx - arc_r - 8.0, arc_cy, arc_cx + arc_r + 8.0, arc_cy, 1.2,
-                  color(1.0, 1.0, 1.0, a * 0.14));
-        let sun_ang = std::f32::consts::PI * (1.0 - frac);
-        self.circle(arc_cx + sun_ang.cos() * arc_r,
-                    arc_cy - sun_ang.sin() * arc_r * 0.62, 6.5,
-                    color(1.0, 0.84, 0.04, a), true);
         self.txt(&self.full.value("prayerCity"), lx, cy + ch - 28.0,
                  left_w - 36.0, 12.0, false, GREY, a);
         // Daftar hari ini
@@ -1625,10 +1666,10 @@ impl State {
                  rx, cy + ch - 28.0, right_w - 36.0, 11.0, false, GREY, a);
     }
 
-    pub fn next_prayer(&self) -> (String, String, String, f32) {
+    pub fn next_prayer(&self) -> (String, String, String, f32, f32, f32) {
         if self.full.prayer.is_empty() {
             return ("Loading…".into(), "—".into(),
-                    "Loading prayer times…".into(), 0.0);
+                    "Loading prayer times…".into(), 0.0, 0.0, 60.0);
         }
         let (_, _, _, hh, mm) = today_ymd();
         let now_min = hh as f32 * 60.0 + mm as f32;
@@ -1641,14 +1682,14 @@ impl State {
                            else { times[i - 1].2 };
                 let frac = ((now_min - prev) / (t - prev).max(1.0)).clamp(0.0, 1.0);
                 return (name.clone(), time.clone(),
-                        fmt_countdown((t - now_min) as i32), frac);
+                        fmt_countdown((t - now_min) as i32), frac, prev, *t);
             }
         }
         let (name, time, t) = &times[0];
         let prev = times.last().map(|x| x.2).unwrap_or(0.0);
         let frac = ((now_min - prev) / (t + 1440.0 - prev).max(1.0)).clamp(0.0, 1.0);
         (format!("{name} (tomorrow)"), time.clone(),
-         fmt_countdown((t + 1440.0 - now_min) as i32), frac)
+         fmt_countdown((t + 1440.0 - now_min) as i32), frac, prev, t + 1440.0)
     }
 
     fn draw_today(&mut self, x: f32, w: f32, a: f32, slide: f32) {
@@ -4826,7 +4867,7 @@ impl State {
                 self.card(x, y, w, h, a);
                 let (title, big, sub) = match kind {
                     "prayer" => {
-                        let (name, time, cd, _) = self.next_prayer();
+                        let (name, time, cd, _, _, _) = self.next_prayer();
                         ("Next prayer", name, format!("{time} · {cd}"))
                     }
                     "water" => {

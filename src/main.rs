@@ -1231,79 +1231,104 @@ impl State {
             }
         }
     }
-    fn cat(&self, cx: f32, cy: f32, s: f32, a: f32) {
+    /* Logo kucing persis SVG mockup preview (viewBox 44x34):
+       path kepala+telinga menyatu, fur #26262b, garis #fb4f6b,
+       telinga dalam, mata putih, hidung, mulut, kumis, ekor
+       melengkung. Dipakai di SEMUA tempat (idle, Ask AI, toast,
+       Settings, minimal) supaya tidak ada versi outline beda. */
+    fn cat_svg(&self, x: f32, y: f32, w: f32, a: f32) {
+        let s = w / 44.0;
+        let pt = |px: f32, py: f32| Vector2 { X: x + px * s, Y: y + py * s };
+        let pink = color(0.984, 0.310, 0.420, a); // #fb4f6b
+        let fur = color(0.149, 0.149, 0.169, a); // #26262b
         unsafe {
-            let pink = self.brush(color(0.98, 0.31, 0.42, a));
-            for side in [-1.0f32, 1.0] {
-                if let Ok(geo) = self.factory.CreatePathGeometry() {
-                    if let Ok(sink) = geo.Open() {
-                        sink.BeginFigure(Vector2 { X: cx + side * 9.0 * s, Y: cy - 6.0 * s }, D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(Vector2 { X: cx + side * 13.0 * s, Y: cy - 16.0 * s });
-                        sink.AddLine(Vector2 { X: cx + side * 3.0 * s, Y: cy - 12.0 * s });
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        self.rt.DrawGeometry(&geo, &pink, 2.2 * s, None);
-                    }
+            // Ekor: M34 27 c5-1 7-5 6-10 (cubic, stroke 3)
+            if let Ok(geo) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(pt(34.0, 27.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt(39.0, 26.0), point2: pt(41.0, 22.0),
+                        point3: pt(40.0, 17.0),
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    self.rt.DrawGeometry(&geo, &self.brush(pink), 3.0 * s, None);
                 }
             }
-            self.rt.DrawEllipse(
-                &D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 13.0 * s, radiusY: 11.0 * s },
-                &pink, 2.2 * s, None,
-            );
-            for side in [-1.0f32, 1.0] {
-                self.rt.FillEllipse(
-                    &D2D1_ELLIPSE { point: Vector2 { X: cx + side * 5.0 * s, Y: cy - 1.0 * s },
-                                    radiusX: 1.8 * s, radiusY: 2.6 * s },
-                    &pink,
-                );
+            // Kepala: M10 13 8 4l7 4.2a13 13 0 0 1 8 0L30 4l-2 9
+            //         a12.5 12.5 0 1 1-18 0z
+            if let Ok(geo) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(pt(10.0, 13.0), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(pt(8.0, 4.0));
+                    sink.AddLine(pt(15.0, 8.2));
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: pt(23.0, 8.2),
+                        size: D2D_SIZE_F { width: 13.0 * s, height: 13.0 * s },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    sink.AddLine(pt(30.0, 4.0));
+                    sink.AddLine(pt(28.0, 13.0));
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: pt(10.0, 13.0),
+                        size: D2D_SIZE_F { width: 12.5 * s, height: 12.5 * s },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_LARGE,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    self.rt.FillGeometry(&geo, &self.brush(fur), None);
+                    self.rt.DrawGeometry(&geo, &self.brush(pink), 1.8 * s, None);
+                }
             }
-            self.rt.DrawLine(Vector2 { X: cx + 13.0 * s, Y: cy + 6.0 * s },
-                             Vector2 { X: cx + 20.0 * s, Y: cy - 4.0 * s }, &pink, 2.2 * s, None);
+        }
+        // Telinga dalam
+        for (x1,y1,x2,y2,x3,y3) in [(11.5,10.0,10.6,6.4,14.0,8.4),
+                                     (26.5,10.0,27.4,6.4,24.0,8.4)] {
+            self.line(x + x1*s, y + y1*s, x + x2*s, y + y2*s, 1.4*s, pink);
+            self.line(x + x2*s, y + y2*s, x + x3*s, y + y3*s, 1.4*s, pink);
+        }
+        // Mata putih
+        for ex in [15.0, 23.0] {
+            self.circle(x + ex*s, y + 17.0*s, 1.7*s, color(1.0,1.0,1.0,a), true);
+        }
+        // Hidung M18.2 20.4h1.6l-.8 1z
+        unsafe {
+            if let Ok(geo) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(pt(18.2, 20.4), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(pt(19.8, 20.4));
+                    sink.AddLine(pt(19.0, 21.4));
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    self.rt.FillGeometry(&geo, &self.brush(pink), None);
+                }
+            }
+        }
+        // Mulut + kumis
+        let white = color(1.0, 1.0, 1.0, a);
+        self.line(x+19.0*s, y+21.4*s, x+16.3*s, y+21.8*s, 1.2*s, white);
+        self.line(x+19.0*s, y+21.4*s, x+21.7*s, y+21.8*s, 1.2*s, white);
+        let whisk = color(1.0, 1.0, 1.0, 0.65 * a);
+        for (x1,y1,x2,y2) in [(7.0,19.5,12.0,20.0),(7.6,23.0,12.2,21.8),
+                               (31.0,19.5,26.0,20.0),(30.4,23.0,25.8,21.8)] {
+            self.line(x+x1*s, y+y1*s, x+x2*s, y+y2*s, 1.1*s, whisk);
         }
     }
-
-    /* Kucing idle persis mockup preview: badan terisi gelap
-       #26262b, garis pink, mata putih, hidung/mulut/kumis,
-       ekor melengkung kanan. (cat() outline dipakai toast.) */
+    /* Kompatibilitas pemanggil lama (cx,cy,s): s=1 -> lebar 38
+       (viewBox 44 diskala 38/44, sama .ai-eyes 38x30 preview). */
+    fn cat(&self, cx: f32, cy: f32, s: f32, a: f32) {
+        let w = 38.0 * s;
+        self.cat_svg(cx - w / 2.0, cy - (w * 34.0 / 44.0) / 2.0, w, a);
+    }
     fn cat_preview(&self, x: f32, cy: f32, a: f32, s: f32) {
-        let pink = color(0.98, 0.31, 0.42, a);
-        let fur = color(0.15, 0.15, 0.17, a);
-        // ekor
-        self.line(x + 27.0 * s, cy + 9.0 * s, x + 33.0 * s, cy + 4.0 * s, 2.4 * s, pink);
-        self.line(x + 33.0 * s, cy + 4.0 * s, x + 34.0 * s, cy - 4.0 * s, 2.4 * s, pink);
-        // telinga
-        for (ex, dir) in [(x + 6.0 * s, -1.0f32), (x + 24.0 * s, 1.0f32)] {
-            unsafe {
-                if let Ok(geo) = self.factory.CreatePathGeometry() {
-                    if let Ok(sink) = geo.Open() {
-                        sink.BeginFigure(Vector2 { X: ex, Y: cy - 4.0 * s }, D2D1_FIGURE_BEGIN_FILLED);
-                        sink.AddLine(Vector2 { X: ex + dir * 2.0 * s, Y: cy - 13.0 * s });
-                        sink.AddLine(Vector2 { X: ex + dir * -6.0 * s, Y: cy - 8.0 * s });
-                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sink.Close();
-                        self.rt.FillGeometry(&geo, &self.brush(fur), None);
-                        self.rt.DrawGeometry(&geo, &self.brush(pink), 1.5 * s, None);
-                    }
-                }
-            }
-        }
-        // kepala
-        unsafe {
-            let e = D2D1_ELLIPSE { point: Vector2 { X: x + 15.0 * s, Y: cy + 1.0 * s },
-                                   radiusX: 12.5 * s, radiusY: 11.0 * s };
-            self.rt.FillEllipse(&e, &self.brush(fur));
-            self.rt.DrawEllipse(&e, &self.brush(pink), 1.5 * s, None);
-        }
-        for ex in [x + 11.0 * s, x + 19.0 * s] {
-            self.circle(ex, cy, 1.6 * s, color(1.0, 1.0, 1.0, a), true);
-        }
-        self.tri(x + 15.0 * s, cy + 3.5 * s, 1.6 * s, 1.0, pink);
-        self.line(x + 15.0 * s, cy + 5.0 * s, x + 12.5 * s, cy + 6.5 * s, 1.1 * s, color(1.0,1.0,1.0,a));
-        self.line(x + 15.0 * s, cy + 5.0 * s, x + 17.5 * s, cy + 6.5 * s, 1.1 * s, color(1.0,1.0,1.0,a));
-        for (x1, y1, x2, y2) in [(2.0,2.0,7.0,3.0),(2.5,6.0,7.0,5.0),
-                                  (28.0,2.0,23.0,3.0),(27.5,6.0,23.0,5.0)] {
-            self.line(x + x1 * s, cy + y1 * s, x + x2 * s, cy + y2 * s, 1.0 * s, color(1.0,1.0,1.0,0.65*a));
-        }
+        // Idle preview: maskot 42x34, align-self flex-end
+        // margin-bottom 3 -> dasar di cy+17 (h/2+2 dipanggil).
+        let w = 34.0 * s; // pemanggil s=42/34 -> lebar 42
+        self.cat_svg(x, cy - 9.3 * s, w, a);
     }
     /* Ring baterai idle persis preview: lingkaran hijau redup,
        arc terang sebanding persen, petir di tengah. */
