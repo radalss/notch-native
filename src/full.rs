@@ -3011,6 +3011,7 @@ impl State {
                 WS_POPUP, sx, sy, 816, 728, None, None, Some(hinst), None,
             ) {
                 self.full.settings_hwnd = hwnd.0 as isize;
+                SETTINGS_HWND.with(|c| c.set(self.full.settings_hwnd));
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
                 self.draw_settings(hwnd);
@@ -3135,6 +3136,7 @@ impl State {
                 let _ = DestroyWindow(hwnd);
             }
             self.full.settings_hwnd = 0;
+            SETTINGS_HWND.with(|c| c.set(0));
             return;
         }
         if cy < 44.0 && cx > 816.0 - 108.0 {
@@ -3296,7 +3298,8 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let cx = (lp.0 & 0xFFFF) as i16 as f32;
             let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     if cy < 44.0 && cx < 816.0 - 108.0 {
                         // Drag titlebar
                         let mut pt = POINT::default();
@@ -3313,12 +3316,14 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                     }
                 }
+                }
             });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     if let Some((ox, oy, _, _)) = st.full.settings_drag {
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
@@ -3327,13 +3332,16 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             SWP_NOACTIVATE);
                     }
                 }
+                }
             });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.full.settings_drag = None;
+                }
                 }
             });
             let _ = ReleaseCapture();
@@ -3342,18 +3350,23 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.full.settings_scroll =
                         (st.full.settings_scroll - delta / 120.0 * 56.0).clamp(0.0, 600.0);
                     st.draw_settings(hwnd);
+                }
                 }
             });
             LRESULT(0)
         }
         WM_DESTROY => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.full.settings_hwnd = 0;
+                    SETTINGS_HWND.with(|c| c.set(0));
+                }
                 }
             });
             LRESULT(0)

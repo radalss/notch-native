@@ -14,7 +14,7 @@
 
 #![windows_subsystem = "windows"]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use windows::core::{w, HSTRING, Interface, Result, PCWSTR};
@@ -172,6 +172,13 @@ struct State {
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static CREATE_LOG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /* HWND Settings di Cell terpisah: wndproc TIDAK boleh borrow
+       STATE untuk mengeceknya. Pesan sinkron (WM_WINDOWPOSCHANGING
+       dari SetWindowPos di tick/draw, WM_DESTROY dari DestroyWindow)
+       masuk saat STATE sedang di-borrow_mut -> RefCell panic ->
+       panic=abort + subsystem windows = proses mati diam-diam
+       tanpa error (v0.4.0 tidak mau kebuka di PC Aru). */
+    static SETTINGS_HWND: Cell<isize> = const { Cell::new(0) };
 }
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -2536,15 +2543,16 @@ fn exit_menu(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(msg, WM_GETMINMAXINFO | WM_NCCREATE | WM_NCCALCSIZE | WM_CREATE) {
         CREATE_LOG.with(|l| {
-            let mut l = l.borrow_mut();
-            if l.len() < 64 {
-                l.push(msg);
+            if let Ok(mut l) = l.try_borrow_mut() {
+                if l.len() < 64 {
+                    l.push(msg);
+                }
             }
         });
     }
-    let is_settings = STATE.with(|s| {
-        s.borrow().as_ref().map(|st| st.full.settings_hwnd != 0
-            && hwnd.0 as isize == st.full.settings_hwnd).unwrap_or(false)
+    let is_settings = SETTINGS_HWND.with(|c| {
+        let v = c.get();
+        v != 0 && hwnd.0 as isize == v
     });
     if is_settings {
         return full::settings_wndproc(hwnd, msg, wp, lp);
@@ -2561,8 +2569,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NCCALCSIZE | WM_GETMINMAXINFO => DefWindowProcW(hwnd, msg, wp, lp),
         WM_TIMER => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.step(hwnd);
+                }
                 }
             });
             LRESULT(0)
@@ -2571,13 +2581,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let sx = (lp.0 & 0xFFFF) as i16 as f32;
             let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
             let inside = STATE.with(|s| {
-                s.borrow().as_ref().map(|st| {
+                s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| {
                     if !st.expanded && st.full.on("clickThrough") {
                         return false;
                     }
                     let (px, py, pw, ph) = st.pill_rect(hwnd);
                     sx >= px && sx <= px + pw && sy >= py && sy <= py + ph
-                })
+                }))
             });
             match inside {
                 Some(true) => LRESULT(HTCLIENT as isize),
@@ -2589,13 +2599,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let cx = (lp.0 & 0xFFFF) as i16 as f32;
             let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     if st.click(cx, cy) {
                         if st.drag != Drag::None {
                             let _ = SetCapture(hwnd);
                         }
                         st.draw(hwnd);
                     }
+                }
                 }
             });
             LRESULT(0)
@@ -2604,11 +2616,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let cx = (lp.0 & 0xFFFF) as i16 as f32;
             let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     if st.drag != Drag::None {
                         st.drag_to(cx, cy);
                         st.draw(hwnd);
                     }
+                }
                 }
             });
             LRESULT(0)
@@ -2617,7 +2631,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Scroll daftar Notifications (wheel + two-finger).
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     if st.expanded && st.page == 15 && !st.full.all_open {
                         let max = st.notif_max_scroll();
                         st.notif_scroll_target =
@@ -2629,47 +2644,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         st.draw(hwnd);
                     }
                 }
+                }
             });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     if st.drag != Drag::None {
                         st.drag_end();
                         let _ = ReleaseCapture();
                         st.draw(hwnd);
                     }
                 }
+                }
             });
             LRESULT(0)
         }
         WM_CHAR => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.full_char(wp.0 as u32);
                     let main = HWND(st.main_hwnd as *mut std::ffi::c_void);
                     st.draw(main);
+                }
                 }
             });
             LRESULT(0)
         }
         WM_KEYDOWN => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.full_key(wp.0);
                     let main = HWND(st.main_hwnd as *mut std::ffi::c_void);
                     st.draw(main);
+                }
                 }
             });
             LRESULT(0)
         }
         WM_DROPFILES => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.full_drop(wp.0);
                     let main = HWND(st.main_hwnd as *mut std::ffi::c_void);
                     st.draw(main);
+                }
                 }
             });
             LRESULT(0)
@@ -2678,8 +2702,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let event = (lp.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                 STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
                         st.tray_menu(hwnd);
+                    }
                     }
                 });
             }
@@ -2689,11 +2715,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             STATE.with(|s| {
-                if let Some(st) = s.borrow().as_ref() {
+                if let Ok(g) = s.try_borrow() {
+                    if let Some(st) = g.as_ref() {
                     if st.layered_fallback {
                         let _ = BitBlt(hdc, 0, 0, WIN_W, WIN_H,
                                        Some(st.mem_dc), 0, 0, SRCCOPY);
                     }
+                }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -2701,8 +2729,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONDOWN => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
                     st.tray_menu(hwnd);
+                }
                 }
             });
             LRESULT(0)
@@ -2723,6 +2753,13 @@ fn step<T>(name: &str, r: Result<T>) -> std::result::Result<T, String> {
 }
 
 fn main() {
+    /* Panic juga tidak boleh diam-diam (panic=abort + subsystem
+       windows = mati tanpa jejak): tampilkan pesannya. */
+    std::panic::set_hook(Box::new(|info| unsafe {
+        let msg = HSTRING::from(format!(
+            "Notch Native crash:\n{info}\n\nScreenshot pesan ini kirim ke Muse."));
+        MessageBoxW(None, &msg, w!("Notch Native"), MB_OK | MB_ICONERROR);
+    }));
     /* Error startup tidak boleh diam-diam keluar (subsystem windows
        tidak punya konsol): tampilkan MessageBox supaya ketahuan. */
     if let Err(e) = run() {
@@ -2745,6 +2782,11 @@ fn run() -> std::result::Result<(), String> {
         SetLastError(WIN32_ERROR(0));
         let _mutex = CreateMutexW(None, false, w!("Local\\NotchNativeSingleInstance"));
         if GetLastError().0 == 183 {
+            /* Instance lama masih jalan: jangan keluar diam-diam
+               (kelihatan seperti "gamau kebuka, no error"). */
+            MessageBoxW(None,
+                w!("Notch Native sudah jalan.\nTutup dulu yang lama (klik kanan pill / tray > Exit, atau End task di Task Manager), lalu jalankan lagi."),
+                w!("Notch Native"), MB_OK | MB_ICONINFORMATION);
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
