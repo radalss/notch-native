@@ -130,6 +130,8 @@ struct State {
     lyric_pill_line: String, // baris yang sudah diukur lebarnya
     lyric_pill_text: String, // teks tampil (di-ellipsis hanya bila > max)
     lyric_pill_w: f32,
+    lyric_pill_prev: String, // baris sebelumnya untuk crossfade
+    lyric_pill_fade: f32, // 0..1 progres crossfade baris lirik pill
     hover_latch: bool, // latch: kursor diam tidak membuka ulang pill
     hover_hold_w: f32, // >0: tahan panel terbuka selebar ini (toggle lirik off)
     last_cursor: (i32, i32),
@@ -751,7 +753,16 @@ impl State {
             }
             self.lyric_pill_w = (self.measure_text(&text, 14.5, true) + LYRIC_PILL_PAD)
                 .clamp(IDLE_W, LYRIC_PILL_MAX_W);
-            self.lyric_pill_text = text;
+            /* Crossfade ke baris baru (hanya saat pill idle tampil;
+               kalau panel terbuka, ganti langsung tanpa fade). */
+            if !self.expanded && !self.lyric_pill_text.is_empty() {
+                self.lyric_pill_prev = std::mem::replace(&mut self.lyric_pill_text, text);
+                self.lyric_pill_fade = 0.0;
+            } else {
+                self.lyric_pill_text = text;
+                self.lyric_pill_prev.clear();
+                self.lyric_pill_fade = 1.0;
+            }
             self.lyric_pill_line = line;
         }
         self.lyric_pill_w
@@ -1211,8 +1222,19 @@ impl State {
                     if !self.draw_art(x + 12.0, h / 2.0 - 14.0, 28.0, a) {
                         self.cat(x + 26.0, h / 2.0, 0.8, a);
                     }
-                    self.text(&shown, x + 48.0, h / 2.0 - 10.0, w - LYRIC_PILL_PAD,
-                              14.5, true, color(1.0, 1.0, 1.0, a),
+                    /* Ganti baris: lama geser naik memudar, baru
+                       naik masuk (crossfade 0,45 dtk, smoothstep). */
+                    let f = self.lyric_pill_fade.clamp(0.0, 1.0);
+                    let e = f * f * (3.0 - 2.0 * f);
+                    if f < 1.0 && !self.lyric_pill_prev.is_empty() {
+                        self.text(&self.lyric_pill_prev.clone(), x + 48.0,
+                                  h / 2.0 - 10.0 - e * 8.0, w - LYRIC_PILL_PAD,
+                                  14.5, true, color(1.0, 1.0, 1.0, a * (1.0 - e)),
+                                  DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
+                    self.text(&shown, x + 48.0, h / 2.0 - 10.0 + (1.0 - e) * 8.0,
+                              w - LYRIC_PILL_PAD, 14.5, true,
+                              color(1.0, 1.0, 1.0, a * e),
                               DWRITE_TEXT_ALIGNMENT_LEADING);
                     self.eq(x + w - 30.0, h / 2.0, t, a);
                 } else {
@@ -1457,10 +1479,16 @@ impl State {
         // Idle melebar otomatis mengikuti baris lirik aktif.
         let idle_w = self.idle_width();
         let (tw, th) = if self.expanded { (open_w, OPEN_H) } else { (idle_w, IDLE_H) };
-        let (k, c) = (210.0f32, 27.0f32);
+        /* Pill lirik idle: spring lebar lebih lambat (settle
+           ±0,85 dtk, bukan ±0,55) supaya ganti baris terasa smooth,
+           bukan menyentak. Expand/collapse panel tetap cepat. */
+        let lyric_pill = !self.expanded && self.toast.is_none()
+            && self.lyrics_on && self.media.playing;
+        let (k, c) = if lyric_pill { (85.0f32, 17.5f32) } else { (210.0, 27.0) };
+        self.lyric_pill_fade = (self.lyric_pill_fade + dt / 0.45).min(1.0);
         let prev_dw = tw - self.w;
         self.vw += ((tw - self.w) * k - self.vw * c) * dt;
-        self.vh += ((th - self.h) * k - self.vh * c) * dt;
+        self.vh += ((th - self.h) * 210.0 - self.vh * 27.0) * dt;
         self.w += self.vw * dt;
         self.h += self.vh * dt;
         /* Tanpa bounce: saat idle, lebar tidak boleh melewati
@@ -2101,6 +2129,8 @@ fn run() -> std::result::Result<(), String> {
                 lyric_pill_line: String::new(),
                 lyric_pill_text: String::new(),
                 lyric_pill_w: IDLE_W,
+                lyric_pill_prev: String::new(),
+                lyric_pill_fade: 1.0,
                 hover_latch: false,
                 hover_hold_w: 0.0,
                 last_cursor: (-1, -1),
