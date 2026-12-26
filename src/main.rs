@@ -1030,7 +1030,7 @@ impl State {
                 6 => (OPEN_W, 306.0),
                 7 => (620.0, 350.0),
                 9 | 11 => (OPEN_W, 336.0),
-                10 | 12 => (OPEN_W, 306.0),
+                8 | 10 | 12 => (OPEN_W, 306.0),
                 13 => (OPEN_W, 330.0),
                 14 => (680.0, 330.0),
                 _ => (OPEN_W, OPEN_H),
@@ -1138,6 +1138,14 @@ impl State {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: r, radiusY: r },
                 &self.brush(c),
+            );
+        }
+    }
+    fn rrect_stroke(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: D2D1_COLOR_F, sw: f32) {
+        unsafe {
+            self.rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: r, radiusY: r },
+                &self.brush(c), sw, None,
             );
         }
     }
@@ -1387,7 +1395,7 @@ impl State {
            x+208 (glyph berakhir ±218), slider x+234..286, speaker
            di x+302 — semua berjarak, tidak ada yang bertabrakan. */
         let full = self.page_full;
-        let (seek_y, ctrl_y) = if full { (196.0, 228.0) } else { (118.0, 146.0) };
+        let (seek_y, ctrl_y) = if full { (196.0, 228.0) } else { (130.0, 156.0) };
         let (gap, vol) = if self.lyrics_on {
             (40.0, (x + 234.0, ctrl_y, 52.0))
         } else {
@@ -1630,7 +1638,7 @@ impl State {
         let m = self.media.clone();
         let w = g.col;
         let full = self.page_full;
-        let (art_s, art_y) = if full { (104.0, 56.0) } else { (62.0, 44.0) };
+        let (art_s, art_y) = if full { (104.0, 56.0) } else if self.lyrics_on { (74.0, 42.0) } else { (78.0, 40.0) };
         if !self.draw_art(x + 40.0 + slide, art_y, art_s, a) {
             self.rrect(x + 40.0 + slide, art_y, art_s, art_s, 18.0, color(0.16, 0.16, 0.18, a));
             self.text("♪", x + 40.0 + slide, art_y + art_s / 2.0 - 18.0, art_s, 36.0, false,
@@ -1976,17 +1984,29 @@ impl State {
                     .unwrap_or_default();
                 let mut head_left = x + 46.0;
                 if !self.full.all_open && self.page != 0 && !(self.page == 5 && !self.full.ai_chat) {
+                    // Warna judul inline preview (bukan warna dock):
+                    // Prayer/OCR biru, Clipboard/Notes/Notifications
+                    // kuning, Calendar merah, Translate hijau,
+                    // Ask AI ungu, sisanya putih.
                     let tc = match self.page {
-                        15 => color(1.0, 0.84, 0.04, ha),
-                        6 | 14 => color(1.0, 1.0, 1.0, ha),
-                        _ => page_color(self.page, ha),
+                        7 | 9 => color(0.39, 0.82, 1.0, ha),
+                        8 | 12 | 15 => color(1.0, 0.84, 0.04, ha),
+                        11 => color(1.0, 0.27, 0.23, ha),
+                        13 => color(0.19, 0.82, 0.35, ha),
+                        5 => color(0.75, 0.35, 0.95, ha),
+                        10 => color(1.0, 0.62, 0.04, ha),
+                        _ => color(1.0, 1.0, 1.0, ha),
                     };
-                    let title = if self.page == 12 { "Quick Notes" } else { PAGES[self.page] };
-                    let title_size = if w >= 560.0 { 17.0 } else { 15.5 };
+                    let title = match self.page {
+                        9 => "Screenshot OCR",
+                        12 => "Quick Notes",
+                        _ => PAGES[self.page],
+                    };
+                    let title_size = if self.is_full() { 20.0 } else { 18.0 };
                     let title_w = self.measure_text(title, title_size, true);
-                    self.text(title, x + 46.0, 13.0, title_w + 4.0, title_size, true,
+                    self.text(title, x + 52.0, 12.0, title_w + 4.0, title_size, true,
                               tc, DWRITE_TEXT_ALIGNMENT_LEADING);
-                    head_left = x + 46.0 + title_w + 14.0;
+                    head_left = x + 52.0 + title_w + 14.0;
                 }
                 // Kontrol kanan: expand di x+w-26 (r14), eq tepat di
                 // kirinya bila musik play.

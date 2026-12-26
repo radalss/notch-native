@@ -95,3 +95,25 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   tengah, placeholder Notes muat — tidak kepotong tepi kanan
 - Compile-verified (cargo check target Windows + CI release);
   perilaku visual/native tetap perlu tes PC Aru
+
+## v0.4.4 — audit semua halaman vs mockup (2026-12-26)
+- All pages geometri preview persis (tile 100x76, grid y44,
+  ikon/label terpusat), baris terakhir 5 tile terpusat simetris
+  atas keluhan Aru (preview rata kiri), border tile aktif,
+  close melingkar, hover naik 1px
+- Pomodoro dua kolom mockup (kiri mode/jam34-64/sub/progress
+  ungu, kanan This round/Start gradasi/Reset/bar sesi 1-4+Long/
+  total); klik label mode = skip
+- Water dua kolom mockup (angka/switch/sub/progress/Drink/
+  Settings kiri, ring % kanan, expand ring 154); klik ring
+  +500, klik angka reset
+- Clipboard normal 306 + Add current/Paste test; OCR judul
+  Screenshot OCR + Extract text; Translate normal vertikal;
+  Notes + Note/Clear/Saved locally; Prayer jam+countdown
+  bertumpuk; Timer progress penuh/catatan sebaris/expand 72;
+  Calendar Import abu + label tahun; Shelf sub mockup;
+  Music album 78 (lirik 74); header judul 18/20px x52 warna
+  inline preview; dock slot 62 + label aktif tampil
+- Sisa beda diketahui: Todo kolom kiri, Ask AI chrome chat,
+  Settings brand/ikon menu, Shelf daftar dalam drop zone,
+  lirik scroll/highlight, idle pill skala — tahap berikutnya

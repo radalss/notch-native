@@ -497,7 +497,7 @@ impl State {
         let (mx, my) = self.full.mouse;
         let hover = |cx: f32| (mx - cx).abs() < 27.0 && my >= dy && my <= dy + 58.0;
         // All pages (grid 3x3)
-        let all_cx = dx + 32.0;
+        let all_cx = dx + 37.0;
         let all_c = if self.full.all_open { page_color(0, a) }
                     else if hover(all_cx) { color(1.0, 1.0, 1.0, a) }
                     else { color(0.78, 0.78, 0.80, a) };
@@ -514,16 +514,16 @@ impl State {
                        (all_c.r, all_c.g, all_c.b), a);
         }
         // Panah scroll
-        for (cx, dir) in [(dx + 66.0, -1.0f32), (dx + dock_w - 66.0, 1.0)] {
+        for (cx, dir) in [(dx + 81.0, -1.0f32), (dx + dock_w - 112.0, 1.0)] {
             let c = if hover(cx) { color(1.0, 1.0, 1.0, a) }
                     else { color(0.62, 0.62, 0.65, a) };
             self.line(cx + dir * 3.0, dy + 22.0, cx - dir * 3.0, dy + 29.0, 2.2, c);
             self.line(cx - dir * 3.0, dy + 29.0, cx + dir * 3.0, dy + 36.0, 2.2, c);
         }
         // Tengah scroll: halaman 0..15 (Settings pinned kanan)
-        let view_x = dx + 80.0;
-        let view_w = dock_w - 160.0;
-        let slot = 54.0f32;
+        let view_x = dx + 98.0;
+        let view_w = dock_w - 227.0;
+        let slot = 62.0f32;
         let total = 16.0 * slot;
         let max_scroll = (total - view_w).max(0.0);
         self.full.dock_scroll = self.full.dock_scroll.clamp(0.0, max_scroll);
@@ -541,9 +541,9 @@ impl State {
             let c = if active { page_color(i, a) }
                     else if hov { color(1.0, 1.0, 1.0, a) }
                     else { color(0.78, 0.78, 0.80, a) };
-            let iy = if hov { dy + 15.0 } else { dy + 20.0 };
+            let iy = if hov || active { dy + 15.0 } else { dy + 20.0 };
             self.dock_icon(i, cx, iy, c);
-            if hov {
+            if hov || active {
                 // Label utuh: vertikal di dalam dock, horizontal
                 // di-clamp ke area scroll supaya tidak kepotong clip.
                 let lx = (cx - 40.0).clamp(view_x, (view_x + view_w - 80.0).max(view_x));
@@ -553,9 +553,9 @@ impl State {
         }
         unsafe { self.rt.PopAxisAlignedClip(); }
         // Separator + Settings pinned
-        self.line(dx + dock_w - 54.0, dy + 14.0, dx + dock_w - 54.0, dy + 44.0,
+        self.line(dx + dock_w - 68.0, dy + 14.0, dx + dock_w - 68.0, dy + 44.0,
                   1.0, color(1.0, 1.0, 1.0, a * 0.14));
-        let set_cx = dx + dock_w - 27.0;
+        let set_cx = dx + dock_w - 37.0;
         let sc = if hover(set_cx) { page_color(16, a) }
                  else { color(0.78, 0.78, 0.80, a) };
         self.dock_icon(16, set_cx, if hover(set_cx) { dy + 15.0 } else { dy + 20.0 }, sc);
@@ -571,19 +571,19 @@ impl State {
         if cy < dy || cy > dy + 58.0 || cx < dx || cx > dx + dock_w {
             return false;
         }
-        if cx < dx + 54.0 {
+        if cx < dx + 64.0 {
             self.full.all_open = !self.full.all_open;
             return true;
         }
-        if cx > dx + dock_w - 54.0 {
+        if cx > dx + dock_w - 64.0 {
             self.open_settings();
             return true;
         }
-        if cx < dx + 80.0 {
+        if cx < dx + 98.0 {
             self.full.dock_scroll = (self.full.dock_scroll - 186.0).max(0.0);
             return true;
         }
-        if cx > dx + dock_w - 80.0 {
+        if cx > dx + dock_w - 129.0 {
             self.full.dock_scroll += 186.0;
             return true;
         }
@@ -592,33 +592,50 @@ impl State {
         self.full.drag_start = (cx, cy, self.full.dock_scroll, false);
         true
     }
-    pub fn draw_all_pages(&mut self, x: f32, w: f32, a: f32) {
-        self.txt("All pages", x + 24.0, 14.0, 160.0, 16.0, true, (1.0, 1.0, 1.0), a);
-        self.txt_c("×", x + w - 54.0, 10.0, 30.0, 20.0, false, (0.8, 0.8, 0.82), a);
+    /* All pages sama preview: grid x22 y44 636x242, tile
+       100.17x76 gap7 radius16, ikon 30 di tile+14, label 11px
+       di tile+49 terpusat persis di bawah ikon. Baris terakhir
+       (5 tile) digeser setengah pitch supaya simetris kiri-kanan
+       (preview rata kiri, Aru minta simetris). */
+    fn all_tile_xy(&self, x: f32, w: f32, i: usize) -> (f32, f32, f32, f32) {
         let cols = 6usize;
         let gap = 7.0;
-        let grid_x = x + 22.0;
         let grid_w = w - 44.0;
         let tile_w = (grid_w - gap * (cols - 1) as f32) / cols as f32;
-        let tile_h = 72.0;
+        let tile_h = 76.0;
+        let row = i / cols;
+        let col = i % cols;
+        let row_items = if row == 2 { 5 } else { 6 };
+        let row_w = row_items as f32 * tile_w + (row_items - 1) as f32 * gap;
+        let start_x = x + (w - row_w) / 2.0;
+        (start_x + col as f32 * (tile_w + gap),
+         44.0 + row as f32 * (tile_h + gap), tile_w, tile_h)
+    }
+    pub fn draw_all_pages(&mut self, x: f32, w: f32, a: f32) {
+        self.txt("All pages", x + 22.0, 16.0, 160.0, 16.0, true, (1.0, 1.0, 1.0), a);
+        self.circle(x + w - 37.0, 29.0, 15.0, color(1.0, 1.0, 1.0, a * 0.09), true);
+        self.txt_c("×", x + w - 52.0, 18.0, 30.0, 18.0, false, (0.82, 0.82, 0.84), a);
+        let (mx, my) = self.full.mouse;
         for i in 0..17usize {
-            let col = i % cols;
-            let row = i / cols;
-            let tx = grid_x + col as f32 * (tile_w + gap);
-            let ty = 48.0 + row as f32 * (tile_h + gap);
+            let (tx, ty, tile_w, tile_h) = self.all_tile_xy(x, w, i);
             let active = i == self.page;
             let pc = PAGE_COLORS[i];
-            self.rrect(tx, ty, tile_w, tile_h, 16.0,
-                       color(pc.0, pc.1, pc.2, a * if active { 0.20 } else { 0.055 }));
+            let hov = mx >= tx && mx <= tx + tile_w && my >= ty && my <= ty + tile_h;
+            let ty = if hov { ty - 1.0 } else { ty };
             if active {
                 self.rrect(tx, ty, tile_w, tile_h, 16.0,
-                           color(pc.0, pc.1, pc.2, a * 0.10));
+                           color(pc.0, pc.1, pc.2, a * 0.18));
+                self.rrect_stroke(tx + 0.5, ty + 0.5, tile_w - 1.0, tile_h - 1.0,
+                                  16.0, color(pc.0, pc.1, pc.2, a * 0.65), 1.0);
+            } else {
+                self.rrect(tx, ty, tile_w, tile_h, 16.0,
+                           color(1.0, 1.0, 1.0, a * if hov { 0.13 } else { 0.055 }));
             }
-            self.rrect(tx + tile_w / 2.0 - 15.0, ty + 10.0, 30.0, 30.0, 11.0,
+            self.rrect(tx + tile_w / 2.0 - 15.0, ty + 14.0, 30.0, 30.0, 11.0,
                        color(pc.0, pc.1, pc.2, a * 0.16));
-            self.dock_icon(i, tx + tile_w / 2.0, ty + 25.0, page_color(i, a));
-            self.txt_c(PAGES[i], tx + 2.0, ty + 46.0, tile_w - 4.0, 11.0, true,
-                       (1.0, 1.0, 1.0), a);
+            self.dock_icon(i, tx + tile_w / 2.0, ty + 29.0, page_color(i, a));
+            self.txt_c(PAGES[i], tx, ty + 49.0, tile_w, 11.0, true,
+                       (0.91, 0.91, 0.93), a);
         }
     }
     pub fn all_pages_click(&mut self, cx: f32, cy: f32) -> bool {
@@ -627,18 +644,11 @@ impl State {
             self.full.all_open = false;
             return true;
         }
-        // Dock tetap bisa diklik di bawah grid
         if cy > self.h - 64.0 {
             return self.dock_click(cx, cy);
         }
-        let cols = 6usize;
-        let gap = 7.0;
-        let grid_x = x + 22.0;
-        let tile_w = ((self.w - 44.0) - gap * (cols - 1) as f32) / cols as f32;
-        let tile_h = 72.0;
         for i in 0..17usize {
-            let tx = grid_x + (i % cols) as f32 * (tile_w + gap);
-            let ty = 48.0 + (i / cols) as f32 * (tile_h + gap);
+            let (tx, ty, tile_w, tile_h) = self.all_tile_xy(x, self.w, i);
             if cx >= tx && cx <= tx + tile_w && cy >= ty && cy <= ty + tile_h {
                 self.full.all_open = false;
                 self.goto(i);
@@ -701,110 +711,177 @@ impl State {
         self.h - 72.0
     }
 
-    /* Y tombol Pomodoro: normal (252) rapat di 146..180, dock di
-       188 — sebelumnya 176..210 ketutup dock (v0.4.2). Expand
-       tetap 240..274, dock 300. Dipakai draw + klik. */
-    fn pomo_btn_y(&self) -> f32 {
-        if self.page_full { 176.0 + self.full_y() } else { 146.0 }
+    /* Pomodoro sama mockup preview: dua kolom. Normal 494:
+       kiri x40 w186 (konten 168, divider x226), mode 13 abu,
+       jam 34, "25 min" bold + state ungu, progress ungu;
+       kanan x248 w206: This round + Start pill gradasi ungu
+       + Reset lingkaran 30, bar sesi 1-4+Long, label, total.
+       Expand 680: kiri x30 w252, jam 64, kanan x308 w342.
+       Klik label mode = skip Focus/Break (tombol skip mockup
+       tersembunyi). Geometri tombol dipakai draw + klik. */
+    fn pomo_geom(&self, x: f32, w: f32) -> (f32, f32, f32, f32, f32) {
+        // (left_x, left_w, right_x, right_w, top_y)
+        if self.page_full {
+            (x + 30.0, 252.0, x + 308.0, w - 308.0 - 30.0, 92.0)
+        } else {
+            (x + 40.0, 186.0, x + 248.0, w - 248.0 - 40.0, 48.0)
+        }
     }
     fn draw_pomo(&mut self, x: f32, w: f32, a: f32, slide: f32) {
-        let yo = self.full_y();
-        // Normal dirapatkan (jam 44, semua naik); expand seperti semula.
-        let (time_y, time_s, label_y, prog_y, dot_y) = if self.page_full {
-            (52.0 + yo, 56.0, 118.0 + yo, 142.0 + yo, 160.0 + yo)
+        let (lx, lw, rx, rw, top) = self.pomo_geom(x + slide, w);
+        let content_w = lw - 18.0;
+        let session = (self.pomo_sessions % 4) + 1;
+        let mode = if self.pomo_focus { "Focus" } else { "Break" };
+        self.txt(&format!("{} · {} of 4", mode, session), lx, top,
+                 content_w, 13.0, false, GREY, a);
+        let time_size = if self.page_full { 64.0 } else { 34.0 };
+        let time_y = top + 24.0;
+        self.txt(&format!("{:02}:{:02}", (self.pomo_left / 60.0) as u32,
+                          (self.pomo_left % 60.0) as u32),
+                 lx, time_y, content_w, time_size, true, (1.0, 1.0, 1.0), a);
+        let sub_y = time_y + if self.page_full { 87.0 } else { 54.0 };
+        let dur = if self.pomo_focus {
+            self.full.value("pomoFocus").parse::<u32>().unwrap_or(25)
         } else {
-            (44.0, 44.0, 96.0, 116.0, 131.0)
+            self.full.value("pomoBreak").parse::<u32>().unwrap_or(5)
         };
-        let label = if self.pomo_focus { "Focus" } else { "Break" };
-        self.txt_c(&format!("{:02}:{:02}", (self.pomo_left / 60.0) as u32,
-                            (self.pomo_left % 60.0) as u32),
-                   x + slide, time_y, w, time_s, true, (1.0, 1.0, 1.0), a);
-        self.txt_c(&format!("{} · session {}", label, self.pomo_sessions + 1),
-                   x + slide, label_y, w, 15.0, false, GREY, a);
-        // Progress + dots sesi
-        let total = if self.pomo_focus {
-            self.full.value("pomoFocus").parse::<f32>().unwrap_or(25.0) * 60.0
-        } else {
-            self.full.value("pomoBreak").parse::<f32>().unwrap_or(5.0) * 60.0
-        };
+        let dur_s = format!("{} min", dur);
+        self.txt(&dur_s, lx, sub_y, 90.0, 14.0, true, (1.0, 1.0, 1.0), a);
+        let state = if self.pomo_running { "Running" } else { "Ready" };
+        self.txt(state, lx + self.measure_text(&dur_s, 14.0, true) + 12.0,
+                 sub_y, 90.0, 14.0, true, (0.70, 0.42, 1.0), a);
+        let total = self.pomo_total();
         let f = (1.0 - self.pomo_left / total.max(1.0)).clamp(0.0, 1.0);
-        self.rrect(x + 90.0, prog_y, w - 180.0, 5.0, 2.5, color(0.29, 0.29, 0.31, a));
+        let prog_y = sub_y + 31.0;
+        self.rrect(lx, prog_y, content_w, 5.0, 2.5, color(0.29, 0.29, 0.31, a));
         if f > 0.0 {
-            self.rrect(x + 90.0, prog_y, ((w - 180.0) * f).max(5.0), 5.0, 2.5,
-                       page_color(1, a));
+            self.rrect(lx, prog_y, (content_w * f).max(5.0), 5.0, 2.5,
+                       color(0.70, 0.42, 1.0, a));
         }
-        for i in 0..4 {
-            let done = (self.pomo_sessions % 4) as usize > i;
-            self.circle(x + w / 2.0 - 27.0 + i as f32 * 18.0, dot_y, 4.0,
-                        if done { page_color(1, a) } else { color(0.3, 0.3, 0.32, a) }, true);
+        // Divider kolom
+        self.line(lx + lw - 0.5, top, lx + lw - 0.5,
+                  if self.page_full { top + 155.0 } else { top + 146.0 },
+                  1.0, color(1.0, 1.0, 1.0, a * 0.14));
+        // Kanan: This round + Start + Reset
+        let ry = if self.page_full { top + 23.0 } else { top };
+        self.txt("This round", rx, ry + 8.0, 90.0, 13.0, false, GREY, a);
+        let start_w = 84.0;
+        let start_x = rx + rw - 30.0 - 10.0 - start_w;
+        self.rrect(start_x, ry, start_w, 34.0, 17.0,
+                   color(0.48, 0.36, 0.96, a));
+        self.txt_c(if self.pomo_running { "Pause" } else { "Start" },
+                   start_x, ry + 9.0, start_w, 14.0, true, (1.0, 1.0, 1.0), a);
+        self.circle(rx + rw - 15.0, ry + 17.0, 15.0,
+                    color(1.0, 1.0, 1.0, a * 0.12), true);
+        self.txt_c("↻", rx + rw - 30.0, ry + 8.0, 30.0, 15.0, false,
+                   (1.0, 1.0, 1.0), a);
+        // Bar sesi 1..4 + Long dengan dot pemisah
+        let sess_y = ry + 52.0;
+        let done = (self.pomo_sessions % 4) as usize;
+        let seg_gap = 5.0;
+        let seg_w = (rw - seg_gap * 8.0 - 5.0 * 4.0) / 5.0;
+        let mut sx = rx;
+        for i in 0..5 {
+            let on = i < done || (i == done && self.pomo_running);
+            self.rrect(sx, sess_y, seg_w, 7.0, 3.5,
+                       if on { color(0.56, 0.56, 0.58, a) }
+                       else { color(0.23, 0.23, 0.24, a) });
+            sx += seg_w;
+            if i < 4 {
+                self.circle(sx + seg_gap + 2.5, sess_y + 3.5, 2.5,
+                            color(0.23, 0.23, 0.24, a), true);
+                sx += seg_gap * 2.0 + 5.0;
+            }
         }
-        let labels = [if self.pomo_running { "Pause" } else { "Start" }, "Reset", "Skip"];
-        for (i, label) in labels.iter().enumerate() {
-            let bx = x + w / 2.0 - 156.0 + i as f32 * 108.0;
-            let bg = if i == 0 { PAGE_COLORS[1] } else { (0.17, 0.17, 0.18) };
-            let fg = if i == 0 { (0.08, 0.08, 0.08) } else { (1.0, 1.0, 1.0) };
-            self.btn(label, bx, self.pomo_btn_y(), 100.0, 34.0, bg, fg, a);
+        // Label 1 2 3 4 Long di bawah segmen masing-masing
+        let mut sx = rx;
+        for i in 0..5 {
+            let lab = ["1", "2", "3", "4", "Long"][i];
+            if i == 4 {
+                self.txt_r(lab, sx, sess_y + 15.0, seg_w, 12.0, false, GREY, a);
+            } else {
+                self.txt(lab, sx, sess_y + 15.0, seg_w, 12.0, false, GREY, a);
+            }
+            sx += seg_w + seg_gap * 2.0 + 5.0;
         }
+        let focus_min = self.full.value("pomoFocus").parse::<u32>().unwrap_or(25);
+        let break_min = self.full.value("pomoBreak").parse::<u32>().unwrap_or(5);
+        let total_min = focus_min * 4 + break_min * 3;
+        self.txt(&format!("{} h {:02} min · 4 sessions",
+                          total_min / 60, total_min % 60),
+                 rx, sess_y + 40.0, rw, 12.5, false, GREY, a);
     }
 
-    /* Rect tombol Water (draw + klik sama). Normal (494x266,
-       dock di 202): +250/+500 berdampingan, Reset lebar di
-       bawahnya 146..180 — sebelumnya Reset di 202 persis di
-       bawah dock (v0.4.2). Expand tetap bertumpuk, digeser
-       naik sedikit: 180/220/260..294, dock 300. */
-    fn water_btn(&self, x: f32, i: usize) -> (f32, f32, f32, f32) {
+    /* Water sama mockup: kiri angka + switch reminder + sub +
+       progress + Drink/Settings, kanan ring %. Klik ring
+       +500 ml, klik angka reset (fungsi lama tetap ada).
+       Rect dipakai draw + klik: 0 Drink, 1 Settings, 2 switch. */
+    fn water_geom(&self, x: f32, w: f32) -> (f32, f32, f32, f32, f32) {
+        // left_x, left_w, ring_cx, ring_cy, ring_r
         if self.page_full {
-            (x + 196.0, 116.0 + self.full_y() + i as f32 * 40.0, 120.0, 34.0)
+            (x + 30.0, 270.0, x + 475.0, 170.0, 77.0)
         } else {
-            match i {
-                0 => (x + 196.0, 104.0, 128.0, 34.0),
-                1 => (x + 332.0, 104.0, 122.0, 34.0),
-                _ => (x + 196.0, 146.0, 258.0, 34.0),
-            }
+            (x + 40.0, 208.0, x + 351.0, 118.0, 46.0)
+        }
+    }
+    fn water_btn(&self, x: f32, i: usize) -> (f32, f32, f32, f32) {
+        let (lx, lw, _, _, _) = self.water_geom(x, 0.0);
+        let top = if self.page_full { 92.0 } else { 48.0 };
+        match i {
+            0 => (lx, top + 90.0, 92.0, 36.0),
+            1 => (lx + 100.0, top + 90.0, 92.0, 36.0),
+            _ => (lx + lw - 18.0 - 47.0, top + 4.0, 47.0, 27.0),
         }
     }
     fn draw_water(&mut self, x: f32, w: f32, a: f32, slide: f32) {
-        let yo = self.full_y();
         let goal: u32 = self.full.value("waterGoal").parse().unwrap_or(1500);
-        // Ring
-        let (cx, cy, r) = if self.page_full {
-            (x + 110.0 + slide, 118.0 + yo, 46.0)
-        } else {
-            (x + 110.0 + slide, 112.0, 42.0)
-        };
-        self.circle(cx, cy, r, color(0.22, 0.22, 0.24, a), false);
+        let (lx, lw, cx, cy, r) = self.water_geom(x + slide, w);
+        let top = if self.page_full { 92.0 } else { 48.0 };
+        let content_w = lw - 18.0;
+        let amt_size = if self.page_full { 48.0 } else { 36.0 };
+        self.txt(&format!("{:.1}", self.water_ml as f32 / 1000.0), lx, top,
+                 90.0, amt_size, true, (1.0, 1.0, 1.0), a);
+        self.txt(&format!("/ {:.1} L", goal as f32 / 1000.0),
+                 lx + if self.page_full { 86.0 } else { 66.0 }, top + amt_size - 22.0,
+                 80.0, 15.0, false, GREY, a);
+        // Switch reminder
+        let (swx, swy, _, _) = self.water_btn(x + slide, 2);
+        let on = self.full.on("waterReminder");
+        self.rrect(swx, swy, 47.0, 27.0, 13.5,
+                   if on { color(0.04, 0.52, 1.0, a) }
+                   else { color(0.28, 0.28, 0.29, a) });
+        self.circle(swx + if on { 33.5 } else { 13.5 }, swy + 13.5, 11.5,
+                    color(1.0, 1.0, 1.0, a), true);
+        let pct = (self.water_ml as f32 / goal.max(1) as f32 * 100.0).round() as u32;
+        self.txt(&format!("Today · {}%", pct), lx, top + amt_size + 8.0,
+                 content_w, 13.0, false, GREY, a);
         let f = (self.water_ml as f32 / goal.max(1) as f32).clamp(0.0, 1.0);
-        let steps = (f * 40.0) as i32;
+        self.rrect(lx, top + amt_size + 34.0, content_w, 5.0, 2.5,
+                   color(0.29, 0.29, 0.31, a));
+        if f > 0.0 {
+            self.rrect(lx, top + amt_size + 34.0, (content_w * f).max(5.0), 5.0,
+                       2.5, color(0.30, 0.70, 1.0, a));
+        }
+        self.line(lx + lw - 0.5, top, lx + lw - 0.5, top + 146.0, 1.0,
+                  color(1.0, 1.0, 1.0, a * 0.14));
+        let (bx, by, bw, bh) = self.water_btn(x + slide, 0);
+        self.btn("💧 Drink", bx, by, bw, bh, (0.04, 0.24, 0.44), (1.0, 1.0, 1.0), a);
+        let (bx, by, bw, bh) = self.water_btn(x + slide, 1);
+        self.btn("☰ Settings", bx, by, bw, bh, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        // Ring kanan: arc proporsional + % tengah
+        self.circle(cx, cy, r, color(0.22, 0.22, 0.24, a), false);
+        let steps = (f * 60.0) as i32;
         for i in 0..steps {
             let ang = -std::f32::consts::PI / 2.0
-                + (i as f32 / 40.0) * std::f32::consts::TAU;
-            self.circle(cx + ang.cos() * r, cy + ang.sin() * r, 3.4,
-                        page_color(2, a), true);
+                + (i as f32 / 60.0) * std::f32::consts::TAU;
+            self.circle(cx + ang.cos() * r, cy + ang.sin() * r,
+                        if self.page_full { 4.5 } else { 3.5 },
+                        color(0.30, 0.70, 1.0, a), true);
         }
-        self.txt_c(&format!("{:.1} L", self.water_ml as f32 / 1000.0),
-                   cx - 50.0, cy - 16.0, 100.0, 24.0, true, (1.0, 1.0, 1.0), a);
-        self.txt_c(&format!("of {:.1} L", goal as f32 / 1000.0),
-                   cx - 50.0, cy + 12.0, 100.0, 12.0, false, GREY, a);
-        let bx = x + 196.0 + slide;
-        let (title_y, rem_y) = if self.page_full {
-            (66.0 + yo, 90.0 + yo)
-        } else {
-            (58.0, 80.0)
-        };
-        self.txt(&format!("{} ml today", self.water_ml), bx, title_y, 220.0,
-                 17.0, true, (1.0, 1.0, 1.0), a);
-        self.txt(if self.full.on("waterReminder") {
-                     "Reminder on"
-                 } else {
-                     "Reminder off (Settings > Water)"
-                 }, bx, rem_y, 258.0, 12.5, false, GREY, a);
-        for (i, label) in ["+250 ml", "+500 ml", "Reset"].iter().enumerate() {
-            let (bbx, by, bw, bh) = self.water_btn(x + slide, i);
-            let bg = if i < 2 { PAGE_COLORS[2] } else { (0.17, 0.17, 0.18) };
-            let fg = if i < 2 { (0.05, 0.10, 0.16) } else { (1.0, 1.0, 1.0) };
-            self.btn(label, bbx, by, bw, bh, bg, fg, a);
-        }
-        let _ = w;
+        self.txt_c(&pct.to_string(), cx - 50.0, cy - 20.0, 100.0,
+                   if self.page_full { 36.0 } else { 26.0 }, true,
+                   (1.0, 1.0, 1.0), a);
+        self.txt_c("💧 %", cx - 50.0, cy + 12.0, 100.0, 12.0, false, GREY, a);
     }
 
     fn draw_shelf(&mut self, x: f32, w: f32, a: f32, slide: f32) {
@@ -828,7 +905,7 @@ impl State {
             self.dock_icon(3, x + w / 2.0 + slide, dy + 42.0, page_color(3, a));
             self.txt_c("Drop files here", x + slide, dy + 58.0, w, 15.0, true,
                        (1.0, 1.0, 1.0), a);
-            self.txt_c("They stay on the shelf until you clear them.",
+            self.txt_c("Drag out anytime · click to open or copy",
                        x + slide, dy + 80.0, w, 12.0, false, GREY, a);
             return;
         }
@@ -1062,7 +1139,7 @@ impl State {
         self.txt(&next_name, lx, cy + 30.0, left_w - 36.0, 27.0, true,
                  (1.0, 1.0, 1.0), a);
         self.txt(&next_time, lx, cy + 64.0, 120.0, 19.0, true, (1.0, 1.0, 1.0), a);
-        self.txt(&countdown, lx + 76.0, cy + 68.0, left_w - 110.0, 13.0, false,
+        self.txt(&countdown, lx, cy + 88.0, left_w - 36.0, 13.0, false,
                  (0.78, 0.78, 0.80), a);
         // Arc matahari: setengah lingkaran + titik proporsional
         let arc_cx = lx + (left_w - 36.0) / 2.0;
@@ -1199,13 +1276,14 @@ impl State {
         let yo = if self.page_full { self.full_y() / 2.0 } else { -8.0 };
         let left = self.full.timer_left.max(0.0);
         self.txt_c(&format!("{}:{:02}", (left / 60.0) as u32, (left % 60.0) as u32),
-                   x + slide, 56.0 + yo, w, 52.0, true, (1.0, 1.0, 1.0), a);
+                   x + slide, if self.page_full { 70.0 } else { 56.0 + yo }, w,
+                   if self.page_full { 72.0 } else { 52.0 }, true, (1.0, 1.0, 1.0), a);
         let f = if self.full.timer_total > 0.0 {
             (1.0 - left / self.full.timer_total).clamp(0.0, 1.0)
         } else { 0.0 };
-        self.rrect(x + 60.0, 122.0 + yo, w - 120.0, 6.0, 3.0, color(0.17, 0.17, 0.18, a));
+        self.rrect(x + 26.0, 122.0 + yo, w - 52.0, 6.0, 3.0, color(0.17, 0.17, 0.18, a));
         if f > 0.0 {
-            self.rrect(x + 60.0, 122.0 + yo, ((w - 120.0) * f).max(6.0), 6.0, 3.0,
+            self.rrect(x + 26.0, 122.0 + yo, ((w - 52.0) * f).max(6.0), 6.0, 3.0,
                        page_color(10, a));
         }
         // Preset + custom
@@ -1225,8 +1303,8 @@ impl State {
                  PAGE_COLORS[10], (0.09, 0.09, 0.09), a);
         self.btn("Reset", x + w / 2.0 + 8.0, 188.0 + yo, 96.0, 36.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.txt_c("Quick countdown, cat reminder when done.",
-                   x + slide, 234.0 + yo, w, 11.5, false, GREY, a);
+        self.txt("Quick countdown, cat reminder when done.",
+                 x + w / 2.0 + 116.0, 198.0 + yo, 190.0, 11.5, false, GREY, a);
     }
 
     fn draw_calendar(&mut self, x: f32, w: f32, a: f32, slide: f32) {
@@ -1235,7 +1313,7 @@ impl State {
                        "Google Calendar secret ICS URL…", "cal_url",
                        x + pad + slide, 52.0, w - pad * 2.0 - 188.0, 38.0, a);
         self.btn("Import", x + w - pad - 180.0, 52.0, 88.0, 38.0,
-                 PAGE_COLORS[11], (1.0, 1.0, 1.0), a);
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         self.btn("ICS file", x + w - pad - 88.0, 52.0, 88.0, 38.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         self.text_wrap(&self.full.cal_status.clone(), x + pad + slide, 98.0,
@@ -1288,8 +1366,8 @@ impl State {
             let when = if d == today {
                 format!("Today {:02}:{:02}", mins / 60, mins % 60)
             } else {
-                let (_, m, dd) = civil_from_days(d);
-                format!("{} {} {:02}:{:02}", dd, MONTHS[(m - 1) as usize],
+                let (yy, m, dd) = civil_from_days(d);
+                format!("{} {} {} {:02}:{:02}", dd, MONTHS[(m - 1) as usize], yy,
                         mins / 60, mins % 60)
             };
             (when, title)
@@ -1420,15 +1498,20 @@ impl State {
 
     fn draw_clip(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         let pad = 26.0;
-        self.input_box(&self.full.clip_search.clone(), "Search clipboard…",
-                       "clip_search", x + pad + slide, 52.0, w - pad * 2.0 - 96.0, 38.0, a);
-        self.btn("Clear", x + w - pad - 88.0, 52.0, 88.0, 38.0,
-                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        let search_w = if self.page_full { 240.0 } else { 150.0 };
+        self.input_box(&self.full.clip_search.clone(), "Search clipboard history…",
+                       "clip_search", x + pad + slide, 52.0, search_w, 38.0, a);
+        let mut bx = x + pad + search_w + 8.0 + slide;
+        for (label, bw) in [("Add current", 96.0), ("Paste test", 88.0), ("Clear", 72.0)] {
+            self.btn(label, bx, 52.0, bw, 38.0, (0.17, 0.17, 0.18),
+                     (1.0, 1.0, 1.0), a);
+            bx += bw + 8.0;
+        }
         let capture_off = !self.full.on("clipboardCapture");
         if capture_off {
             // Wrap 2 baris utuh (sebelumnya kepotong tepi kanan).
             self.text_wrap(
-                "Clipboard capture is off. Turn it on in Settings > Clipboard & OCR, or copy something and reopen.",
+                "Clipboard capture is off by default. Enable it in Settings → Tools, or tap Add current.",
                 x + pad + slide, 98.0, w - pad * 2.0, 11.5, false,
                 color(GREY.0, GREY.1, GREY.2, a));
         }
@@ -1439,7 +1522,7 @@ impl State {
             .filter(|(_, (_, t))| q.is_empty() || t.to_lowercase().contains(&q))
             .map(|(i, (p, t))| (i, *p, t.clone())).collect();
         if items.is_empty() {
-            self.txt_c("Nothing copied yet.", x + slide, list_top + 30.0, w, 14.0,
+            self.txt_c("Nothing copied yet. Copy text anywhere and it will appear here.", x + slide, list_top + 30.0, w, 13.0,
                        true, (1.0, 1.0, 1.0), a);
             return;
         }
@@ -1476,7 +1559,7 @@ impl State {
                    color(1.0, 1.0, 1.0, a * 0.04));
         self.dock_icon(9, x + w / 2.0 + slide, 52.0 + drop_h / 2.0 - 14.0,
                        page_color(9, a));
-        self.txt_c("Paste image (Ctrl+V) or drop it here",
+        self.txt_c("Drop or paste a screenshot",
                    x + slide, 52.0 + drop_h / 2.0 + 2.0, w, 13.5, true,
                    (1.0, 1.0, 1.0), a);
         // Status wrap rata tengah utuh (sebelumnya truncate +
@@ -1490,7 +1573,7 @@ impl State {
         self.rrect(x + pad + slide, out_y, w - pad * 2.0, out_h, 13.0,
                    color(0.11, 0.11, 0.12, a));
         if self.full.ocr_text.is_empty() {
-            self.txt("Recognized text will appear here. You can edit it.",
+            self.txt("Extracted text will appear here. You can edit it before copying…",
                      x + pad + 12.0 + slide, out_y + 10.0, w - pad * 2.0 - 24.0,
                      13.0, false, GREY, a);
         } else {
@@ -1499,20 +1582,20 @@ impl State {
                            w - pad * 2.0 - 24.0, 13.5, false, color(1.0, 1.0, 1.0, a));
         }
         let by = self.content_bottom() - 38.0;
-        self.btn("Copy text", x + pad + slide, by, 110.0, 34.0,
-                 PAGE_COLORS[9], (0.04, 0.12, 0.14), a);
-        self.btn("Clear", x + pad + 118.0 + slide, by, 90.0, 34.0,
+        self.btn("Extract text", x + pad + slide, by, 110.0, 34.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.txt("Click text to edit", x + pad + 220.0 + slide, by + 9.0, 160.0,
-                 11.5, false, GREY, a);
+        self.btn("Copy text", x + pad + 118.0 + slide, by, 104.0, 34.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Clear", x + pad + 230.0 + slide, by, 84.0, 34.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
     }
 
     fn draw_notes(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         let pad = 26.0;
         let side_w = if self.page_full { 188.0 } else { 148.0 };
         // Daftar catatan
-        self.btn("+ New note", x + pad + slide, 52.0, side_w, 34.0,
-                 PAGE_COLORS[12], (0.12, 0.10, 0.02), a);
+        self.btn("+ Note", x + pad + slide, 52.0, 92.0, 34.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         let list_top = 94.0;
         let bottom = self.content_bottom();
         unsafe {
@@ -1541,7 +1624,7 @@ impl State {
         self.rrect(ex, 52.0, ew, eh, 14.0, color(0.11, 0.11, 0.12, a));
         let note = self.full.notes.get(self.full.note_idx).cloned().unwrap_or_default();
         if note.is_empty() {
-            self.txt("Write a quick note…",
+            self.txt("Write a quick note… saved automatically on this PC.",
                      ex + 14.0, 64.0, ew - 28.0, 13.5, false, GREY, a);
         } else {
             self.text_wrap(&note, ex + 14.0, 64.0, ew - 28.0, 14.5, false,
@@ -1555,13 +1638,49 @@ impl State {
             self.line(cx, cyy, cx, cyy + 18.0, 1.6, color(1.0, 1.0, 1.0, a));
         }
         let by = bottom - 38.0;
-        self.btn("Copy", ex, by, 84.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Delete", ex + 92.0, by, 84.0, 34.0,
+        self.txt("Saved locally", ex, by + 10.0, 96.0, 11.5, false, GREY, a);
+        self.btn("Copy", ex + 100.0, by, 76.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Clear", ex + 184.0, by, 76.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Delete", ex + 268.0, by, 84.0, 34.0,
                  (0.17, 0.17, 0.18), (1.0, 0.45, 0.42), a);
-        self.txt("Local only", ex + 188.0, by + 9.0, 90.0, 11.5, false, GREY, a);
     }
 
     fn draw_translate(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        if !self.page_full {
+            // Normal bertumpuk sama mockup: input, baris kontrol, output.
+            let pad = 20.0;
+            let bw = w - pad * 2.0;
+            self.rrect(x + pad + slide, 52.0, bw, 62.0, 12.0, color(0.11, 0.11, 0.12, a));
+            if self.full.tr_in.is_empty() {
+                self.txt("Paste or type text to translate…", x + pad + 14.0 + slide,
+                         64.0, bw - 28.0, 13.0, false, GREY, a);
+            } else {
+                let t = self.full.tr_in.clone();
+                self.text_wrap(&t, x + pad + 14.0 + slide, 64.0, bw - 28.0,
+                               14.0, false, color(1.0, 1.0, 1.0, a));
+            }
+            let mut bx = x + pad + slide;
+            for (label, btn_w) in [(LANGS[self.full.tr_to].1, 84.0),
+                                   ("Translate", 88.0), ("Paste clipboard", 104.0),
+                                   ("Copy result", 92.0), ("Clear", 60.0)] {
+                self.btn(label, bx, 122.0, btn_w, 34.0, (0.17, 0.17, 0.18),
+                         (1.0, 1.0, 1.0), a);
+                bx += btn_w + 6.0;
+            }
+            let out_y = 164.0;
+            let out_h = (self.content_bottom() - out_y).max(40.0);
+            self.rrect(x + pad + slide, out_y, bw, out_h, 12.0, color(0.11, 0.11, 0.12, a));
+            let out = if self.full.tr_busy {
+                "Translating…".to_string()
+            } else if self.full.tr_out.is_empty() {
+                "Translation… you can edit it before copying".to_string()
+            } else {
+                self.full.tr_out.clone()
+            };
+            self.text_wrap(&out, x + pad + 14.0 + slide, out_y + 12.0, bw - 28.0,
+                           14.0, false, color(1.0, 1.0, 1.0, a));
+            return;
+        }
         let pad = 26.0;
         let half = (w - pad * 2.0 - 52.0) / 2.0;
         self.btn(LANGS[self.full.tr_from].1, x + pad + slide, 52.0, half, 36.0,
@@ -1572,23 +1691,21 @@ impl State {
                  half, 36.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         let box_y = 100.0;
         let box_h = (self.content_bottom() - box_y - 52.0).max(60.0);
-        // Input
         self.rrect(x + pad + slide, box_y, half, box_h, 14.0, color(0.11, 0.11, 0.12, a));
         if self.full.tr_in.is_empty() {
-            self.txt("Type or paste text…", x + pad + 14.0 + slide, box_y + 12.0,
-                     half - 28.0, 14.0, false, GREY, a);
+            self.txt("Paste or type text to translate…", x + pad + 14.0 + slide,
+                     box_y + 12.0, half - 28.0, 14.0, false, GREY, a);
         } else {
             let t = self.full.tr_in.clone();
             self.text_wrap(&t, x + pad + 14.0 + slide, box_y + 12.0, half - 28.0,
                            14.5, false, color(1.0, 1.0, 1.0, a));
         }
-        // Output
         let ox = x + pad + half + 52.0 + slide;
-        self.rrect(ox, box_y, half, box_h, 14.0, color(0.13, 0.13, 0.20, a));
+        self.rrect(ox, box_y, half, box_h, 14.0, color(0.11, 0.11, 0.12, a));
         let out = if self.full.tr_busy {
             "Translating…".to_string()
         } else if self.full.tr_out.is_empty() {
-            "Translation".to_string()
+            "Translation… you can edit it before copying".to_string()
         } else {
             self.full.tr_out.clone()
         };
@@ -1596,11 +1713,11 @@ impl State {
                        color(1.0, 1.0, 1.0, a));
         let by = self.content_bottom() - 42.0;
         self.btn("Translate", x + pad + slide, by, 120.0, 36.0,
-                 PAGE_COLORS[13], (1.0, 1.0, 1.0), a);
-        self.btn("Paste", x + pad + 128.0 + slide, by, 84.0, 36.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Copy", ox, by, 84.0, 36.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Clear", ox + 92.0, by, 84.0, 36.0,
+        self.btn("Paste clipboard", x + pad + 128.0 + slide, by, 120.0, 36.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Copy result", ox, by, 110.0, 36.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Clear", ox + 118.0, by, 84.0, 36.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
     }
 }
@@ -1649,10 +1766,10 @@ impl State {
             let (cx, cy, _, _) = self.full.drag_start;
             let x = (WIN_W as f32 - self.w) / 2.0;
             let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
-            let view_x = dx + 80.0;
-            let view_w = dock_w - 160.0;
+            let view_x = dx + 98.0;
+            let view_w = dock_w - 227.0;
             if cx >= view_x && cx <= view_x + view_w && cy >= dy && cy <= dy + 58.0 {
-                let idx = ((cx - view_x + self.full.dock_scroll) / 54.0) as usize;
+                let idx = ((cx - view_x + self.full.dock_scroll) / 62.0) as usize;
                 if idx < 16 {
                     self.goto(idx);
                 }
@@ -1668,22 +1785,24 @@ impl State {
         } else { self.full_y() };
         match self.page {
             1 => {
-                for i in 0..3 {
-                    let bx = x + w / 2.0 - 156.0 + i as f32 * 108.0;
-                    if hit(cx, cy, bx, self.pomo_btn_y(), 100.0, 34.0) {
-                        match i {
-                            0 => self.pomo_running = !self.pomo_running,
-                            1 => {
-                                self.pomo_running = false;
-                                self.pomo_left = self.pomo_total();
-                            }
-                            _ => {
-                                self.pomo_focus = !self.pomo_focus;
-                                self.pomo_left = self.pomo_total();
-                            }
-                        }
-                        return true;
-                    }
+                let (lx, lw, rx, rw, top) = self.pomo_geom(x, w);
+                let ry = if self.page_full { top + 23.0 } else { top };
+                let start_x = rx + rw - 124.0;
+                if hit(cx, cy, start_x, ry, 84.0, 34.0) {
+                    self.pomo_running = !self.pomo_running;
+                    return true;
+                }
+                if hit(cx, cy, rx + rw - 30.0, ry, 30.0, 34.0) {
+                    self.pomo_running = false;
+                    self.pomo_left = self.pomo_total();
+                    return true;
+                }
+                // Klik label mode = skip Focus/Break
+                if hit(cx, cy, lx, top, lw - 18.0, 22.0) {
+                    self.pomo_running = false;
+                    self.pomo_focus = !self.pomo_focus;
+                    self.pomo_left = self.pomo_total();
+                    return true;
                 }
                 false
             }
@@ -1692,13 +1811,29 @@ impl State {
                     let (bx, by, bw, bh) = self.water_btn(x, i);
                     if hit(cx, cy, bx, by, bw, bh) {
                         match i {
-                            0 => self.water_ml += 250,
-                            1 => self.water_ml += 500,
-                            _ => self.water_ml = 0,
+                            0 => { self.water_ml += 250;
+                                   save_state(self.water_ml, &self.todos); }
+                            1 => self.open_settings(),
+                            _ => {
+                                let cur = self.full.on("waterReminder");
+                                self.full.set.insert("waterReminder".into(), !cur);
+                                self.full.save();
+                            }
                         }
-                        save_state(self.water_ml, &self.todos);
                         return true;
                     }
+                }
+                let (lx, _lw, rcx, rcy, rr) = self.water_geom(x, w);
+                let top = if self.page_full { 92.0 } else { 48.0 };
+                if (cx - rcx).powi(2) + (cy - rcy).powi(2) <= rr * rr {
+                    self.water_ml += 500;
+                    save_state(self.water_ml, &self.todos);
+                    return true;
+                }
+                if hit(cx, cy, lx, top, 90.0, 48.0) {
+                    self.water_ml = 0;
+                    save_state(self.water_ml, &self.todos);
+                    return true;
                 }
                 false
             }
@@ -1756,11 +1891,32 @@ impl State {
             6 | 7 => false,
             8 => {
                 let pad = 26.0;
-                if hit(cx, cy, x + pad, 52.0, w - pad * 2.0 - 96.0, 38.0) {
+                let search_w = if self.page_full { 240.0 } else { 150.0 };
+                if hit(cx, cy, x + pad, 52.0, search_w, 38.0) {
                     self.focus_field("clip_search");
                     return true;
                 }
-                if hit(cx, cy, x + w - pad - 88.0, 52.0, 88.0, 38.0) {
+                let bx = x + pad + search_w + 8.0;
+                if hit(cx, cy, bx, 52.0, 96.0, 38.0) {
+                    if let Some(t) = clip_get() {
+                        if !t.trim().is_empty()
+                            && !self.full.clip.iter().any(|(_, c)| *c == t) {
+                            self.full.clip.insert(0, (false, t));
+                            self.full.clip.truncate(60);
+                            self.full.save();
+                        }
+                    }
+                    return true;
+                }
+                if hit(cx, cy, bx + 104.0, 52.0, 88.0, 38.0) {
+                    match clip_get() {
+                        Some(t) if !t.is_empty() =>
+                            self.toast("Paste test", &truncate(&t.replace('\n', " "), 48)),
+                        _ => self.toast("Paste test", "Clipboard is empty."),
+                    }
+                    return true;
+                }
+                if hit(cx, cy, bx + 200.0, 52.0, 72.0, 38.0) {
                     self.full.clip.retain(|(p, _)| *p);
                     self.full.save();
                     return true;
@@ -1794,13 +1950,18 @@ impl State {
                 let pad = 26.0;
                 let by = self.content_bottom() - 38.0;
                 if hit(cx, cy, x + pad, by, 110.0, 34.0) {
+                    self.toast("Screenshot OCR",
+                               "Paste a screenshot (Ctrl+V) or drop it here.");
+                    return true;
+                }
+                if hit(cx, cy, x + pad + 118.0, by, 104.0, 34.0) {
                     if !self.full.ocr_text.is_empty() {
                         clip_set(&self.full.ocr_text.clone());
                         self.toast("Copied", "OCR text copied.");
                     }
                     return true;
                 }
-                if hit(cx, cy, x + pad + 118.0, by, 90.0, 34.0) {
+                if hit(cx, cy, x + pad + 230.0, by, 84.0, 34.0) {
                     self.full.ocr_text.clear();
                     self.full.ocr_status =
                         "Paste an image (Ctrl+V) or drop it here.".into();
@@ -1882,7 +2043,7 @@ impl State {
             12 => {
                 let pad = 26.0;
                 let side_w = if self.page_full { 188.0 } else { 148.0 };
-                if hit(cx, cy, x + pad, 52.0, side_w, 34.0) {
+                if hit(cx, cy, x + pad, 52.0, 92.0, 34.0) {
                     self.full.notes.insert(0, String::new());
                     self.full.note_idx = 0;
                     self.full.save();
@@ -1900,7 +2061,7 @@ impl State {
                 }
                 let ex = x + pad + side_w + 12.0;
                 let by = self.content_bottom() - 38.0;
-                if hit(cx, cy, ex, by, 84.0, 34.0) {
+                if hit(cx, cy, ex + 100.0, by, 76.0, 34.0) {
                     let note = self.full.notes.get(self.full.note_idx)
                         .cloned().unwrap_or_default();
                     if !note.is_empty() {
@@ -1909,7 +2070,14 @@ impl State {
                     }
                     return true;
                 }
-                if hit(cx, cy, ex + 92.0, by, 84.0, 34.0) {
+                if hit(cx, cy, ex + 184.0, by, 76.0, 34.0) {
+                    if let Some(n) = self.full.notes.get_mut(self.full.note_idx) {
+                        n.clear();
+                    }
+                    self.full.save();
+                    return true;
+                }
+                if hit(cx, cy, ex + 268.0, by, 84.0, 34.0) {
                     if self.full.notes.len() > 1 {
                         self.full.notes.remove(self.full.note_idx);
                         self.full.note_idx = self.full.note_idx
@@ -1927,6 +2095,34 @@ impl State {
                 false
             }
             13 => {
+                if !self.page_full {
+                    let pad = 20.0;
+                    if hit(cx, cy, x + pad, 52.0, w - pad * 2.0, 62.0) {
+                        self.focus_field("tr_in");
+                        return true;
+                    }
+                    let mut bx = x + pad;
+                    for (i, btn_w) in [84.0, 88.0, 104.0, 92.0, 60.0].iter().enumerate() {
+                        if hit(cx, cy, bx, 122.0, *btn_w, 34.0) {
+                            match i {
+                                0 => { self.full.tr_to =
+                                           (self.full.tr_to + 1) % LANGS.len();
+                                       self.full.save(); }
+                                1 => self.do_translate(),
+                                2 => { if let Some(t) = clip_get() {
+                                           self.full.tr_in = t; } }
+                                3 => { if !self.full.tr_out.is_empty() {
+                                           clip_set(&self.full.tr_out.clone());
+                                           self.toast("Copied", "Translation copied."); } }
+                                _ => { self.full.tr_in.clear();
+                                       self.full.tr_out.clear(); }
+                            }
+                            return true;
+                        }
+                        bx += btn_w + 6.0;
+                    }
+                    return false;
+                }
                 let pad = 26.0;
                 let half = (w - pad * 2.0 - 52.0) / 2.0;
                 if hit(cx, cy, x + pad, 52.0, half, 36.0) {
@@ -1955,21 +2151,21 @@ impl State {
                     self.do_translate();
                     return true;
                 }
-                if hit(cx, cy, x + pad + 128.0, by, 84.0, 36.0) {
+                if hit(cx, cy, x + pad + 128.0, by, 120.0, 36.0) {
                     if let Some(t) = clip_get() {
                         self.full.tr_in = t;
                     }
                     return true;
                 }
                 let ox = x + pad + half + 52.0;
-                if hit(cx, cy, ox, by, 84.0, 36.0) {
+                if hit(cx, cy, ox, by, 110.0, 36.0) {
                     if !self.full.tr_out.is_empty() {
                         clip_set(&self.full.tr_out.clone());
                         self.toast("Copied", "Translation copied.");
                     }
                     return true;
                 }
-                if hit(cx, cy, ox + 92.0, by, 84.0, 36.0) {
+                if hit(cx, cy, ox + 118.0, by, 84.0, 36.0) {
                     self.full.tr_in.clear();
                     self.full.tr_out.clear();
                     return true;
