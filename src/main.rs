@@ -38,8 +38,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Ukuran logis sama dengan Notch Island (panel 494, dock 252).
-const WIN_W: i32 = 700;
-const WIN_H: i32 = 300;
+const WIN_W: i32 = 900;
+const WIN_H: i32 = 560;
 const IDLE_W: f32 = 271.0;
 const IDLE_H: f32 = 44.0;
 const OPEN_W: f32 = 494.0;
@@ -49,6 +49,11 @@ const LYRICS_W: f32 = 650.0;
 const LYRIC_PILL_MAX_W: f32 = 660.0;
 const LYRIC_PILL_PAD: f32 = 88.0; // thumb+gap kiri 48, eq+gap kanan 40
 const OPEN_H: f32 = 252.0;
+/* Notifications sama preview: panel 560x330, expand 840x520. */
+const NOTIF_W: f32 = 560.0;
+const NOTIF_H: f32 = 330.0;
+const NOTIF_FULL_W: f32 = 840.0;
+const NOTIF_FULL_H: f32 = 520.0;
 const WM_TRAY: u32 = WM_APP + 1;
 
 const PAGES: [&str; 5] = ["Music", "Pomodoro", "Water", "TodoList", "Notifications"];
@@ -58,7 +63,7 @@ const PAGE_COLORS: [(f32, f32, f32); 5] = [
     (1.00, 0.27, 0.23), // Pomodoro merah
     (0.30, 0.70, 1.00), // Water biru
     (0.19, 0.82, 0.35), // Todo hijau
-    (1.00, 0.45, 0.40), // Notifications coral
+    (1.00, 0.41, 0.38), // Notifications #ff6961
 ];
 
 /* Album art ter-decode: BGRA premultiplied 124x124, sudut
@@ -85,6 +90,7 @@ enum Drag {
     None,
     Seek,
     Volume,
+    NotifScroll,
 }
 
 struct State {
@@ -122,7 +128,12 @@ struct State {
     seen_notif: std::collections::HashSet<u32>,
     toast: Option<(Notif, u32, u64)>, // notif, burst count, until tick
     history: Vec<Notif>, // riwayat per app, terbaru dulu, maks 200
-    notif_open_app: Option<String>, // grup yang sedang dibuka detailnya
+    notif_open: std::collections::HashSet<String>, // grup terbuka (bisa banyak, seperti preview)
+    notif_scroll: f32,
+    notif_scroll_target: f32,
+    notif_full: bool, // expand 840x520 seperti preview
+    notif_drag: Option<(f32, f32, f32, f32, bool)>, // start x,y, scroll awal, klik tertunda?
+    hover_hold_h: f32,
     undo: Option<UndoClear>,
     icon_bmps: std::collections::HashMap<usize, ID2D1Bitmap>,
     lyrics_on: bool,
@@ -905,6 +916,105 @@ impl State {
         }
         s.chars().count() as f32 * size * 0.52
     }
+
+    /* Teks membungkus (judul/isi notif di grup terbuka, seperti
+       preview white-space normal). Return tinggi terpakai. */
+    fn text_wrap(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
+                 c: D2D1_COLOR_F) -> f32 {
+        unsafe {
+            let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            if let Ok(fmt) = self.dwrite.CreateTextFormat(
+                w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"),
+            ) {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let wide: Vec<u16> = s.encode_utf16().collect();
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &fmt, w, 400.0) {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let h = if layout.GetMetrics(&mut m).is_ok() { m.height } else { size * 1.35 };
+                    self.rt.DrawTextLayout(
+                        Vector2 { X: x, Y: y }, &layout, &self.brush(c),
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    return h;
+                }
+            }
+        }
+        size * 1.35
+    }
+    fn wrap_height(&self, s: &str, w: f32, size: f32, bold: bool) -> f32 {
+        if s.is_empty() { return 0.0; }
+        unsafe {
+            let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            if let Ok(fmt) = self.dwrite.CreateTextFormat(
+                w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"),
+            ) {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let wide: Vec<u16> = s.encode_utf16().collect();
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &fmt, w, 400.0) {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut m).is_ok() {
+                        return m.height;
+                    }
+                }
+            }
+        }
+        size * 1.35
+    }
+    /* Ukuran panel terbuka per halaman (Notifications 560x330 /
+       expand 840x520, Music lirik 650, lain 494x252). */
+    fn open_size(&self) -> (f32, f32) {
+        if self.page == 4 {
+            if self.notif_full { (NOTIF_FULL_W, NOTIF_FULL_H) } else { (NOTIF_W, NOTIF_H) }
+        } else if self.page == 0 && self.lyrics_on {
+            (LYRICS_W, OPEN_H)
+        } else {
+            (OPEN_W, OPEN_H)
+        }
+    }
+    /* Layout daftar Notifications sama preview: kartu per app,
+       grup terbuka menampilkan item di dalam kartu yang sama.
+       Return (tinggi konten, daftar (y, tinggi, app, terbuka)). */
+    fn notif_card_h(&self, app: &str, items: &[Notif], card_w: f32) -> f32 {
+        let mut h = 46.0;
+        if self.notif_open.contains(app) {
+            let text_w = (card_w - 54.0 - 72.0).max(80.0);
+            for n in items {
+                let title = if n.title.is_empty() { app } else { &n.title };
+                let (ts, bs) = if self.notif_full { (14.5, 13.5) } else { (12.5, 12.0) };
+                h += 14.0 + self.wrap_height(title, text_w, ts, true)
+                    + if n.body.is_empty() { 0.0 }
+                      else { 1.0 + self.wrap_height(&n.body, text_w, bs, false) };
+            }
+            h += 6.0;
+        }
+        h
+    }
+    fn notif_groups_full(&self) -> Vec<(String, Vec<Notif>)> {
+        let mut groups: Vec<(String, Vec<Notif>)> = Vec::new();
+        for n in &self.history {
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == n.app) {
+                g.1.push(n.clone());
+            } else {
+                groups.push((n.app.clone(), vec![n.clone()]));
+            }
+        }
+        groups
+    }
+    fn notif_max_scroll(&self) -> f32 {
+        let (ow, oh) = self.open_size();
+        let pad = if self.notif_full { 34.0 } else { 26.0 };
+        let card_w = ow - pad * 2.0;
+        let groups = self.notif_groups_full();
+        let mut content = 0.0f32;
+        for (i, (app, items)) in groups.iter().enumerate() {
+            if i > 0 { content += 8.0; }
+            content += self.notif_card_h(app, items, card_w);
+        }
+        let view_h = (oh - 72.0) - 88.0;
+        (content - view_h).max(0.0)
+    }
     /* Lebar pill idle: standar, atau mengikuti baris lirik aktif
        saat lirik on + musik play (thumb + teks + equalizer).
        Diukur ulang hanya saat baris berganti. */
@@ -1180,8 +1290,10 @@ impl State {
         if removed.is_empty() {
             return;
         }
-        if app.is_some() {
-            self.notif_open_app = None;
+        if let Some(a) = app {
+            self.notif_open.remove(a);
+        } else {
+            self.notif_open.clear();
         }
         save_history(&self.history);
         let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
@@ -1378,6 +1490,151 @@ impl State {
         }
     }
 
+    /* Halaman Notifications sama preview: panel 560x330 (expand
+       840x520), "History by app" + hitungan + Clear all, kartu per
+       app bisa dibuka inline (banyak sekaligus), daftar scroll
+       (wheel/drag) dengan fade bawah, trash per grup, Undo toast. */
+    fn draw_notifications(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let full = self.notif_full;
+        let pad = if full { 34.0 } else { 26.0 };
+        let list_x = x + pad + slide;
+        let list_w = w - pad * 2.0;
+        let list_top = 88.0f32;
+        let list_bottom = self.h - 72.0;
+        // Kepala daftar.
+        self.text("History by app", list_x + 2.0, 58.0, 180.0,
+                  if full { 17.0 } else { 15.0 }, true,
+                  color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+        let groups = self.notif_groups_full();
+        if !self.history.is_empty() {
+            let count = format!("{} · {} {}",
+                self.history.len(), groups.len(),
+                if groups.len() == 1 { "app" } else { "apps" });
+            let clear_w = self.measure_text("Clear all", 11.5, true) + 22.0;
+            let clear_x = list_x + list_w - clear_w;
+            self.text(&count, clear_x - 170.0, 62.0, 160.0, 11.5, false,
+                      color(0.56, 0.56, 0.58, a), DWRITE_TEXT_ALIGNMENT_TRAILING);
+            self.rrect(clear_x, 56.0, clear_w, 23.0, 11.5,
+                       color(1.0, 1.0, 1.0, a * 0.08));
+            self.text("Clear all", clear_x, 61.0, clear_w, 11.5, true,
+                      color(0.91, 0.91, 0.93, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        if self.history.is_empty() {
+            self.text_wrap(
+                "No notifications yet. New Windows notifications will be grouped here by app.",
+                list_x + 2.0, list_top + 8.0, list_w - 4.0, 13.0, false,
+                color(0.56, 0.56, 0.58, a));
+            return;
+        }
+        let max_scroll = self.notif_max_scroll();
+        self.notif_scroll_target = self.notif_scroll_target.clamp(0.0, max_scroll);
+        self.notif_scroll = self.notif_scroll.clamp(0.0, max_scroll.max(self.notif_scroll));
+        let scroll = self.notif_scroll;
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(list_x - 2.0, list_top, list_w + 4.0, list_bottom - list_top),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let icon = if full { 40.0 } else { 34.0 };
+        let mut cy = list_top - scroll;
+        for (app, items) in &groups {
+            let card_h = self.notif_card_h(app, items, list_w);
+            if cy + card_h >= list_top - 4.0 && cy <= list_bottom + 4.0 {
+                let open = self.notif_open.contains(app);
+                self.rrect(list_x, cy, list_w, card_h, 16.0,
+                           color(1.0, 1.0, 1.0, a * 0.055));
+                let latest = items[0].clone();
+                self.draw_notif_icon(&latest, list_x + 10.0, cy + 6.0, icon, a);
+                let text_x = list_x + 10.0 + icon + 10.0;
+                // Meta kanan: waktu, badge, chevron, trash.
+                let trash_cx = list_x + list_w - 23.0;
+                let chev_cx = trash_cx - 26.0;
+                let mut meta_right = chev_cx - 12.0;
+                if items.len() > 1 {
+                    let bw = (self.measure_text(&items.len().to_string(), 11.0, true) + 14.0).max(20.0);
+                    self.rrect(meta_right - bw, cy + 13.0, bw, 20.0, 10.0,
+                               color(1.0, 1.0, 1.0, a * 0.14));
+                    self.text(&items.len().to_string(), meta_right - bw, cy + 17.0, bw,
+                              11.0, true, color(1.0, 1.0, 1.0, a),
+                              DWRITE_TEXT_ALIGNMENT_CENTER);
+                    meta_right -= bw + 7.0;
+                }
+                let when = fmt_notif_time(latest.created);
+                let when_w = self.measure_text(&when, 11.0, false) + 4.0;
+                self.text(&when, meta_right - when_w, cy + 16.0, when_w, 11.0, false,
+                          color(0.56, 0.56, 0.58, a), DWRITE_TEXT_ALIGNMENT_TRAILING);
+                // Chevron bawah / atas saat terbuka.
+                let grey = color(0.56, 0.56, 0.58, a);
+                if open {
+                    self.line(chev_cx - 4.0, cy + 25.0, chev_cx, cy + 20.0, 2.0, grey);
+                    self.line(chev_cx, cy + 20.0, chev_cx + 4.0, cy + 25.0, 2.0, grey);
+                } else {
+                    self.line(chev_cx - 4.0, cy + 20.0, chev_cx, cy + 25.0, 2.0, grey);
+                    self.line(chev_cx, cy + 25.0, chev_cx + 4.0, cy + 20.0, 2.0, grey);
+                }
+                // Ikon trash per grup (sama preview, bukan x).
+                let tc = color(0.56, 0.56, 0.58, a);
+                self.line(trash_cx - 7.0, cy + 18.0, trash_cx + 7.0, cy + 18.0, 1.9, tc);
+                self.line(trash_cx - 3.0, cy + 18.0, trash_cx - 3.0, cy + 15.0, 1.9, tc);
+                self.line(trash_cx + 3.0, cy + 18.0, trash_cx + 3.0, cy + 15.0, 1.9, tc);
+                self.line(trash_cx - 3.0, cy + 15.0, trash_cx + 3.0, cy + 15.0, 1.9, tc);
+                self.line(trash_cx - 5.5, cy + 18.0, trash_cx - 4.5, cy + 30.0, 1.9, tc);
+                self.line(trash_cx + 5.5, cy + 18.0, trash_cx + 4.5, cy + 30.0, 1.9, tc);
+                self.line(trash_cx - 4.5, cy + 30.0, trash_cx + 4.5, cy + 30.0, 1.9, tc);
+                let main_w = (meta_right - when_w - 8.0 - text_x).max(60.0);
+                self.text(app, text_x, cy + 7.0, main_w,
+                          if full { 15.5 } else { 13.5 }, true,
+                          color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                if !open {
+                    let snippet = [latest.title.clone(), latest.body.clone()]
+                        .into_iter().filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>().join(": ");
+                    self.text(if snippet.is_empty() { "New notification" } else { &snippet },
+                              text_x, cy + 26.0, main_w + when_w,
+                              if full { 13.5 } else { 12.0 }, false,
+                              color(0.65, 0.65, 0.67, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else {
+                    let item_x = list_x + 54.0;
+                    let text_w = (list_w - 54.0 - 72.0).max(80.0);
+                    let mut iy = cy + 46.0;
+                    for n in items {
+                        self.line(item_x, iy, list_x + list_w - 12.0, iy, 1.0,
+                                  color(1.0, 1.0, 1.0, a * 0.07));
+                        let title = if n.title.is_empty() { app.as_str() } else { &n.title };
+                        let th = self.text_wrap(title, item_x, iy + 7.0, text_w,
+                            if full { 14.5 } else { 12.5 }, true,
+                            color(1.0, 1.0, 1.0, a));
+                        let mut used = 7.0 + th;
+                        if !n.body.is_empty() {
+                            let bh = self.text_wrap(&n.body, item_x, iy + used + 1.0, text_w,
+                                if full { 13.5 } else { 12.0 }, false,
+                                color(0.78, 0.78, 0.80, a));
+                            used += 1.0 + bh;
+                        }
+                        self.text(&fmt_notif_time(n.created),
+                                  list_x + list_w - 76.0, iy + 7.0, 64.0, 11.0, false,
+                                  color(0.56, 0.56, 0.58, a),
+                                  DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        iy += used + 7.0;
+                    }
+                }
+            }
+            cy += card_h + 8.0;
+        }
+        // Fade bawah seperti mask preview bila masih bisa scroll.
+        if scroll < max_scroll - 1.0 {
+            for i in 0..5 {
+                let fy = list_bottom - 20.0 + i as f32 * 4.0;
+                unsafe {
+                    self.rt.FillRectangle(
+                        &rect(list_x - 2.0, fy, list_w + 4.0, 4.0),
+                        &self.brush(color(0.0, 0.0, 0.0, a * 0.16 * (i as f32 + 1.0))));
+                }
+            }
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+    }
+
     fn draw_page(&mut self, x: f32, w: f32, a: f32) {
         let slide = (1.0 - self.page_t) * 26.0;
         let aa = a * self.page_t;
@@ -1434,86 +1691,14 @@ impl State {
                     }
                 }
             }
-            _ => {
-                /* History per app ala Samsung: grup ikon+nama+badge+
-                   snippet+waktu, klik grup = detail isi, x per grup,
-                   Clear all, Undo 8 detik di atas dock. */
-                let rows_y = 68.0f32;
-                let row_h = 32.0f32;
-                let max_rows = if self.undo.is_some() { 3 } else { 4 };
-                if let Some(app) = self.notif_open_app.clone() {
-                    let items: Vec<Notif> = self.history.iter()
-                        .filter(|n| n.app == app).cloned().collect();
-                    if items.is_empty() {
-                        self.notif_open_app = None;
-                    } else {
-                        self.text("‹", x + 34.0, 40.0, 24.0, 20.0, true,
-                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                        self.text(&truncate(&app, 24), x + 62.0, 43.0, w - 190.0, 15.0, true,
-                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
-                        self.rrect(x + w - 104.0, 40.0, 70.0, 24.0, 12.0,
-                                   color(0.16, 0.16, 0.18, aa));
-                        self.text("Clear", x + w - 104.0, 45.0, 70.0, 12.0, true,
-                                  page_color(4, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                        for (i, n) in items.iter().take(max_rows).enumerate() {
-                            let ty = rows_y + i as f32 * row_h;
-                            let n = n.clone();
-                            self.draw_notif_icon(&n, x + 40.0 + slide, ty + 2.0, 26.0, aa);
-                            self.text(&truncate(&n.title, 40), x + 76.0 + slide, ty, w - 170.0, 14.5, true,
-                                      color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
-                            self.text(&truncate(&n.body, 48), x + 76.0 + slide, ty + 17.0, w - 170.0, 12.5, false,
-                                      color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
-                            self.text(&fmt_notif_time(n.created), x + w - 88.0, ty + 2.0, 54.0, 12.0, false,
-                                      color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_TRAILING);
-                        }
-                    }
-                } else if self.history.is_empty() {
-                    self.text("No notifications", x + slide, 74.0, w, 24.0, true,
-                              color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                    self.text("Windows notifications will appear here",
-                              x + slide, 110.0, w, 13.0, false,
-                              color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                } else {
-                    self.rrect(x + w - 104.0, 40.0, 70.0, 24.0, 12.0,
-                               color(0.16, 0.16, 0.18, aa));
-                    self.text("Clear all", x + w - 104.0, 45.0, 70.0, 12.0, true,
-                              page_color(4, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                    for (i, (app, count, latest)) in
-                        self.notif_groups().into_iter().take(max_rows).enumerate()
-                    {
-                        let ty = rows_y + i as f32 * row_h;
-                        self.draw_notif_icon(&latest, x + 40.0 + slide, ty + 2.0, 26.0, aa);
-                        self.text(&truncate(&app, 26), x + 76.0 + slide, ty, w - 250.0, 14.5, true,
-                                  color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
-                        if count > 1 {
-                            self.rrect(x + w - 158.0, ty + 1.0, 28.0, 16.0, 8.0,
-                                       page_color(4, aa));
-                            self.text(&count.to_string(), x + w - 158.0, ty + 3.0, 28.0, 11.0, true,
-                                      color(1.0, 1.0, 1.0, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                        }
-                        let snippet = if latest.title.is_empty() {
-                            latest.body.clone()
-                        } else if latest.body.is_empty() {
-                            latest.title.clone()
-                        } else {
-                            format!("{} · {}", latest.title, latest.body)
-                        };
-                        self.text(&truncate(&snippet, 44), x + 76.0 + slide, ty + 17.0, w - 210.0, 12.5, false,
-                                  color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_LEADING);
-                        self.text(&fmt_notif_time(latest.created), x + w - 124.0, ty + 2.0, 52.0, 12.0, false,
-                                  color(0.62, 0.62, 0.66, aa), DWRITE_TEXT_ALIGNMENT_TRAILING);
-                        self.text("×", x + w - 62.0, ty + 1.0, 28.0, 16.0, false,
-                                  color(0.75, 0.75, 0.78, aa), DWRITE_TEXT_ALIGNMENT_CENTER);
-                    }
-                }
-            }
+            _ => self.draw_notifications(x, w, aa, slide),
         }
     }
 
     fn draw(&mut self, hwnd: HWND) {
         let (w, h) = (self.w, self.h);
         let x = (WIN_W as f32 - w) / 2.0;
-        let open = ((h - IDLE_H) / (OPEN_H - IDLE_H)).clamp(0.0, 1.0);
+        let open = ((h - IDLE_H) / (self.open_size().1 - IDLE_H)).clamp(0.0, 1.0);
         unsafe {
             let rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
             let _ = self.rt.BindDC(self.mem_dc, &rc);
@@ -1603,25 +1788,55 @@ impl State {
                 let (pct, charging) = battery();
                 let batt = pct.map(|p| format!("{}{}%  ", if charging { "⚡" } else { "" }, p))
                     .unwrap_or_default();
+                if self.page == 4 {
+                    // Judul kuning sama preview.
+                    self.text("Notifications", x + 46.0, 13.0, 160.0, 18.0, true,
+                              color(1.0, 0.84, 0.04, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
                 self.text(&format!("{}{}  {}", batt, full_date(), clock),
                           x + 44.0, 14.0, w - 88.0, 14.5, true,
                           color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
                 if self.media.playing {
-                    self.eq(x + w - 58.0, 24.0, t, a);
+                    self.eq(x + w - if self.page == 4 { 86.0 } else { 58.0 }, 24.0, t, a);
+                }
+                if self.page == 4 {
+                    // Tombol expand/collapse kanan atas (28px, preview).
+                    let (bx, by) = (x + w - 26.0, 25.0);
+                    if self.notif_full {
+                        self.circle(bx, by, 14.0, page_color(4, a), true);
+                    } else {
+                        self.circle(bx, by, 14.0, color(1.0, 1.0, 1.0, a * 0.08), true);
+                        self.circle(bx, by, 14.0, color(1.0, 1.0, 1.0, a * 0.16), false);
+                    }
+                    let ec = if self.notif_full { color(1.0, 1.0, 1.0, a) }
+                             else { color(0.82, 0.82, 0.84, a) };
+                    // Panah expand dua sudut / collapse saat full.
+                    let d = if self.notif_full { -1.0 } else { 1.0 };
+                    for (sx, sy) in [(1.0f32, -1.0f32), (-1.0, 1.0)] {
+                        let (px2, py2) = (bx + sx * 5.0 * d, by + sy * 5.0 * d);
+                        self.line(px2 - sx * 4.0, py2, px2, py2, 2.0, ec);
+                        self.line(px2, py2, px2, py2 - sy * 4.0, 2.0, ec);
+                        self.line(bx + sx * 1.5, by + sy * 1.5, px2, py2, 2.0, ec);
+                    }
                 }
                 self.draw_page(x, w, a);
                 // Toast Undo clear, melayang di atas dock.
                 if self.page == 4 {
                     if let Some(u) = &self.undo {
-                        let uy = h - 94.0;
-                        self.rrect(x + 40.0, uy, w - 80.0, 36.0, 18.0,
-                                   color(0.16, 0.16, 0.18, a));
-                        self.text(&truncate(&u.label, 34), x + 58.0, uy + 10.0, w - 220.0, 13.0, false,
-                                  color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-                        self.text("Undo", x + w - 150.0, uy + 10.0, 56.0, 13.5, true,
-                                  page_color(4, a), DWRITE_TEXT_ALIGNMENT_CENTER);
-                        self.text("×", x + w - 88.0, uy + 8.0, 28.0, 16.0, false,
-                                  color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        let uy = h - 104.0;
+                        let label_w = self.measure_text(&u.label, 13.0, true).min(w - 220.0);
+                        let tw2 = label_w + 128.0;
+                        let tx = x + (w - tw2) / 2.0;
+                        self.rrect(tx, uy, tw2, 38.0, 19.0,
+                                   color(0.14, 0.14, 0.16, a * 0.97));
+                        self.text(&u.label, tx + 16.0, uy + 11.0, label_w, 13.0, true,
+                                  color(0.95, 0.95, 0.96, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.rrect(tx + tw2 - 102.0, uy + 6.0, 58.0, 26.0, 13.0,
+                                   color(1.0, 0.84, 0.04, a * 0.18));
+                        self.text("Undo", tx + tw2 - 102.0, uy + 11.0, 58.0, 13.0, true,
+                                  color(1.0, 0.84, 0.04, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        self.text("×", tx + tw2 - 38.0, uy + 9.0, 26.0, 16.0, false,
+                                  color(0.65, 0.65, 0.68, a), DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
                 // Dock: ikon + label, aktif beda warna per halaman.
@@ -1712,7 +1927,7 @@ impl State {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
                 let (px, py, pw, ph) = self.pill_rect(hwnd);
-                let open_w = if self.page == 0 && self.lyrics_on { LYRICS_W } else { OPEN_W };
+                let (open_w, open_h) = self.open_size();
                 let in_rect = |hw: f32, hh: f32| {
                     let hx = px + (pw - hw) / 2.0;
                     (pt.x as f32) >= hx && (pt.x as f32) <= hx + hw
@@ -1736,10 +1951,12 @@ impl State {
                        masih di area panel lama; lepas begitu kursor
                        masuk panel baru (hover normal) atau keluar
                        dari area lama (collapse seperti biasa). */
-                    let inside_target = in_rect(open_w, OPEN_H);
+                    let inside_target = in_rect(open_w, open_h);
                     if self.hover_hold_w > 0.0
-                        && (inside_target || !in_rect(self.hover_hold_w, OPEN_H)) {
+                        && (inside_target
+                            || !in_rect(self.hover_hold_w, self.hover_hold_h.max(OPEN_H))) {
                         self.hover_hold_w = 0.0;
+                        self.hover_hold_h = 0.0;
                     }
                     self.expanded = inside_target || self.hover_hold_w > 0.0
                         || self.pinned || self.drag != Drag::None;
@@ -1748,6 +1965,8 @@ impl State {
                     }
                 } else {
                     self.hover_hold_w = 0.0;
+                    self.hover_hold_h = 0.0;
+                    self.notif_full = false;
                     if !inside_idle {
                         self.hover_latch = false;
                     }
@@ -1854,7 +2073,7 @@ impl State {
             let (px, py, pw, ph) = self.pill_rect(hwnd);
             let hovering = unsafe { GetCursorPos(&mut pt) }.is_ok() && {
                 let ux = px + 40.0;
-                let uy = py + ph - 94.0;
+                let uy = py + ph - 104.0;
                 (pt.x as f32) >= ux && (pt.x as f32) <= ux + pw - 80.0
                     && (pt.y as f32) >= uy && (pt.y as f32) <= uy + 36.0
             };
@@ -1893,10 +2112,10 @@ impl State {
                 }
             }
         }
-        let open_w = if self.page == 0 && self.lyrics_on { LYRICS_W } else { OPEN_W };
+        let (open_w, open_h) = self.open_size();
         // Idle melebar otomatis mengikuti baris lirik aktif.
         let idle_w = self.idle_width();
-        let (tw, th) = if self.expanded { (open_w, OPEN_H) } else { (idle_w, IDLE_H) };
+        let (tw, th) = if self.expanded { (open_w, open_h) } else { (idle_w, IDLE_H) };
         /* Pill lirik idle: spring lebar lebih lambat (settle
            ±0,85 dtk, bukan ±0,55) supaya ganti baris terasa smooth,
            bukan menyentak. Expand/collapse panel tetap cepat. */
@@ -1922,6 +2141,14 @@ impl State {
         if (tw - self.w).abs() < 0.4 && self.vw.abs() < 4.0 { self.w = tw; self.vw = 0.0; }
         if (th - self.h).abs() < 0.4 && self.vh.abs() < 4.0 { self.h = th; self.vh = 0.0; }
         self.page_t = (self.page_t + dt / 0.34).min(1.0);
+        // Scroll Notifications smooth menuju target (wheel/drag).
+        let scroll_diff = self.notif_scroll_target - self.notif_scroll;
+        if scroll_diff.abs() > 0.05 {
+            self.notif_scroll += scroll_diff * (dt * 14.0).min(1.0);
+            if (self.notif_scroll_target - self.notif_scroll).abs() < 0.1 {
+                self.notif_scroll = self.notif_scroll_target;
+            }
+        }
         let sec = unsafe { GetLocalTime().wSecond };
         if sec != self.second {
             unsafe {
@@ -1934,7 +2161,8 @@ impl State {
                 }
             }
         }
-        let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0;
+        let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0
+            || (self.notif_scroll_target - self.notif_scroll).abs() > 0.05;
         if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.undo.is_some() {
             self.second = sec;
             self.draw(hwnd);
@@ -1961,6 +2189,7 @@ impl State {
             if page < PAGES.len() && page != self.page {
                 self.page = page;
                 self.page_t = 0.0;
+                self.notif_full = false;
             }
             return true;
         }
@@ -2006,12 +2235,12 @@ impl State {
                 }
                 if (cy - g.seek.1).abs() <= 12.0 && cx >= g.seek.0 - 6.0 && cx <= g.seek.0 + g.seek.2 + 6.0 {
                     self.drag = Drag::Seek;
-                    self.drag_to(cx);
+                    self.drag_to(cx, cy);
                     return true;
                 }
                 if (cy - g.vol.1).abs() <= 14.0 && cx >= g.vol.0 - 6.0 && cx <= g.vol.0 + g.vol.2 + 6.0 {
                     self.drag = Drag::Volume;
-                    self.drag_to(cx);
+                    self.drag_to(cx, cy);
                     return true;
                 }
                 false
@@ -2063,60 +2292,61 @@ impl State {
                 false
             }
             _ => {
-                // Undo toast di atas dock.
-                if self.undo.is_some() {
-                    let uy = self.h - 94.0;
-                    if cy >= uy && cy <= uy + 36.0 {
-                        if cx >= x + self.w - 150.0 && cx <= x + self.w - 94.0 {
-                            self.undo_clear();
-                            return true;
-                        }
-                        if cx >= x + self.w - 88.0 && cx <= x + self.w - 60.0 {
-                            self.undo = None;
-                            return true;
-                        }
+                // Expand/collapse 840x520 kanan atas.
+                if (cx - (x + self.w - 26.0)).hypot(cy - 25.0) <= 16.0 {
+                    self.notif_full = !self.notif_full;
+                    if !self.notif_full {
+                        // Panel menyusut menjauhi kursor: tahan terbuka.
+                        self.hover_hold_w = NOTIF_FULL_W;
+                        self.hover_hold_h = NOTIF_FULL_H;
                     }
-                }
-                if let Some(app) = self.notif_open_app.clone() {
-                    if cy >= 38.0 && cy <= 66.0 {
-                        if cx >= x + 30.0 && cx <= x + 62.0 {
-                            self.notif_open_app = None;
-                            return true;
-                        }
-                        if cx >= x + self.w - 104.0 && cx <= x + self.w - 34.0 {
-                            self.clear_notifs(Some(&app));
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                if cy >= 38.0 && cy <= 66.0
-                    && cx >= x + self.w - 104.0 && cx <= x + self.w - 34.0
-                    && !self.history.is_empty()
-                {
-                    self.clear_notifs(None);
+                    self.notif_scroll_target =
+                        self.notif_scroll_target.min(self.notif_max_scroll());
                     return true;
                 }
-                let max_rows = if self.undo.is_some() { 3 } else { 4 };
-                for (i, (app, _, _)) in
-                    self.notif_groups().into_iter().take(max_rows).enumerate()
-                {
-                    let ty = 68.0 + i as f32 * 32.0;
-                    if cy >= ty && cy < ty + 32.0 && cx >= x + 34.0 && cx <= x + self.w - 34.0 {
-                        if cx >= x + self.w - 62.0 {
-                            self.clear_notifs(Some(&app));
-                        } else {
-                            self.notif_open_app = Some(app);
+                // Undo toast melayang di atas dock (tengah).
+                if let Some(u) = &self.undo {
+                    let uy = self.h - 104.0;
+                    let label_w = self.measure_text(&u.label, 13.0, true).min(self.w - 220.0);
+                    let tw2 = label_w + 128.0;
+                    let tx = x + (self.w - tw2) / 2.0;
+                    if cy >= uy && cy <= uy + 38.0 && cx >= tx && cx <= tx + tw2 {
+                        if cx >= tx + tw2 - 102.0 && cx <= tx + tw2 - 44.0 {
+                            self.undo_clear();
+                        } else if cx >= tx + tw2 - 40.0 {
+                            self.undo = None;
                         }
                         return true;
                     }
+                }
+                let pad = if self.notif_full { 34.0 } else { 26.0 };
+                let list_x = x + pad;
+                let list_w = self.w - pad * 2.0;
+                // Clear all.
+                if !self.history.is_empty() && cy >= 54.0 && cy <= 81.0 {
+                    let clear_w = self.measure_text("Clear all", 11.5, true) + 22.0;
+                    if cx >= list_x + list_w - clear_w && cx <= list_x + list_w {
+                        self.clear_notifs(None);
+                        self.notif_scroll_target = 0.0;
+                        return true;
+                    }
+                }
+                // Daftar: klik ditunda sampai mouse-up supaya drag
+                // scroll tidak ikut membuka/menutup grup.
+                if cy >= 88.0 && cy <= self.h - 72.0
+                    && cx >= list_x && cx <= list_x + list_w
+                    && !self.history.is_empty()
+                {
+                    self.drag = Drag::NotifScroll;
+                    self.notif_drag = Some((cx, cy, self.notif_scroll_target, 0.0, false));
+                    return true;
                 }
                 false
             }
         }
     }
 
-    fn drag_to(&mut self, cx: f32) {
+    fn drag_to(&mut self, cx: f32, cy: f32) {
         let g = self.music_geom();
         match self.drag {
             Drag::Seek => {
@@ -2132,6 +2362,19 @@ impl State {
                 self.volume = ((cx - g.vol.0) / g.vol.2).clamp(0.0, 1.0);
                 volume_set(self.volume);
             }
+            Drag::NotifScroll => {
+                if let Some((sx, sy, start_scroll, _, moved)) = &mut self.notif_drag {
+                    if (cx - *sx).abs() + (cy - *sy).abs() > 5.0 {
+                        *moved = true;
+                    }
+                    if *moved {
+                        let max = self.notif_max_scroll();
+                        self.notif_scroll_target =
+                            (*start_scroll + (*sy - cy)).clamp(0.0, max);
+                        self.notif_scroll = self.notif_scroll_target;
+                    }
+                }
+            }
             Drag::None => {}
         }
     }
@@ -2140,7 +2383,41 @@ impl State {
         if self.drag == Drag::Seek && self.media.duration > 0.0 {
             media_seek(self.media.position);
         }
+        if self.drag == Drag::NotifScroll {
+            if let Some((cx, cy, _, _, moved)) = self.notif_drag.take() {
+                if !moved {
+                    self.notif_click_at(cx, cy);
+                }
+            }
+        }
         self.drag = Drag::None;
+    }
+    /* Klik kartu Notifications: trash = clear grup, selain itu
+       buka/tutup grup inline (banyak grup bisa terbuka). */
+    fn notif_click_at(&mut self, cx: f32, cy: f32) {
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        let pad = if self.notif_full { 34.0 } else { 26.0 };
+        let list_x = x + pad;
+        let list_w = self.w - pad * 2.0;
+        let mut card_y = 88.0 - self.notif_scroll;
+        for (app, items) in self.notif_groups_full() {
+            let card_h = self.notif_card_h(&app, &items, list_w);
+            if cy >= card_y && cy < card_y + 46.0
+                && cx >= list_x && cx <= list_x + list_w
+            {
+                if cx >= list_x + list_w - 40.0 {
+                    self.clear_notifs(Some(&app));
+                    self.notif_scroll_target =
+                        self.notif_scroll_target.min(self.notif_max_scroll());
+                } else if self.notif_open.contains(&app) {
+                    self.notif_open.remove(&app);
+                } else {
+                    self.notif_open.insert(app);
+                }
+                return;
+            }
+            card_y += card_h + 8.0;
+        }
     }
 }
 
@@ -2250,10 +2527,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             let cx = (lp.0 & 0xFFFF) as i16 as f32;
+            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     if st.drag != Drag::None {
-                        st.drag_to(cx);
+                        st.drag_to(cx, cy);
+                        st.draw(hwnd);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // Scroll daftar Notifications (wheel + two-finger).
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    if st.expanded && st.page == 4 {
+                        let max = st.notif_max_scroll();
+                        st.notif_scroll_target =
+                            (st.notif_scroll_target - delta / 120.0 * 56.0)
+                                .clamp(0.0, max);
                         st.draw(hwnd);
                     }
                 }
@@ -2590,7 +2884,12 @@ fn run() -> std::result::Result<(), String> {
                 seen_notif: std::collections::HashSet::new(),
                 toast: None,
                 history: load_history(),
-                notif_open_app: None,
+                notif_open: std::collections::HashSet::new(),
+                notif_scroll: 0.0,
+                notif_scroll_target: 0.0,
+                notif_full: false,
+                notif_drag: None,
+                hover_hold_h: 0.0,
                 undo: None,
                 icon_bmps: std::collections::HashMap::new(),
                 lyrics_on: false,
