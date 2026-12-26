@@ -17,3 +17,15 @@ Tahap 1 (shell harian):
 - Panel menampilkan frame time + working set untuk perbandingan RAM
 
 Versi WebView2 tetap fallback sampai native setara.
+
+## Full 17 halaman (2026-12-26)
+
+Sesuai preview WebView2: Music (album art + lirik toggle-only),
+Pomodoro, Water, Shelf drag-drop, TodoList + kalender, Ask AI
+(pill/chat, provider + API key lokal, lampiran), Widgets, Prayer,
+Clipboard, OCR, Timer, Calendar ICS, Notes, Translate, Today,
+Notifications history per app + Undo, Settings dedicated 816x728
+(18 menu). Dock scroll + All-pages grid, expand 680x364
+(Notifications 840x520). Data lokal `%APPDATA%\NotchNative\`,
+backup harian ke Documents (tanpa API key). Extras/reminder
+default off.

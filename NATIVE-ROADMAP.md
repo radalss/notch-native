@@ -36,31 +36,37 @@ expand maks 680×364, Notifications 840×520, Settings 816×728).
   per app dibuka inline (banyak sekaligus), "History by app" +
   hitungan, trash per grup, daftar scroll wheel/drag + fade
   bawah, expand 840x520, judul kuning, Undo toast tengah
-- HUD volume/brightness/Caps, toast baterai/device
+- [x] HUD volume/Caps (toggle, default off), toast timer/pomo/
+  water/prayer; brightness/battery/device toast belum native
 
 ## Tahap 3 — halaman sisanya (target: semua seperti preview
 ## notch-preview__5.html, 17 halaman)
-Sudah native: Music, Pomodoro, Water, TodoList, Notifications.
-Belum: Widgets, Prayer, Shelf, Ask AI, Clipboard, OCR, Timer,
-Calendar, Notes, Translate, Today, Settings.
-- Dock scroll + label hover + All-pages grid (17 tile), swipe
-  dua jari antar halaman
+Sudah native: semua 17 halaman (2026-12-26, build full sesuai
+preview notch-preview__5.html atas ACC Aru "build semuanya").
+- [x] Dock scroll + label hover + All-pages grid (17 tile),
+  Settings pinned kanan; swipe dua jari = wheel horizontal dock
 - [x] Expand 680x364 halaman yang sudah native (Music,
   Pomodoro, Water, TodoList; Notifications 840x520), tombol
   expand kanan atas semua halaman, klik lagi/Esc collapse
   panel tetap terbuka (mockup ACC 2026-12-26)
-- Widgets (cuaca Open-Meteo, minggu ini), Prayer (Aladhan, arc),
-  Today (ringkasan notif + minggu ini), Timer, Calendar ICS
-- Shelf drag-drop file + drag-out, Clipboard history, Notes,
-  Translate, OCR
-- Ask AI (provider + API key lokal, lampiran)
+- [x] Widgets (cuaca Open-Meteo, minggu ini, kartu alternatif),
+  Prayer (Aladhan Kemenag, arc realtime), Today, Timer, Calendar
+  ICS URL + file
+- [x] Shelf drag-drop file (klik buka; drag-out belum), Clipboard
+  history pin/search (capture default off), Notes lokal, Translate
+  (AI key / MyMemory), OCR paste/drop gambar via AI vision
+- [x] Ask AI pill 720x78 -> chat 680x364, provider Gemini/OpenAI/
+  Claude/Ollama, API key lokal, lampiran gambar/teks
 
 ## Tahap 4 — Settings + sistem
-- Settings window dedicated 816×728, sidebar ikon warna, semua menu
-- Backup harian lokal + restore, autostart, tray menu penuh
-- Click-through / layer mode, monitor pilihan, hide fullscreen
-- Minimal/cat-only/almost-hidden, kustomisasi kucing
-- Installer + GitHub Release native, migrasi data dari WebView2
+- [x] Settings window dedicated 816x728, sidebar 18 menu ikon
+  warna, toggle/cycle/action jalan, pill tetap aktif
+- [x] Backup harian lokal (Documents, keep 7, tanpa API key) +
+  restore, autostart registry, tray menu penuh
+- [x] Click-through idle, minimal cat-only; monitor pilihan,
+  hide fullscreen, kustomisasi kucing belum
+- GitHub Release native per versi; installer + migrasi data
+  WebView2 belum
 
 ## Tahap 5 — pensiun WebView2
 - Paritas dicek per halaman vs versi WebView2 di PC Aru

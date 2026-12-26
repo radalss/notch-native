@@ -1,0 +1,3640 @@
+//! Halaman sisanya + dock scroll/All + Settings dedicated,
+//! disamakan dengan preview notch-preview__5.html (17 halaman).
+//! Semua data lokal di %APPDATA%\NotchNative\data.txt; API key
+//! hanya di file itu, tidak pernah masuk backup/log.
+
+use super::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+pub struct Full {
+    pub all_open: bool,
+    pub dock_scroll: f32,
+    pub mouse: (f32, f32),
+    pub focus: &'static str,
+    pub page_scroll: f32,
+    pub needs_draw: bool,
+    pub drag_start: (f32, f32, f32, bool),
+    // Shelf / Clipboard / Notes
+    pub shelf: Vec<String>,
+    pub clip: Vec<(bool, String)>,
+    pub clip_search: String,
+    pub last_clip: String,
+    pub notes: Vec<String>,
+    pub note_idx: usize,
+    // Timer
+    pub timer_total: f32,
+    pub timer_left: f32,
+    pub timer_running: bool,
+    pub timer_custom: String,
+    // Calendar
+    pub cal_url: String,
+    pub cal_events: Vec<(i64, String)>,
+    pub cal_status: String,
+    pub cal_rx: Receiver<std::result::Result<Vec<(i64, String)>, String>>,
+    pub cal_tx: Sender<std::result::Result<Vec<(i64, String)>, String>>,
+    // Weather / Prayer
+    pub weather: Option<(f32, f32, f32, i32)>,
+    pub weather_state: &'static str,
+    pub weather_rx: Receiver<Option<(f32, f32, f32, i32)>>,
+    pub weather_tx: Sender<Option<(f32, f32, f32, i32)>>,
+    pub weather_at: u64,
+    pub prayer: Vec<(String, String)>,
+    pub prayer_rx: Receiver<Vec<(String, String)>>,
+    pub prayer_tx: Sender<Vec<(String, String)>>,
+    pub prayer_at: u64,
+    // Ask AI / Translate / OCR
+    pub ai_provider: usize,
+    pub ai_model: String,
+    pub ai_key: String,
+    pub ai_input: String,
+    pub ai_msgs: Vec<(bool, String)>,
+    pub ai_busy: bool,
+    pub ai_chat: bool,
+    pub ai_rx: Receiver<std::result::Result<String, String>>,
+    pub ai_tx: Sender<std::result::Result<String, String>>,
+    pub tr_from: usize,
+    pub tr_to: usize,
+    pub tr_in: String,
+    pub tr_out: String,
+    pub tr_busy: bool,
+    pub tr_rx: Receiver<std::result::Result<String, String>>,
+    pub tr_tx: Sender<std::result::Result<String, String>>,
+    pub ocr_text: String,
+    pub ocr_status: String,
+    // Todo input
+    pub todo_input: String,
+    // Settings: toggle bool + nilai string, default extras off
+    pub set: HashMap<String, bool>,
+    pub val: HashMap<String, String>,
+    pub settings_menu: usize,
+    pub settings_hwnd: isize,
+    pub settings_scroll: f32,
+    pub settings_drag: Option<(i32, i32, i32, i32)>,
+    // Toast generik (cat reminder) + HUD
+    pub toast_msg: Option<(String, String, u64)>,
+    pub hud: Option<(String, f32, u64)>,
+    pub last_vol: f32,
+    pub caps: bool,
+    pub clip_poll_at: u64,
+    pub backup_done_day: String,
+    pub ocr_pending: bool,
+    pub reminder_at: u64,
+    pub prev_pomo_focus: bool,
+    pub shortcut_down: bool,
+}
+
+pub const PROVIDERS: [&str; 4] = ["Gemini", "OpenAI", "Claude", "Ollama"];
+pub const DEFAULT_MODELS: [&str; 4] = [
+    "gemini-2.0-flash",
+    "gpt-4o-mini",
+    "claude-3-5-haiku-latest",
+    "llama3.2",
+];
+pub const LANGS: [(&str, &str); 8] = [
+    ("id", "Indonesian"), ("en", "English"), ("ar", "Arabic"),
+    ("ja", "Japanese"), ("ko", "Korean"), ("zh", "Chinese"),
+    ("es", "Spanish"), ("fr", "French"),
+];
+
+fn data_path() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&base).join("NotchNative").join("data.txt")
+}
+
+impl Full {
+    pub fn load() -> Full {
+        let (cal_tx, cal_rx) = channel();
+        let (weather_tx, weather_rx) = channel();
+        let (prayer_tx, prayer_rx) = channel();
+        let (ai_tx, ai_rx) = channel();
+        let (tr_tx, tr_rx) = channel();
+        let mut f = Full {
+            all_open: false, dock_scroll: 0.0, mouse: (-1.0, -1.0),
+            focus: "", page_scroll: 0.0, needs_draw: false,
+            drag_start: (0.0, 0.0, 0.0, false),
+            shelf: Vec::new(), clip: Vec::new(), clip_search: String::new(),
+            last_clip: String::new(),
+            notes: vec![String::new()], note_idx: 0,
+            timer_total: 300.0, timer_left: 300.0, timer_running: false,
+            timer_custom: String::new(),
+            cal_url: String::new(), cal_events: Vec::new(),
+            cal_status: "No Google sign-in: paste your calendar's secret iCal address, or import an .ics file. Stored only on this PC.".into(),
+            cal_rx, cal_tx,
+            weather: None, weather_state: "Loading…",
+            weather_rx, weather_tx, weather_at: 0,
+            prayer: Vec::new(), prayer_rx, prayer_tx, prayer_at: 0,
+            ai_provider: 0, ai_model: DEFAULT_MODELS[0].into(),
+            ai_key: String::new(), ai_input: String::new(),
+            ai_msgs: Vec::new(), ai_busy: false, ai_chat: false,
+            ai_rx, ai_tx,
+            tr_from: 0, tr_to: 1, tr_in: String::new(), tr_out: String::new(),
+            tr_busy: false, tr_rx, tr_tx,
+            ocr_text: String::new(),
+            ocr_status: "Paste an image (Ctrl+V) or drop it here. Text is read on this PC / with your AI key.".into(),
+            todo_input: String::new(),
+            set: HashMap::new(), val: HashMap::new(),
+            settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
+            settings_drag: None,
+            toast_msg: None, hud: None, last_vol: -1.0, caps: false,
+            clip_poll_at: 0, backup_done_day: String::new(),
+            ocr_pending: false, reminder_at: 0, prev_pomo_focus: true,
+            shortcut_down: false,
+        };
+        // Default fresh install: extras/reminder off (aturan Aru).
+        for (k, v) in [
+            ("mascot", true), ("hideFullscreen", true), ("todayPage", true),
+            ("dailyBackup", true), ("pageIcons", true),
+            ("equalizer", true), ("showLyrics", true),
+        ] {
+            f.set.insert(k.into(), v);
+        }
+        for (k, v) in [
+            ("waterGoal", "1500"), ("pomoFocus", "25"), ("pomoBreak", "5"),
+            ("widgetLeft", "weather"), ("widgetRight", "week"),
+            ("tempUnit", "c"), ("prayerCity", "Pringsewu"),
+            ("countdownLabel", "Ramadan"), ("countdownDate", "2026-02-18"),
+            ("displayMode", "standard"), ("appearance", "classic"),
+            ("notchSize", "auto"), ("ringMode", "auto"),
+        ] {
+            f.val.insert(k.into(), v.into());
+        }
+        if let Ok(text) = std::fs::read_to_string(data_path()) {
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let v = unesc_field(v);
+                match k {
+                    "shelf" => f.shelf.push(v),
+                    "clip" => {
+                        let (p, t) = v.split_once('|').unwrap_or(("0", &v));
+                        f.clip.push((p == "1", t.to_string()));
+                    }
+                    "note" => {
+                        if f.notes.len() == 1 && f.notes[0].is_empty() {
+                            f.notes[0] = v;
+                        } else {
+                            f.notes.push(v);
+                        }
+                    }
+                    "cal_url" => f.cal_url = v,
+                    "cal_event" => {
+                        if let Some((t, title)) = v.split_once('|') {
+                            f.cal_events.push((t.parse().unwrap_or(0), title.to_string()));
+                        }
+                    }
+                    "ai_provider" => f.ai_provider = v.parse().unwrap_or(0).min(3),
+                    "ai_model" => f.ai_model = v,
+                    "ai_key" => f.ai_key = v,
+                    "tr_from" => f.tr_from = v.parse().unwrap_or(0).min(7),
+                    "tr_to" => f.tr_to = v.parse().unwrap_or(1).min(7),
+                    "timer_total" => {
+                        f.timer_total = v.parse().unwrap_or(300.0);
+                        f.timer_left = f.timer_total;
+                    }
+                    "backup_day" => f.backup_done_day = v,
+                    _ => {
+                        if let Some(k2) = k.strip_prefix("set_") {
+                            f.set.insert(k2.into(), v == "1");
+                        } else if let Some(k2) = k.strip_prefix("val_") {
+                            f.val.insert(k2.into(), v);
+                        }
+                    }
+                }
+            }
+        }
+        f
+    }
+
+    pub fn save(&self) {
+        let path = data_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut out = String::new();
+        for p in &self.shelf {
+            out += &format!("shelf={}\n", esc_field(p));
+        }
+        for (p, t) in self.clip.iter().take(60) {
+            out += &format!("clip={}\n", esc_field(&format!("{}|{}", if *p { 1 } else { 0 }, t)));
+        }
+        for n in &self.notes {
+            out += &format!("note={}\n", esc_field(n));
+        }
+        out += &format!("cal_url={}\n", esc_field(&self.cal_url));
+        for (t, title) in &self.cal_events {
+            out += &format!("cal_event={}\n", esc_field(&format!("{t}|{title}")));
+        }
+        out += &format!("ai_provider={}\nai_model={}\nai_key={}\n",
+            self.ai_provider, esc_field(&self.ai_model), esc_field(&self.ai_key));
+        out += &format!("tr_from={}\ntr_to={}\ntimer_total={}\nbackup_day={}\n",
+            self.tr_from, self.tr_to, self.timer_total, self.backup_done_day);
+        for (k, v) in &self.set {
+            out += &format!("set_{k}={}\n", if *v { 1 } else { 0 });
+        }
+        for (k, v) in &self.val {
+            out += &format!("val_{k}={}\n", esc_field(v));
+        }
+        let _ = std::fs::write(path, out);
+    }
+
+    pub fn on(&self, key: &str) -> bool {
+        self.set.get(key).copied().unwrap_or(false)
+    }
+    pub fn value(&self, key: &str) -> String {
+        self.val.get(key).cloned().unwrap_or_default()
+    }
+}
+
+/* ---- clipboard Win32 (teks) ---- */
+pub fn clip_get() -> Option<String> {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(13) {
+            // CF_UNICODETEXT = 13
+            let ptr = GlobalLock(HGLOBAL(h.0));
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *(ptr as *const u16).add(len) != 0 && len < 200_000 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr as *const u16, len);
+                out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+            }
+        }
+        let _ = CloseClipboard();
+        out.filter(|t| !t.trim().is_empty())
+    }
+}
+
+pub fn clip_set(text: &str) {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let ptr = GlobalLock(h);
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+                let _ = GlobalUnlock(h);
+                let _ = SetClipboardData(13, Some(HANDLE(h.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/* ---- HTTPS POST (Ask AI / Translate), WinHTTP native ---- */
+pub fn https_post(host: &str, path: &str, headers: &str, body: &str) -> Option<String> {
+    use windows::Win32::Networking::WinHttp::*;
+    unsafe {
+        let session = WinHttpOpen(w!("NotchNative/0.1"),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, None, None, 0);
+        if session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(session, 8000, 8000, 8000, 30000);
+        let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        let mut out = None;
+        if !conn.is_null() {
+            let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let req = WinHttpOpenRequest(conn, w!("POST"), PCWSTR(path_w.as_ptr()),
+                None, None, std::ptr::null(), WINHTTP_FLAG_SECURE);
+            if !req.is_null() {
+                let headers_w: Vec<u16> = headers.encode_utf16().collect();
+                let sent = WinHttpSendRequest(req, Some(&headers_w),
+                    Some(body.as_ptr() as *const std::ffi::c_void),
+                    body.len() as u32, body.len() as u32, 0);
+                if sent.is_ok() && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok() {
+                    let mut bytes: Vec<u8> = Vec::new();
+                    loop {
+                        let mut avail = 0u32;
+                        if !WinHttpQueryDataAvailable(req, &mut avail).is_ok() || avail == 0 {
+                            break;
+                        }
+                        let mut buf = vec![0u8; avail as usize];
+                        let mut read = 0u32;
+                        if !WinHttpReadData(req, buf.as_mut_ptr() as *mut std::ffi::c_void,
+                            avail, &mut read).is_ok() || read == 0 {
+                            break;
+                        }
+                        buf.truncate(read as usize);
+                        bytes.extend_from_slice(&buf);
+                        if bytes.len() > 2_000_000 {
+                            break;
+                        }
+                    }
+                    if !bytes.is_empty() {
+                        out = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+                let _ = WinHttpCloseHandle(req);
+            }
+            let _ = WinHttpCloseHandle(conn);
+        }
+        let _ = WinHttpCloseHandle(session);
+        out
+    }
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            '\n' => out += "\\n",
+            '\r' => out += "\\r",
+            '\t' => out += "\\t",
+            c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn json_num(json: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\":");
+    let start = json.find(&pat)? + pat.len();
+    let rest = json[start..].trim_start();
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+pub fn today_ymd() -> (i64, i64, i64, u16, u16) {
+    let lt = unsafe { GetLocalTime() };
+    (lt.wYear as i64, lt.wMonth as i64, lt.wDay as i64, lt.wHour, lt.wMinute)
+}
+
+pub fn now_tick() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+pub fn beep() {
+    unsafe {
+        let _ = windows::Win32::System::Diagnostics::Debug::Beep(880, 180);
+    }
+}
+
+/* ================= UI helpers + dock + All pages ================= */
+
+pub const GREY: (f32, f32, f32) = (0.56, 0.56, 0.58);
+pub const CARD: (f32, f32, f32) = (0.12, 0.12, 0.13);
+
+impl State {
+    pub fn txt(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
+               c: (f32, f32, f32), a: f32) {
+        self.text(s, x, y, w, size, bold, color(c.0, c.1, c.2, a),
+                  DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    pub fn txt_c(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
+                 c: (f32, f32, f32), a: f32) {
+        self.text(s, x, y, w, size, bold, color(c.0, c.1, c.2, a),
+                  DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    pub fn txt_r(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
+                 c: (f32, f32, f32), a: f32) {
+        self.text(s, x, y, w, size, bold, color(c.0, c.1, c.2, a),
+                  DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+    pub fn card(&self, x: f32, y: f32, w: f32, h: f32, a: f32) {
+        self.rrect(x, y, w, h, 18.0, color(CARD.0, CARD.1, CARD.2, a));
+    }
+    pub fn btn(&self, label: &str, x: f32, y: f32, w: f32, h: f32,
+               bg: (f32, f32, f32), fg: (f32, f32, f32), a: f32) {
+        self.rrect(x, y, w, h, h / 2.0, color(bg.0, bg.1, bg.2, a));
+        self.txt_c(label, x, y + h / 2.0 - 8.0, w, 13.0, true, fg, a);
+    }
+    pub fn input_box(&self, value: &str, placeholder: &str, field: &str,
+                     x: f32, y: f32, w: f32, h: f32, a: f32) {
+        let focused = self.full.focus == field;
+        self.rrect(x, y, w, h, 12.0, color(0.11, 0.11, 0.12, a));
+        if focused {
+            self.rrect(x, y, w, h, 12.0, color(1.0, 1.0, 1.0, a * 0.06));
+        }
+        let shown = if value.is_empty() { placeholder } else { value };
+        let c = if value.is_empty() { GREY } else { (1.0, 1.0, 1.0) };
+        // Tampilkan ekor teks bila panjang (kursor di akhir).
+        let mut s = shown.to_string();
+        while self.measure_text(&s, 13.5, false) > w - 24.0 && s.chars().count() > 4 {
+            s = s.chars().skip(1).collect();
+        }
+        self.txt(&s, x + 12.0, y + h / 2.0 - 9.0, w - 20.0, 13.5, false, c, a);
+        if focused {
+            let cx = x + 12.0 + self.measure_text(&s, 13.5, false) + 2.0;
+            if (now_tick() / 530) % 2 == 0 {
+                self.line(cx, y + 8.0, cx, y + h - 8.0, 1.6, color(1.0, 1.0, 1.0, a));
+            }
+        }
+    }
+    pub fn focus_field(&mut self, field: &'static str) {
+        self.full.focus = field;
+        self.full.needs_draw = true;
+        unsafe {
+            let hwnd = HWND(self.main_hwnd as *mut std::ffi::c_void);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+    pub fn goto(&mut self, page: usize) {
+        if page == 16 {
+            self.open_settings();
+            return;
+        }
+        if page != self.page {
+            self.page = page;
+            self.page_t = 0.0;
+            self.notif_full = false;
+            self.page_full = false;
+            self.full.page_scroll = 0.0;
+            self.full.focus = "";
+            if page == 5 {
+                self.full.ai_chat = !self.full.ai_msgs.is_empty();
+            }
+            self.ensure_data();
+        }
+        self.full.all_open = false;
+    }
+
+    /* Dock sama preview: All kiri, panah, tengah scroll (label
+       hover di bawah ikon), Settings pinned kanan. */
+    pub fn dock_geom(&self, x: f32, w: f32, h: f32) -> (f32, f32, f32) {
+        let dock_w = 472.0f32.min(w - 16.0);
+        (x + (w - dock_w) / 2.0, h - 64.0, dock_w)
+    }
+    pub fn draw_dock(&mut self, x: f32, w: f32, h: f32, a: f32) {
+        let (dx, dy, dock_w) = self.dock_geom(x, w, h);
+        self.rrect(dx, dy, dock_w, 58.0, 29.0, color(0.11, 0.11, 0.12, a));
+        let (mx, my) = self.full.mouse;
+        let hover = |cx: f32| (mx - cx).abs() < 27.0 && my >= dy && my <= dy + 58.0;
+        // All pages (grid 3x3)
+        let all_cx = dx + 32.0;
+        let all_c = if self.full.all_open { page_color(0, a) }
+                    else if hover(all_cx) { color(1.0, 1.0, 1.0, a) }
+                    else { color(0.78, 0.78, 0.80, a) };
+        for r in 0..3 {
+            for c in 0..3 {
+                self.rrect(all_cx - 8.0 + c as f32 * 6.5,
+                           dy + 12.0 + r as f32 * 6.5, 4.5, 4.5, 1.2, all_c);
+            }
+        }
+        if hover(all_cx) || self.full.all_open {
+            self.txt_c("All", all_cx - 27.0, dy + 36.0, 54.0, 9.5, true,
+                       (all_c.r, all_c.g, all_c.b), a);
+        }
+        // Panah scroll
+        for (cx, dir) in [(dx + 66.0, -1.0f32), (dx + dock_w - 66.0, 1.0)] {
+            let c = if hover(cx) { color(1.0, 1.0, 1.0, a) }
+                    else { color(0.62, 0.62, 0.65, a) };
+            self.line(cx + dir * 3.0, dy + 22.0, cx - dir * 3.0, dy + 29.0, 2.2, c);
+            self.line(cx - dir * 3.0, dy + 29.0, cx + dir * 3.0, dy + 36.0, 2.2, c);
+        }
+        // Tengah scroll: halaman 0..15 (Settings pinned kanan)
+        let view_x = dx + 80.0;
+        let view_w = dock_w - 160.0;
+        let slot = 54.0f32;
+        let total = 16.0 * slot;
+        let max_scroll = (total - view_w).max(0.0);
+        self.full.dock_scroll = self.full.dock_scroll.clamp(0.0, max_scroll);
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(view_x, dy, view_w, 58.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        for i in 0..16usize {
+            let cx = view_x + i as f32 * slot + slot / 2.0 - self.full.dock_scroll;
+            if cx < view_x - slot || cx > view_x + view_w + slot {
+                continue;
+            }
+            let active = i == self.page && !self.full.all_open;
+            let hov = hover(cx) && mx >= view_x && mx <= view_x + view_w;
+            let c = if active { page_color(i, a) }
+                    else if hov { color(1.0, 1.0, 1.0, a) }
+                    else { color(0.78, 0.78, 0.80, a) };
+            let iy = if hov { dy + 16.0 } else { dy + 20.0 };
+            self.dock_icon(i, cx, iy, c);
+            if hov {
+                self.txt_c(PAGES[i], cx - 40.0, dy + 38.0, 80.0, 9.5, true,
+                           (c.r, c.g, c.b), a);
+            }
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+        // Separator + Settings pinned
+        self.line(dx + dock_w - 54.0, dy + 14.0, dx + dock_w - 54.0, dy + 44.0,
+                  1.0, color(1.0, 1.0, 1.0, a * 0.14));
+        let set_cx = dx + dock_w - 27.0;
+        let sc = if hover(set_cx) { page_color(16, a) }
+                 else { color(0.78, 0.78, 0.80, a) };
+        self.dock_icon(16, set_cx, if hover(set_cx) { dy + 16.0 } else { dy + 20.0 }, sc);
+        if hover(set_cx) {
+            self.txt_c("Settings", set_cx - 40.0, dy + 38.0, 80.0, 9.5, true,
+                       (sc.r, sc.g, sc.b), a);
+        }
+    }
+    pub fn dock_click(&mut self, cx: f32, cy: f32) -> bool {
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
+        if cy < dy || cy > dy + 58.0 || cx < dx || cx > dx + dock_w {
+            return false;
+        }
+        if cx < dx + 54.0 {
+            self.full.all_open = !self.full.all_open;
+            return true;
+        }
+        if cx > dx + dock_w - 54.0 {
+            self.open_settings();
+            return true;
+        }
+        if cx < dx + 80.0 {
+            self.full.dock_scroll = (self.full.dock_scroll - 186.0).max(0.0);
+            return true;
+        }
+        if cx > dx + dock_w - 80.0 {
+            self.full.dock_scroll += 186.0;
+            return true;
+        }
+        // Klik vs drag scroll dock
+        self.drag = Drag::DockScroll;
+        self.full.drag_start = (cx, cy, self.full.dock_scroll, false);
+        true
+    }
+    pub fn draw_all_pages(&mut self, x: f32, w: f32, a: f32) {
+        self.txt("All pages", x + 24.0, 14.0, 160.0, 16.0, true, (1.0, 1.0, 1.0), a);
+        self.txt_c("×", x + w - 54.0, 10.0, 30.0, 20.0, false, (0.8, 0.8, 0.82), a);
+        let cols = 6usize;
+        let gap = 7.0;
+        let grid_x = x + 22.0;
+        let grid_w = w - 44.0;
+        let tile_w = (grid_w - gap * (cols - 1) as f32) / cols as f32;
+        let tile_h = 72.0;
+        for i in 0..17usize {
+            let col = i % cols;
+            let row = i / cols;
+            let tx = grid_x + col as f32 * (tile_w + gap);
+            let ty = 48.0 + row as f32 * (tile_h + gap);
+            let active = i == self.page;
+            let pc = PAGE_COLORS[i];
+            self.rrect(tx, ty, tile_w, tile_h, 16.0,
+                       color(pc.0, pc.1, pc.2, a * if active { 0.20 } else { 0.055 }));
+            if active {
+                self.rrect(tx, ty, tile_w, tile_h, 16.0,
+                           color(pc.0, pc.1, pc.2, a * 0.10));
+            }
+            self.rrect(tx + tile_w / 2.0 - 15.0, ty + 10.0, 30.0, 30.0, 11.0,
+                       color(pc.0, pc.1, pc.2, a * 0.16));
+            self.dock_icon(i, tx + tile_w / 2.0, ty + 25.0, page_color(i, a));
+            self.txt_c(PAGES[i], tx + 2.0, ty + 46.0, tile_w - 4.0, 11.0, true,
+                       (1.0, 1.0, 1.0), a);
+        }
+    }
+    pub fn all_pages_click(&mut self, cx: f32, cy: f32) -> bool {
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        if cx > x + self.w - 60.0 && cy < 44.0 {
+            self.full.all_open = false;
+            return true;
+        }
+        // Dock tetap bisa diklik di bawah grid
+        if cy > self.h - 64.0 {
+            return self.dock_click(cx, cy);
+        }
+        let cols = 6usize;
+        let gap = 7.0;
+        let grid_x = x + 22.0;
+        let tile_w = ((self.w - 44.0) - gap * (cols - 1) as f32) / cols as f32;
+        let tile_h = 72.0;
+        for i in 0..17usize {
+            let tx = grid_x + (i % cols) as f32 * (tile_w + gap);
+            let ty = 48.0 + (i / cols) as f32 * (tile_h + gap);
+            if cx >= tx && cx <= tx + tile_w && cy >= ty && cy <= ty + tile_h {
+                self.full.all_open = false;
+                self.goto(i);
+                return true;
+            }
+        }
+        true
+    }
+
+    /* Toast cat reminder + HUD volume/caps di atas dock. */
+    pub fn draw_overlays(&mut self, x: f32, w: f32, h: f32, a: f32) {
+        if let Some((title, body, _)) = self.full.toast_msg.clone() {
+            let tw = 380.0f32.min(w - 40.0);
+            let tx = x + (w - tw) / 2.0;
+            let ty = h - 128.0;
+            self.rrect(tx, ty, tw, 54.0, 18.0, color(0.14, 0.14, 0.16, a * 0.98));
+            self.cat(tx + 30.0, ty + 27.0, 0.9, a);
+            self.txt(&title, tx + 56.0, ty + 9.0, tw - 70.0, 14.0, true, (1.0, 1.0, 1.0), a);
+            self.txt(&truncate(&body, 52), tx + 56.0, ty + 29.0, tw - 70.0, 12.0,
+                     false, (0.75, 0.75, 0.78), a);
+        }
+        if let Some((label, frac, _)) = self.full.hud.clone() {
+            let tw = 240.0;
+            let tx = x + (w - tw) / 2.0;
+            let ty = h - 128.0;
+            self.rrect(tx, ty, tw, 46.0, 16.0, color(0.14, 0.14, 0.16, a * 0.98));
+            self.txt_c(&label, tx, ty + 6.0, tw, 12.5, true, (1.0, 1.0, 1.0), a);
+            self.slider(tx + 24.0, ty + 34.0, tw - 48.0, frac, a);
+        }
+    }
+    pub fn toast(&mut self, title: &str, body: &str) {
+        self.full.toast_msg = Some((title.into(), body.into(), now_tick() + 8000));
+        self.full.needs_draw = true;
+    }
+}
+
+/* ================= halaman ================= */
+
+impl State {
+    pub fn draw_full_page(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        match self.page {
+            1 => self.draw_pomo(x, w, a, slide),
+            2 => self.draw_water(x, w, a, slide),
+            3 => self.draw_shelf(x, w, a, slide),
+            4 => self.draw_todo(x, w, a, slide),
+            5 => self.draw_ai(x, w, a, slide),
+            6 => self.draw_widgets(x, w, a, slide),
+            7 => self.draw_prayer(x, w, a, slide),
+            8 => self.draw_clip(x, w, a, slide),
+            9 => self.draw_ocr(x, w, a, slide),
+            10 => self.draw_timer(x, w, a, slide),
+            11 => self.draw_calendar(x, w, a, slide),
+            12 => self.draw_notes(x, w, a, slide),
+            13 => self.draw_translate(x, w, a, slide),
+            14 => self.draw_today(x, w, a, slide),
+            _ => {}
+        }
+    }
+    fn content_bottom(&self) -> f32 {
+        self.h - 72.0
+    }
+
+    fn draw_pomo(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let yo = self.full_y();
+        let label = if self.pomo_focus { "Focus" } else { "Break" };
+        self.txt_c(&format!("{:02}:{:02}", (self.pomo_left / 60.0) as u32,
+                            (self.pomo_left % 60.0) as u32),
+                   x + slide, 52.0 + yo, w, 56.0, true, (1.0, 1.0, 1.0), a);
+        self.txt_c(&format!("{} · session {}", label, self.pomo_sessions + 1),
+                   x + slide, 118.0 + yo, w, 15.0, false, GREY, a);
+        // Progress + dots sesi
+        let total = if self.pomo_focus {
+            self.full.value("pomoFocus").parse::<f32>().unwrap_or(25.0) * 60.0
+        } else {
+            self.full.value("pomoBreak").parse::<f32>().unwrap_or(5.0) * 60.0
+        };
+        let f = (1.0 - self.pomo_left / total.max(1.0)).clamp(0.0, 1.0);
+        self.rrect(x + 90.0, 142.0 + yo, w - 180.0, 5.0, 2.5, color(0.29, 0.29, 0.31, a));
+        if f > 0.0 {
+            self.rrect(x + 90.0, 142.0 + yo, ((w - 180.0) * f).max(5.0), 5.0, 2.5,
+                       page_color(1, a));
+        }
+        for i in 0..4 {
+            let done = (self.pomo_sessions % 4) as usize > i;
+            self.circle(x + w / 2.0 - 27.0 + i as f32 * 18.0, 160.0 + yo, 4.0,
+                        if done { page_color(1, a) } else { color(0.3, 0.3, 0.32, a) }, true);
+        }
+        let labels = [if self.pomo_running { "Pause" } else { "Start" }, "Reset", "Skip"];
+        for (i, label) in labels.iter().enumerate() {
+            let bx = x + w / 2.0 - 156.0 + i as f32 * 108.0;
+            let bg = if i == 0 { PAGE_COLORS[1] } else { (0.17, 0.17, 0.18) };
+            let fg = if i == 0 { (0.08, 0.08, 0.08) } else { (1.0, 1.0, 1.0) };
+            self.btn(label, bx, 176.0 + yo, 100.0, 34.0, bg, fg, a);
+        }
+    }
+
+    fn draw_water(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let yo = self.full_y();
+        let goal: u32 = self.full.value("waterGoal").parse().unwrap_or(1500);
+        // Ring
+        let (cx, cy, r) = (x + 110.0 + slide, 118.0 + yo, 46.0);
+        self.circle(cx, cy, r, color(0.22, 0.22, 0.24, a), false);
+        let f = (self.water_ml as f32 / goal.max(1) as f32).clamp(0.0, 1.0);
+        let steps = (f * 40.0) as i32;
+        for i in 0..steps {
+            let ang = -std::f32::consts::PI / 2.0
+                + (i as f32 / 40.0) * std::f32::consts::TAU;
+            self.circle(cx + ang.cos() * r, cy + ang.sin() * r, 3.4,
+                        page_color(2, a), true);
+        }
+        self.txt_c(&format!("{:.1} L", self.water_ml as f32 / 1000.0),
+                   cx - 50.0, cy - 16.0, 100.0, 24.0, true, (1.0, 1.0, 1.0), a);
+        self.txt_c(&format!("of {:.1} L", goal as f32 / 1000.0),
+                   cx - 50.0, cy + 12.0, 100.0, 12.0, false, GREY, a);
+        let bx = x + 196.0 + slide;
+        self.txt(&format!("{} ml today", self.water_ml), bx, 66.0 + yo, 220.0,
+                 17.0, true, (1.0, 1.0, 1.0), a);
+        self.txt(if self.full.on("waterReminder") {
+                     "Reminder on"
+                 } else {
+                     "Reminder off (Settings > Water)"
+                 }, bx, 90.0 + yo, 240.0, 12.5, false, GREY, a);
+        for (i, label) in ["+250 ml", "+500 ml", "Reset"].iter().enumerate() {
+            let by = 118.0 + yo + i as f32 * 42.0;
+            let bg = if i < 2 { PAGE_COLORS[2] } else { (0.17, 0.17, 0.18) };
+            let fg = if i < 2 { (0.05, 0.10, 0.16) } else { (1.0, 1.0, 1.0) };
+            self.btn(label, bx, by, 120.0, 34.0, bg, fg, a);
+        }
+    }
+
+    fn draw_shelf(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let top = 52.0;
+        let bottom = self.content_bottom();
+        if self.full.shelf.is_empty() {
+            // Drop zone dashed
+            let (dx, dy, dw, dh) = (x + 39.0 + slide, top + 8.0, w - 78.0, 112.0);
+            for i in 0..24 {
+                let fx = dx + i as f32 * dw / 24.0;
+                self.line(fx, dy, fx + dw / 48.0, dy, 1.6, color(1.0, 1.0, 1.0, a * 0.35));
+                self.line(fx, dy + dh, fx + dw / 48.0, dy + dh, 1.6,
+                          color(1.0, 1.0, 1.0, a * 0.35));
+            }
+            for i in 0..8 {
+                let fy = dy + i as f32 * dh / 8.0;
+                self.line(dx, fy, dx, fy + dh / 16.0, 1.6, color(1.0, 1.0, 1.0, a * 0.35));
+                self.line(dx + dw, fy, dx + dw, fy + dh / 16.0, 1.6,
+                          color(1.0, 1.0, 1.0, a * 0.35));
+            }
+            self.dock_icon(3, x + w / 2.0 + slide, dy + 42.0, page_color(3, a));
+            self.txt_c("Drop files here", x + slide, dy + 58.0, w, 15.0, true,
+                       (1.0, 1.0, 1.0), a);
+            self.txt_c("They stay on the shelf until you clear them.",
+                       x + slide, dy + 80.0, w, 12.0, false, GREY, a);
+            return;
+        }
+        self.txt(&format!("{} item{}", self.full.shelf.len(),
+                          if self.full.shelf.len() == 1 { "" } else { "s" }),
+                 x + 40.0 + slide, top, 160.0, 13.0, false, GREY, a);
+        self.btn("Clear all", x + w - 130.0, top - 4.0, 90.0, 28.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        let list_top = top + 34.0;
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(x + 26.0, list_top, w - 52.0, bottom - list_top),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let mut cy = list_top - self.full.page_scroll;
+        for path in self.full.shelf.clone() {
+            if cy + 44.0 >= list_top && cy <= bottom {
+                self.rrect(x + 40.0 + slide, cy, w - 80.0, 40.0, 14.0,
+                           color(1.0, 1.0, 1.0, a * 0.055));
+                let name = std::path::Path::new(&path).file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                self.txt(&truncate(&name, 44), x + 58.0 + slide, cy + 6.0, w - 150.0,
+                         13.5, true, (1.0, 1.0, 1.0), a);
+                self.txt(&truncate(&path, 58), x + 58.0 + slide, cy + 23.0, w - 150.0,
+                         11.0, false, GREY, a);
+                self.txt_c("×", x + w - 78.0, cy + 8.0, 26.0, 17.0, false,
+                           (0.7, 0.7, 0.72), a);
+            }
+            cy += 46.0;
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+    }
+
+    fn draw_todo(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        // Kiri: daftar + input, kanan: kalender bulan ini (preview 840)
+        let list_x = x + 40.0 + slide;
+        let cal_w = 252.0;
+        let list_w = w - 80.0 - cal_w - 22.0;
+        let done = self.todos.iter().filter(|t| t.0).count();
+        self.txt(&format!("{} of {} done", done, self.todos.len()),
+                 list_x, 50.0, 200.0, 13.0, false, GREY, a);
+        let list_top = 76.0;
+        let list_bottom = self.h - 128.0;
+        if self.todos.is_empty() {
+            self.card(list_x, list_top, list_w, 96.0, a);
+            self.txt_c("No tasks today", list_x, list_top + 28.0, list_w, 16.0,
+                       true, (1.0, 1.0, 1.0), a);
+            self.txt_c("Add one below.", list_x, list_top + 52.0, list_w, 12.5,
+                       false, GREY, a);
+        } else {
+            unsafe {
+                self.rt.PushAxisAlignedClip(
+                    &rect(list_x, list_top, list_w, list_bottom - list_top),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            let mut cy = list_top - self.full.page_scroll;
+            for (is_done, task) in self.todos.clone() {
+                if cy + 38.0 >= list_top && cy <= list_bottom {
+                    self.rrect(list_x, cy, list_w, 36.0, 13.0,
+                               color(1.0, 1.0, 1.0, a * 0.055));
+                    self.circle(list_x + 20.0, cy + 18.0, 9.0,
+                                if is_done { page_color(4, a) }
+                                else { color(0.55, 0.55, 0.58, a) }, is_done);
+                    if is_done {
+                        self.line(list_x + 16.0, cy + 18.0, list_x + 19.0, cy + 21.0,
+                                  2.0, color(0.05, 0.15, 0.08, a));
+                        self.line(list_x + 19.0, cy + 21.0, list_x + 24.0, cy + 14.0,
+                                  2.0, color(0.05, 0.15, 0.08, a));
+                    }
+                    self.txt(&truncate(&task, 52), list_x + 40.0, cy + 9.0,
+                             list_w - 84.0, 14.5, false,
+                             if is_done { (0.5, 0.5, 0.53) } else { (1.0, 1.0, 1.0) }, a);
+                    self.txt_c("×", list_x + list_w - 34.0, cy + 7.0, 26.0, 16.0,
+                               false, (0.7, 0.7, 0.72), a);
+                }
+                cy += 42.0;
+            }
+            unsafe { self.rt.PopAxisAlignedClip(); }
+        }
+        // Input tambah tugas
+        let iy = self.h - 118.0;
+        self.input_box(&self.full.todo_input.clone(), "Add a task…", "todo",
+                       list_x, iy, list_w - 52.0, 40.0, a);
+        self.btn("+", list_x + list_w - 42.0, iy, 42.0, 40.0,
+                 (0.78, 0.64, 0.29), (0.10, 0.08, 0.03), a);
+        // Kalender mini
+        let cal_x = x + w - 40.0 - cal_w + slide;
+        self.draw_month(cal_x, 52.0, cal_w, a);
+    }
+
+    pub fn draw_month(&self, x: f32, y: f32, w: f32, a: f32) {
+        let (year, month, day, _, _) = today_ymd();
+        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May",
+            "June", "July", "August", "September", "October", "November", "December"];
+        self.card(x, y, w, 196.0, a);
+        self.txt_c(&format!("{} {}", MONTHS[(month - 1) as usize], year),
+                   x, y + 12.0, w, 15.0, true, (1.0, 1.0, 1.0), a);
+        let cell = (w - 24.0) / 7.0;
+        for (i, d) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].iter().enumerate() {
+            self.txt_c(d, x + 12.0 + i as f32 * cell, y + 38.0, cell, 10.5, false, GREY, a);
+        }
+        // Hari pertama bulan (Senin=0): 1970-01-01 Kamis.
+        let first = days_from_civil(year, month, 1);
+        let start_col = ((first + 3).rem_euclid(7)) as usize;
+        let next = if month == 12 { days_from_civil(year + 1, 1, 1) }
+                   else { days_from_civil(year, month + 1, 1) };
+        let days = (next - first) as i64;
+        for d in 1..=days {
+            let idx = start_col + (d - 1) as usize;
+            let cx = x + 12.0 + (idx % 7) as f32 * cell + cell / 2.0;
+            let cy = y + 66.0 + (idx / 7) as f32 * 24.0;
+            if d == day {
+                self.circle(cx, cy + 7.0, 11.0, color(0.04, 0.52, 1.0, a), true);
+            }
+            self.txt_c(&d.to_string(), cx - cell / 2.0, cy, cell, 12.0, d == day,
+                       if d == day { (1.0, 1.0, 1.0) } else { (0.85, 0.85, 0.87) }, a);
+        }
+    }
+
+    fn week_card(&self, x: f32, y: f32, w: f32, h: f32, a: f32, dots: bool) {
+        self.card(x, y, w, h, a);
+        let (year, month, day, _, _) = today_ymd();
+        let today = days_from_civil(year, month, day);
+        let monday = today - (today + 3).rem_euclid(7);
+        let (_, m1, d1) = civil_from_days(monday);
+        let (_, m2, d2) = civil_from_days(monday + 6);
+        const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        self.txt("This Week", x + 16.0, y + 12.0, 140.0, 15.0, true, (1.0, 1.0, 1.0), a);
+        self.txt_r(&format!("{} {} – {} {}", d1, MON[(m1 - 1) as usize],
+                            d2, MON[(m2 - 1) as usize]),
+                   x + w - 130.0, y + 14.0, 114.0, 11.5, false, GREY, a);
+        let cell = (w - 24.0) / 7.0;
+        for i in 0..7i64 {
+            let (_, _, dd) = civil_from_days(monday + i);
+            let cx = x + 12.0 + i as f32 * cell + cell / 2.0;
+            self.txt_c(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i as usize],
+                       cx - cell / 2.0, y + 42.0, cell, 10.5, false, GREY, a);
+            let is_today = monday + i == today;
+            if is_today {
+                self.circle(cx, y + 72.0, 13.0, color(0.04, 0.52, 1.0, a), true);
+            }
+            self.txt_c(&dd.to_string(), cx - cell / 2.0, y + 64.0, cell, 13.0,
+                       is_today, (1.0, 1.0, 1.0), a);
+            if dots && is_today && self.todos.iter().any(|t| !t.0) {
+                self.circle(cx, y + 92.0, 2.5, color(0.19, 0.82, 0.35, a), true);
+            }
+        }
+        let open: Vec<&String> = self.todos.iter().filter(|t| !t.0).map(|t| &t.1).collect();
+        self.line(x + 16.0, y + h - 52.0, x + w - 16.0, y + h - 52.0, 1.0,
+                  color(1.0, 1.0, 1.0, a * 0.10));
+        self.txt(&format!("{} task{} today", open.len(),
+                          if open.len() == 1 { "" } else { "s" }),
+                 x + 16.0, y + h - 44.0, w - 32.0, 13.5, true, (1.0, 1.0, 1.0), a);
+        let next = if self.todos.is_empty() {
+            "No tasks today.".to_string()
+        } else if let Some(t) = open.last() {
+            format!("Next: {}", truncate(t, 34))
+        } else {
+            "All tasks done today.".to_string()
+        };
+        self.txt(&next, x + 16.0, y + h - 24.0, w - 32.0, 12.5, false, GREY, a);
+    }
+
+    fn weather_card(&self, x: f32, y: f32, w: f32, h: f32, a: f32) {
+        self.rrect(x, y, w, h, 18.0, color(0.11, 0.23, 0.37, a));
+        let (year, month, day, _, _) = today_ymd();
+        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May",
+            "June", "July", "August", "September", "October", "November", "December"];
+        const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday",
+            "Friday", "Saturday", "Sunday"];
+        let dow = ((days_from_civil(year, month, day) + 3).rem_euclid(7)) as usize;
+        let (icon, cond) = match self.full.weather {
+            Some((_, _, _, code)) => weather_label(code),
+            None => ("☀", self.full.weather_state),
+        };
+        self.txt(&format!("{icon} Pringsewu"), x + 16.0, y + 12.0, w - 32.0,
+                 13.0, true, (0.81, 0.90, 1.0), a);
+        self.txt(&day.to_string(), x + 16.0, y + 34.0, 70.0, 34.0, true,
+                 (1.0, 1.0, 1.0), a);
+        self.txt(&format!("{} {}", MONTHS[(month - 1) as usize], year),
+                 x + 76.0, y + 42.0, w - 92.0, 15.0, true, (1.0, 1.0, 1.0), a);
+        self.txt(DAYS[dow], x + 76.0, y + 62.0, w - 92.0, 12.5, false,
+                 (0.66, 0.78, 0.91), a);
+        self.txt(cond, x + 16.0, y + 86.0, w - 32.0, 13.5, false, (0.81, 0.90, 1.0), a);
+        let conv = |t: f32| if self.full.value("tempUnit") == "f" {
+            t * 9.0 / 5.0 + 32.0
+        } else { t };
+        let (temp, hl) = match self.full.weather {
+            Some((t, hi, lo, _)) => (format!("{:.0}°", conv(t)),
+                                     format!("H {:.0}° · L {:.0}°", conv(hi), conv(lo))),
+            None => ("—°".into(), "H — · L —".into()),
+        };
+        self.txt(&temp, x + 16.0, y + h - 62.0, 90.0, 26.0, true, (1.0, 1.0, 1.0), a);
+        self.txt(&hl, x + 96.0, y + h - 52.0, w - 112.0, 12.5, false,
+                 (0.66, 0.78, 0.91), a);
+        let (pct, charging) = battery();
+        let batt = match pct {
+            Some(p) if charging => format!("Battery {p}% · Charging"),
+            Some(p) => format!("Battery {p}%"),
+            None => "Battery —".into(),
+        };
+        self.txt(&batt, x + 16.0, y + h - 26.0, w - 32.0, 11.5, false,
+                 (0.56, 0.73, 0.87), a);
+    }
+
+    fn draw_widgets(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = if self.page_full { 24.0 } else { 40.0 };
+        let gap = 12.0;
+        let cw = (w - pad * 2.0 - gap) / 2.0;
+        let cy = 52.0;
+        let ch = self.content_bottom() - cy;
+        self.widget_card(&self.full.value("widgetLeft"), x + pad + slide, cy, cw, ch, a);
+        self.widget_card(&self.full.value("widgetRight"),
+                         x + pad + cw + gap + slide, cy, cw, ch, a);
+    }
+
+    fn draw_prayer(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = 34.0;
+        let gap = 14.0;
+        let left_w = (w - pad * 2.0 - gap) * 0.55;
+        let right_w = w - pad * 2.0 - gap - left_w;
+        let cy = 52.0;
+        let ch = self.content_bottom() - cy;
+        self.card(x + pad + slide, cy, left_w, ch, a);
+        self.card(x + pad + left_w + gap + slide, cy, right_w, ch, a);
+        let lx = x + pad + 18.0 + slide;
+        self.txt("NEXT PRAYER", lx, cy + 14.0, left_w - 36.0, 10.5, true, GREY, a);
+        let (next_name, next_time, countdown, frac) = self.next_prayer();
+        self.txt(&next_name, lx, cy + 30.0, left_w - 36.0, 27.0, true,
+                 (1.0, 1.0, 1.0), a);
+        self.txt(&next_time, lx, cy + 64.0, 120.0, 19.0, true, (1.0, 1.0, 1.0), a);
+        self.txt(&countdown, lx + 76.0, cy + 68.0, left_w - 110.0, 13.0, false,
+                 (0.78, 0.78, 0.80), a);
+        // Arc matahari: setengah lingkaran + titik proporsional
+        let arc_cx = lx + (left_w - 36.0) / 2.0;
+        let arc_cy = cy + ch - 52.0;
+        let arc_r = ((left_w - 60.0) / 2.0).min(120.0);
+        for i in 0..=40 {
+            let ang = std::f32::consts::PI * (1.0 - i as f32 / 40.0);
+            let done = i as f32 / 40.0 <= frac;
+            self.circle(arc_cx + ang.cos() * arc_r, arc_cy - ang.sin() * arc_r * 0.62,
+                        1.8, if done { color(0.39, 0.82, 1.0, a) }
+                             else { color(1.0, 1.0, 1.0, a * 0.18) }, true);
+        }
+        self.line(arc_cx - arc_r - 8.0, arc_cy, arc_cx + arc_r + 8.0, arc_cy, 1.2,
+                  color(1.0, 1.0, 1.0, a * 0.14));
+        let sun_ang = std::f32::consts::PI * (1.0 - frac);
+        self.circle(arc_cx + sun_ang.cos() * arc_r,
+                    arc_cy - sun_ang.sin() * arc_r * 0.62, 6.5,
+                    color(1.0, 0.84, 0.04, a), true);
+        self.txt(&self.full.value("prayerCity"), lx, cy + ch - 28.0,
+                 left_w - 36.0, 12.0, false, GREY, a);
+        // Daftar hari ini
+        let rx = x + pad + left_w + gap + 18.0 + slide;
+        self.txt("TODAY", rx, cy + 14.0, right_w - 36.0, 10.5, true, GREY, a);
+        let (_, _, _, hh, mm) = today_ymd();
+        let now_min = hh as i32 * 60 + mm as i32;
+        let mut ry = cy + 38.0;
+        if self.full.prayer.is_empty() {
+            self.txt("Loading prayer times…", rx, ry, right_w - 36.0, 13.0,
+                     false, GREY, a);
+        }
+        for (name, time) in self.full.prayer.clone() {
+            let tmin = parse_hhmm(&time);
+            let is_next = name == next_name.trim_end_matches(" (tomorrow)");
+            let passed = tmin.map(|t| t <= now_min).unwrap_or(false) && !is_next;
+            if is_next {
+                self.rrect(rx - 9.0, ry - 4.0, right_w - 18.0, 30.0, 10.0,
+                           color(0.39, 0.82, 1.0, a * 0.16));
+            }
+            let alpha = if passed { a * 0.38 } else { a };
+            self.txt(&name, rx, ry, 110.0, 13.5, true,
+                     if is_next { (0.39, 0.82, 1.0) } else { (1.0, 1.0, 1.0) }, alpha);
+            self.txt_r(&time, rx + right_w - 108.0, ry, 72.0, 13.5, true,
+                       (1.0, 1.0, 1.0), alpha);
+            ry += 34.0;
+        }
+        self.txt(&format!("{} · Kemenag method", self.full.value("prayerCity")),
+                 rx, cy + ch - 28.0, right_w - 36.0, 11.0, false, GREY, a);
+    }
+
+    pub fn next_prayer(&self) -> (String, String, String, f32) {
+        if self.full.prayer.is_empty() {
+            return ("Loading…".into(), "—".into(),
+                    "Loading prayer times…".into(), 0.0);
+        }
+        let (_, _, _, hh, mm) = today_ymd();
+        let now_min = hh as f32 * 60.0 + mm as f32;
+        let times: Vec<(String, String, f32)> = self.full.prayer.iter()
+            .filter_map(|(n, t)| parse_hhmm(t).map(|m| (n.clone(), t.clone(), m as f32)))
+            .collect();
+        for (i, (name, time, t)) in times.iter().enumerate() {
+            if *t > now_min {
+                let prev = if i == 0 { times.last().map(|x| x.2 - 1440.0).unwrap_or(0.0) }
+                           else { times[i - 1].2 };
+                let frac = ((now_min - prev) / (t - prev).max(1.0)).clamp(0.0, 1.0);
+                return (name.clone(), time.clone(),
+                        fmt_countdown((t - now_min) as i32), frac);
+            }
+        }
+        let (name, time, t) = &times[0];
+        let prev = times.last().map(|x| x.2).unwrap_or(0.0);
+        let frac = ((now_min - prev) / (t + 1440.0 - prev).max(1.0)).clamp(0.0, 1.0);
+        (format!("{name} (tomorrow)"), time.clone(),
+         fmt_countdown((t + 1440.0 - now_min) as i32), frac)
+    }
+
+    fn draw_today(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = 34.0;
+        let gap = 12.0;
+        let left_w = (w - pad * 2.0 - gap) * 0.535;
+        let right_w = w - pad * 2.0 - gap - left_w;
+        let cy = 52.0;
+        let ch = self.content_bottom() - cy;
+        self.card(x + pad + slide, cy, left_w, ch, a);
+        let lx = x + pad + 16.0 + slide;
+        self.txt("Notifications", lx, cy + 12.0, 160.0, 15.0, true, (1.0, 1.0, 1.0), a);
+        let groups = self.notif_groups_full();
+        if !self.history.is_empty() {
+            self.txt_r(&format!("{} · {} {}", self.history.len(), groups.len(),
+                                if groups.len() == 1 { "app" } else { "apps" }),
+                       lx + left_w - 150.0, cy + 14.0, 118.0, 11.5, false, GREY, a);
+        }
+        if groups.is_empty() {
+            self.txt("No notifications yet.", lx, cy + 48.0, left_w - 32.0,
+                     13.0, false, GREY, a);
+        } else {
+            let mut gy = cy + 42.0;
+            for (app, items) in groups.iter().take(2) {
+                self.rrect(lx, gy, left_w - 32.0, 48.0, 14.0,
+                           color(1.0, 1.0, 1.0, a * 0.055));
+                self.draw_notif_icon(&items[0], lx + 9.0, gy + 9.0, 30.0, a);
+                self.txt(app, lx + 48.0, gy + 7.0, left_w - 140.0, 13.0, true,
+                         (1.0, 1.0, 1.0), a);
+                let snippet = if self.full.on("notifPreview") {
+                    [items[0].title.clone(), items[0].body.clone()]
+                        .into_iter().filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>().join(": ")
+                } else {
+                    "New notification".to_string()
+                };
+                self.txt(&truncate(&snippet, 44), lx + 48.0, gy + 26.0,
+                         left_w - 140.0, 11.5, false, (0.65, 0.65, 0.68), a);
+                self.txt_r(&fmt_notif_time(items[0].created),
+                           lx + left_w - 96.0, gy + 9.0, 56.0, 11.0, false, GREY, a);
+                if items.len() > 1 {
+                    self.rrect(lx + left_w - 62.0, gy + 26.0, 22.0, 16.0, 8.0,
+                               color(1.0, 1.0, 1.0, a * 0.14));
+                    self.txt_c(&items.len().to_string(), lx + left_w - 62.0, gy + 28.0,
+                               22.0, 10.5, true, (1.0, 1.0, 1.0), a);
+                }
+                gy += 56.0;
+            }
+            if groups.len() > 2 {
+                self.txt(&format!("+{} more apps in Notifications", groups.len() - 2),
+                         lx, gy + 2.0, left_w - 32.0, 12.0, false, GREY, a);
+            }
+        }
+        self.btn("View history", lx, cy + ch - 46.0, left_w - 32.0, 34.0,
+                 (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
+        self.week_card(x + pad + left_w + gap + slide, cy, right_w, ch, a, false);
+    }
+
+    fn draw_timer(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let yo = self.full_y() / 2.0;
+        let left = self.full.timer_left.max(0.0);
+        self.txt_c(&format!("{}:{:02}", (left / 60.0) as u32, (left % 60.0) as u32),
+                   x + slide, 56.0 + yo, w, 52.0, true, (1.0, 1.0, 1.0), a);
+        let f = if self.full.timer_total > 0.0 {
+            (1.0 - left / self.full.timer_total).clamp(0.0, 1.0)
+        } else { 0.0 };
+        self.rrect(x + 60.0, 122.0 + yo, w - 120.0, 6.0, 3.0, color(0.17, 0.17, 0.18, a));
+        if f > 0.0 {
+            self.rrect(x + 60.0, 122.0 + yo, ((w - 120.0) * f).max(6.0), 6.0, 3.0,
+                       page_color(10, a));
+        }
+        // Preset + custom
+        let presets = ["1m", "5m", "10m", "15m", "30m"];
+        let mut px = x + w / 2.0 - 196.0 + slide;
+        for label in presets {
+            self.btn(label, px, 142.0 + yo, 52.0, 30.0,
+                     (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+            px += 60.0;
+        }
+        self.input_box(&self.full.timer_custom.clone(), "min", "timer_custom",
+                       px, 142.0 + yo, 52.0, 30.0, a);
+        let start_label = if self.full.timer_running { "Pause" }
+                          else if left < self.full.timer_total && left > 0.0 { "Resume" }
+                          else { "Start" };
+        self.btn(start_label, x + w / 2.0 - 104.0, 188.0 + yo, 96.0, 36.0,
+                 PAGE_COLORS[10], (0.09, 0.09, 0.09), a);
+        self.btn("Reset", x + w / 2.0 + 8.0, 188.0 + yo, 96.0, 36.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.txt_c("Quick countdown, cat reminder when done.",
+                   x + slide, 234.0 + yo, w, 11.5, false, GREY, a);
+    }
+
+    fn draw_calendar(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = 26.0;
+        self.input_box(&self.full.cal_url.clone(),
+                       "Google Calendar secret ICS URL…", "cal_url",
+                       x + pad + slide, 52.0, w - pad * 2.0 - 188.0, 38.0, a);
+        self.btn("Import", x + w - pad - 180.0, 52.0, 88.0, 38.0,
+                 PAGE_COLORS[11], (1.0, 1.0, 1.0), a);
+        self.btn("ICS file", x + w - pad - 88.0, 52.0, 88.0, 38.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.text_wrap(&self.full.cal_status.clone(), x + pad + slide, 98.0,
+                       w - pad * 2.0, 11.5, false, color(GREY.0, GREY.1, GREY.2, a));
+        let list_top = 134.0;
+        let bottom = self.content_bottom();
+        let events = self.upcoming_events();
+        if events.is_empty() {
+            self.txt("No events in the next 7 days.", x + pad + slide, list_top,
+                     w - pad * 2.0, 13.5, true, (1.0, 1.0, 1.0), a);
+            self.txt("Import your Google Calendar secret ICS address above.",
+                     x + pad + slide, list_top + 22.0, w - pad * 2.0, 12.0, false, GREY, a);
+            return;
+        }
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(x + pad, list_top, w - pad * 2.0, bottom - list_top),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let mut cy = list_top - self.full.page_scroll;
+        for (when, title) in events {
+            if cy + 40.0 >= list_top && cy <= bottom {
+                self.rrect(x + pad + slide, cy, w - pad * 2.0, 36.0, 12.0,
+                           color(1.0, 1.0, 1.0, a * 0.055));
+                self.txt(&when, x + pad + 12.0 + slide, cy + 10.0, 120.0, 12.0,
+                         true, PAGE_COLORS[10], a);
+                self.txt(&truncate(&title, 40), x + pad + 138.0 + slide, cy + 9.0,
+                         w - pad * 2.0 - 150.0, 13.0, false, (1.0, 1.0, 1.0), a);
+            }
+            cy += 42.0;
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+    }
+
+    pub fn upcoming_events(&self) -> Vec<(String, String)> {
+        let (year, month, day, hh, mm) = today_ymd();
+        let today = days_from_civil(year, month, day);
+        let now = today * 1440 + hh as i64 * 60 + mm as i64;
+        let mut ev: Vec<(i64, String)> = self.full.cal_events.iter()
+            .filter(|(t, _)| *t >= today * 1440 && *t < (today + 7) * 1440)
+            .cloned().collect();
+        ev.sort();
+        ev.truncate(30);
+        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May",
+            "June", "July", "August", "September", "October", "November", "December"];
+        let _ = now;
+        ev.into_iter().map(|(t, title)| {
+            let d = t.div_euclid(1440);
+            let mins = t.rem_euclid(1440);
+            let when = if d == today {
+                format!("Today {:02}:{:02}", mins / 60, mins % 60)
+            } else {
+                let (_, m, dd) = civil_from_days(d);
+                format!("{} {} {:02}:{:02}", dd, MONTHS[(m - 1) as usize],
+                        mins / 60, mins % 60)
+            };
+            (when, title)
+        }).collect()
+    }
+}
+
+pub fn parse_hhmm(s: &str) -> Option<i32> {
+    let (h, m) = s.trim().get(..5)?.split_once(':')?;
+    Some(h.parse::<i32>().ok()? * 60 + m.parse::<i32>().ok()?)
+}
+pub fn fmt_countdown(mins: i32) -> String {
+    if mins < 60 {
+        format!("in {mins} min")
+    } else {
+        format!("in {} h {} min", mins / 60, mins % 60)
+    }
+}
+pub fn weather_label(code: i32) -> (&'static str, &'static str) {
+    match code {
+        0 => ("☀", "Clear"),
+        1 => ("☀", "Mostly clear"),
+        2 => ("⛅", "Partly cloudy"),
+        3 => ("☁", "Overcast"),
+        45 | 48 => ("☁", "Foggy"),
+        51 => ("🌧", "Light drizzle"),
+        53 => ("🌧", "Drizzle"),
+        55 => ("🌧", "Heavy drizzle"),
+        61 => ("🌧", "Light rain"),
+        63 => ("🌧", "Rain"),
+        65 => ("🌧", "Heavy rain"),
+        80 => ("🌧", "Light showers"),
+        81 => ("🌧", "Showers"),
+        82 => ("🌧", "Heavy showers"),
+        95 => ("⛈", "Thunderstorm"),
+        96 | 99 => ("⛈", "Thunderstorm with hail"),
+        _ => ("⛅", "Partly cloudy"),
+    }
+}
+
+impl State {
+    fn draw_ai(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        if !self.full.ai_chat {
+            // Pill mode 720x78: kucing + input + kirim
+            self.cat(x + 34.0 + slide, 39.0, 1.0, a);
+            self.input_box(&self.full.ai_input.clone(), "Ask AI…", "ai",
+                           x + 64.0 + slide, 19.0, w - 140.0, 40.0, a);
+            self.circle(x + w - 42.0, 39.0, 19.0, color(0.36, 0.36, 0.84, a), true);
+            self.txt_c("↑", x + w - 61.0, 28.0, 38.0, 17.0, true, (1.0, 1.0, 1.0), a);
+            return;
+        }
+        // Chat mode 680x364
+        let pad = 40.0;
+        // Provider + model + key ringkas di atas
+        self.btn(PROVIDERS[self.full.ai_provider], x + pad + slide, 48.0, 104.0, 30.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.input_box(&self.full.ai_model.clone(), "Model", "ai_model",
+                       x + pad + 112.0 + slide, 48.0, 190.0, 30.0, a);
+        let key_shown = if self.full.focus == "ai_key" {
+            self.full.ai_key.clone()
+        } else if self.full.ai_key.is_empty() {
+            String::new()
+        } else {
+            "••••••••".into()
+        };
+        self.input_box(&key_shown, "API key (stored on this PC)", "ai_key",
+                       x + pad + 310.0 + slide, 48.0, w - pad * 2.0 - 310.0, 30.0, a);
+        // Pesan
+        let list_top = 88.0;
+        let list_bottom = self.h - 128.0;
+        if self.full.ai_msgs.is_empty() {
+            self.cat(x + w / 2.0 + slide, list_top + 44.0, 1.6, a);
+            self.txt_c("Ask anything. Your key stays on this PC.",
+                       x + slide, list_top + 76.0, w, 13.0, false, GREY, a);
+            if self.full.ai_key.is_empty() && self.full.ai_provider != 3 {
+                self.txt_c("Add an API key above to start.",
+                           x + slide, list_top + 96.0, w, 12.5, false, GREY, a);
+            }
+        } else {
+            unsafe {
+                self.rt.PushAxisAlignedClip(
+                    &rect(x + pad, list_top, w - pad * 2.0, list_bottom - list_top),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            // Tinggi total untuk scroll ke bawah
+            let mut total = 0.0f32;
+            for (_, msg) in &self.full.ai_msgs {
+                total += self.wrap_height(msg, w - pad * 2.0 - 90.0, 14.0, false) + 22.0;
+            }
+            let max_scroll = (total - (list_bottom - list_top)).max(0.0);
+            self.full.page_scroll = self.full.page_scroll.clamp(0.0, max_scroll);
+            let mut cy = list_top - self.full.page_scroll;
+            for (is_user, msg) in self.full.ai_msgs.clone() {
+                let mh = self.wrap_height(&msg, w - pad * 2.0 - 90.0, 14.0, false) + 16.0;
+                if cy + mh >= list_top && cy <= list_bottom {
+                    if is_user {
+                        let bw = (self.measure_text(&msg, 14.0, false) + 28.0)
+                            .min(w - pad * 2.0 - 60.0);
+                        self.rrect(x + w - pad - bw + slide, cy, bw, mh, 15.0,
+                                   color(0.36, 0.36, 0.84, a));
+                        self.text_wrap(&msg, x + w - pad - bw + 14.0 + slide, cy + 8.0,
+                                       bw - 28.0, 14.0, false, color(1.0, 1.0, 1.0, a));
+                    } else {
+                        self.text_wrap(&msg, x + pad + slide, cy + 4.0,
+                                       w - pad * 2.0 - 60.0, 14.0, false,
+                                       color(0.96, 0.96, 0.97, a));
+                    }
+                }
+                cy += mh + 6.0;
+            }
+            if self.full.ai_busy {
+                self.txt("Thinking…", x + pad + slide, cy + 2.0, 160.0, 13.0,
+                         false, GREY, a);
+            }
+            unsafe { self.rt.PopAxisAlignedClip(); }
+        }
+        // Input bawah + New chat
+        let iy = self.h - 118.0;
+        self.btn("New chat", x + pad + slide, iy, 92.0, 40.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("📎", x + pad + 100.0 + slide, iy, 40.0, 40.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.input_box(&self.full.ai_input.clone(), "Ask AI…", "ai",
+                       x + pad + 148.0 + slide, iy, w - pad * 2.0 - 204.0, 40.0, a);
+        self.circle(x + w - pad - 24.0, iy + 20.0, 20.0, color(0.36, 0.36, 0.84, a), true);
+        self.txt_c("↑", x + w - pad - 44.0, iy + 9.0, 40.0, 17.0, true, (1.0, 1.0, 1.0), a);
+    }
+
+    fn draw_clip(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = 26.0;
+        self.input_box(&self.full.clip_search.clone(), "Search clipboard…",
+                       "clip_search", x + pad + slide, 52.0, w - pad * 2.0 - 96.0, 38.0, a);
+        self.btn("Clear", x + w - pad - 88.0, 52.0, 88.0, 38.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        if !self.full.on("clipboardCapture") {
+            self.txt("Clipboard capture is off. Turn it on in Settings > Shelf & tools, or copy something and reopen.",
+                     x + pad + slide, 100.0, w - pad * 2.0, 11.5, false, GREY, a);
+        }
+        let list_top = 122.0;
+        let bottom = self.content_bottom();
+        let q = self.full.clip_search.to_lowercase();
+        let items: Vec<(usize, bool, String)> = self.full.clip.iter().enumerate()
+            .filter(|(_, (_, t))| q.is_empty() || t.to_lowercase().contains(&q))
+            .map(|(i, (p, t))| (i, *p, t.clone())).collect();
+        if items.is_empty() {
+            self.txt_c("Nothing copied yet.", x + slide, list_top + 30.0, w, 14.0,
+                       true, (1.0, 1.0, 1.0), a);
+            return;
+        }
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(x + pad, list_top, w - pad * 2.0, bottom - list_top),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let mut cy = list_top - self.full.page_scroll;
+        for (_, pinned, text) in items {
+            if cy + 44.0 >= list_top && cy <= bottom {
+                self.rrect(x + pad + slide, cy, w - pad * 2.0, 40.0, 13.0,
+                           color(1.0, 1.0, 1.0, a * 0.055));
+                self.txt(&truncate(&text.replace('\n', " "), 56),
+                         x + pad + 14.0 + slide, cy + 11.0, w - pad * 2.0 - 96.0,
+                         13.5, false, (1.0, 1.0, 1.0), a);
+                // Pin + hapus
+                let pc = if pinned { PAGE_COLORS[12] } else { GREY };
+                self.circle(x + w - pad - 52.0, cy + 20.0, 11.0,
+                            color(pc.0, pc.1, pc.2, a * if pinned { 1.0 } else { 0.35 }),
+                            pinned);
+                self.txt_c("×", x + w - pad - 34.0, cy + 9.0, 26.0, 16.0, false,
+                           (0.7, 0.7, 0.72), a);
+            }
+            cy += 46.0;
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+    }
+
+    fn draw_ocr(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = 26.0;
+        let drop_h = if self.page_full { 120.0 } else { 86.0 };
+        self.rrect(x + pad + slide, 52.0, w - pad * 2.0, drop_h, 16.0,
+                   color(1.0, 1.0, 1.0, a * 0.04));
+        self.dock_icon(9, x + w / 2.0 + slide, 52.0 + drop_h / 2.0 - 14.0,
+                       page_color(9, a));
+        self.txt_c("Paste image (Ctrl+V) or drop it here",
+                   x + slide, 52.0 + drop_h / 2.0 + 2.0, w, 13.5, true,
+                   (1.0, 1.0, 1.0), a);
+        self.txt_c(&truncate(&self.full.ocr_status, 76),
+                   x + slide, 52.0 + drop_h / 2.0 + 22.0, w, 11.5, false, GREY, a);
+        let out_y = 52.0 + drop_h + 12.0;
+        let out_h = (self.content_bottom() - out_y - 44.0).max(40.0);
+        self.rrect(x + pad + slide, out_y, w - pad * 2.0, out_h, 13.0,
+                   color(0.11, 0.11, 0.12, a));
+        if self.full.ocr_text.is_empty() {
+            self.txt("Recognized text will appear here. You can edit it.",
+                     x + pad + 12.0 + slide, out_y + 10.0, w - pad * 2.0 - 24.0,
+                     13.0, false, GREY, a);
+        } else {
+            let shown = self.full.ocr_text.clone();
+            self.text_wrap(&shown, x + pad + 12.0 + slide, out_y + 10.0,
+                           w - pad * 2.0 - 24.0, 13.5, false, color(1.0, 1.0, 1.0, a));
+        }
+        let by = self.content_bottom() - 38.0;
+        self.btn("Copy text", x + pad + slide, by, 110.0, 34.0,
+                 PAGE_COLORS[9], (0.04, 0.12, 0.14), a);
+        self.btn("Clear", x + pad + 118.0 + slide, by, 90.0, 34.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.txt("Click text to edit", x + pad + 220.0 + slide, by + 9.0, 160.0,
+                 11.5, false, GREY, a);
+    }
+
+    fn draw_notes(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = 26.0;
+        let side_w = if self.page_full { 188.0 } else { 148.0 };
+        // Daftar catatan
+        self.btn("+ New note", x + pad + slide, 52.0, side_w, 34.0,
+                 PAGE_COLORS[12], (0.12, 0.10, 0.02), a);
+        let list_top = 94.0;
+        let bottom = self.content_bottom();
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(x + pad, list_top, side_w, bottom - list_top),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let mut cy = list_top - self.full.page_scroll;
+        for (i, note) in self.full.notes.clone().iter().enumerate() {
+            if cy + 40.0 >= list_top && cy <= bottom {
+                let active = i == self.full.note_idx;
+                self.rrect(x + pad + slide, cy, side_w, 36.0, 12.0,
+                           color(1.0, 0.84, 0.04, a * if active { 0.20 } else { 0.055 }));
+                let title = note.lines().next().filter(|l| !l.trim().is_empty())
+                    .unwrap_or("Empty note");
+                self.txt(&truncate(title, 20), x + pad + 12.0 + slide, cy + 9.0,
+                         side_w - 24.0, 13.0, active, (1.0, 1.0, 1.0), a);
+            }
+            cy += 42.0;
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+        // Editor
+        let ex = x + pad + side_w + 12.0 + slide;
+        let ew = w - pad * 2.0 - side_w - 12.0;
+        let eh = bottom - 52.0 - 44.0;
+        self.rrect(ex, 52.0, ew, eh, 14.0, color(0.11, 0.11, 0.12, a));
+        let note = self.full.notes.get(self.full.note_idx).cloned().unwrap_or_default();
+        if note.is_empty() {
+            self.txt("Write a quick note… (stored only on this PC)",
+                     ex + 14.0, 64.0, ew - 28.0, 13.5, false, GREY, a);
+        } else {
+            self.text_wrap(&note, ex + 14.0, 64.0, ew - 28.0, 14.5, false,
+                           color(1.0, 1.0, 1.0, a));
+        }
+        if self.full.focus == "note" && (now_tick() / 530) % 2 == 0 {
+            let lines = note.matches('\n').count() as f32;
+            let last = note.rsplit('\n').next().unwrap_or("");
+            let cx = ex + 14.0 + self.measure_text(last, 14.5, false).min(ew - 40.0);
+            let cyy = 64.0 + lines * 20.0;
+            self.line(cx, cyy, cx, cyy + 18.0, 1.6, color(1.0, 1.0, 1.0, a));
+        }
+        let by = bottom - 38.0;
+        self.btn("Copy", ex, by, 84.0, 34.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Delete", ex + 92.0, by, 84.0, 34.0,
+                 (0.17, 0.17, 0.18), (1.0, 0.45, 0.42), a);
+        self.txt("Local only", ex + 188.0, by + 9.0, 90.0, 11.5, false, GREY, a);
+    }
+
+    fn draw_translate(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let pad = 26.0;
+        let half = (w - pad * 2.0 - 52.0) / 2.0;
+        self.btn(LANGS[self.full.tr_from].1, x + pad + slide, 52.0, half, 36.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.txt_c("⇄", x + pad + half + slide, 58.0, 52.0, 18.0, true,
+                   PAGE_COLORS[13], a);
+        self.btn(LANGS[self.full.tr_to].1, x + pad + half + 52.0 + slide, 52.0,
+                 half, 36.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        let box_y = 100.0;
+        let box_h = (self.content_bottom() - box_y - 52.0).max(60.0);
+        // Input
+        self.rrect(x + pad + slide, box_y, half, box_h, 14.0, color(0.11, 0.11, 0.12, a));
+        if self.full.tr_in.is_empty() {
+            self.txt("Type or paste text…", x + pad + 14.0 + slide, box_y + 12.0,
+                     half - 28.0, 14.0, false, GREY, a);
+        } else {
+            let t = self.full.tr_in.clone();
+            self.text_wrap(&t, x + pad + 14.0 + slide, box_y + 12.0, half - 28.0,
+                           14.5, false, color(1.0, 1.0, 1.0, a));
+        }
+        // Output
+        let ox = x + pad + half + 52.0 + slide;
+        self.rrect(ox, box_y, half, box_h, 14.0, color(0.13, 0.13, 0.20, a));
+        let out = if self.full.tr_busy {
+            "Translating…".to_string()
+        } else if self.full.tr_out.is_empty() {
+            "Translation".to_string()
+        } else {
+            self.full.tr_out.clone()
+        };
+        self.text_wrap(&out, ox + 14.0, box_y + 12.0, half - 28.0, 14.5, false,
+                       color(1.0, 1.0, 1.0, a));
+        let by = self.content_bottom() - 42.0;
+        self.btn("Translate", x + pad + slide, by, 120.0, 36.0,
+                 PAGE_COLORS[13], (1.0, 1.0, 1.0), a);
+        self.btn("Paste", x + pad + 128.0 + slide, by, 84.0, 36.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Copy", ox, by, 84.0, 36.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        self.btn("Clear", ox + 92.0, by, 84.0, 36.0,
+                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+    }
+}
+
+/* ================= interaksi ================= */
+
+pub fn hit(cx: f32, cy: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    cx >= x && cx <= x + w && cy >= y && cy <= y + h
+}
+
+impl State {
+    pub fn full_wheel(&mut self, delta: f32) {
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
+        let (mx, my) = self.full.mouse;
+        if my >= dy && my <= dy + 58.0 && mx >= dx && mx <= dx + dock_w {
+            self.full.dock_scroll = (self.full.dock_scroll - delta / 120.0 * 62.0).max(0.0);
+        } else {
+            self.full.page_scroll =
+                (self.full.page_scroll - delta / 120.0 * 56.0).max(0.0);
+        }
+        self.full.needs_draw = true;
+    }
+    pub fn full_drag(&mut self, cx: f32, cy: f32) {
+        let (sx, sy, start, _) = self.full.drag_start;
+        let moved = (cx - sx).abs() + (cy - sy).abs() > 5.0;
+        self.full.drag_start.3 = moved;
+        if !moved {
+            return;
+        }
+        match self.drag {
+            Drag::DockScroll => {
+                self.full.dock_scroll = (start + (sx - cx)).max(0.0);
+            }
+            Drag::ListScroll => {
+                self.full.page_scroll = (start + (sy - cy)).max(0.0);
+            }
+            _ => {}
+        }
+        self.full.needs_draw = true;
+    }
+    pub fn full_drag_end(&mut self) {
+        // Dipanggil dari drag_end utama lewat full_click ulang bila
+        // dock tidak digeser (klik halaman).
+        if self.drag == Drag::DockScroll && !self.full.drag_start.3 {
+            let (cx, cy, _, _) = self.full.drag_start;
+            let x = (WIN_W as f32 - self.w) / 2.0;
+            let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
+            let view_x = dx + 80.0;
+            let view_w = dock_w - 160.0;
+            if cx >= view_x && cx <= view_x + view_w && cy >= dy && cy <= dy + 58.0 {
+                let idx = ((cx - view_x + self.full.dock_scroll) / 54.0) as usize;
+                if idx < 16 {
+                    self.goto(idx);
+                }
+            }
+        }
+    }
+
+    pub fn full_click(&mut self, cx: f32, cy: f32) -> bool {
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        let w = self.w;
+        let yo = if self.page == 10 { self.full_y() / 2.0 } else { self.full_y() };
+        match self.page {
+            1 => {
+                for i in 0..3 {
+                    let bx = x + w / 2.0 - 156.0 + i as f32 * 108.0;
+                    if hit(cx, cy, bx, 176.0 + yo, 100.0, 34.0) {
+                        match i {
+                            0 => self.pomo_running = !self.pomo_running,
+                            1 => {
+                                self.pomo_running = false;
+                                self.pomo_left = self.pomo_total();
+                            }
+                            _ => {
+                                self.pomo_focus = !self.pomo_focus;
+                                self.pomo_left = self.pomo_total();
+                            }
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            2 => {
+                let bx = x + 196.0;
+                for i in 0..3 {
+                    if hit(cx, cy, bx, 118.0 + yo + i as f32 * 42.0, 120.0, 34.0) {
+                        match i {
+                            0 => self.water_ml += 250,
+                            1 => self.water_ml += 500,
+                            _ => self.water_ml = 0,
+                        }
+                        save_state(self.water_ml, &self.todos);
+                        return true;
+                    }
+                }
+                false
+            }
+            3 => {
+                if !self.full.shelf.is_empty()
+                    && hit(cx, cy, x + w - 130.0, 48.0, 90.0, 28.0) {
+                    self.full.shelf.clear();
+                    self.full.save();
+                    return true;
+                }
+                let list_top = 86.0;
+                let idx = ((cy - list_top + self.full.page_scroll) / 46.0) as i32;
+                if cy >= list_top && idx >= 0 && (idx as usize) < self.full.shelf.len() {
+                    let i = idx as usize;
+                    if cx > x + w - 86.0 {
+                        self.full.shelf.remove(i);
+                        self.full.save();
+                    } else {
+                        open_path(&self.full.shelf[i].clone());
+                    }
+                    return true;
+                }
+                self.start_list_drag(cx, cy);
+                true
+            }
+            4 => {
+                let list_x = x + 40.0;
+                let list_w = w - 80.0 - 252.0 - 22.0;
+                let iy = self.h - 118.0;
+                if hit(cx, cy, list_x, iy, list_w - 52.0, 40.0) {
+                    self.focus_field("todo");
+                    return true;
+                }
+                if hit(cx, cy, list_x + list_w - 42.0, iy, 42.0, 40.0) {
+                    self.add_todo();
+                    return true;
+                }
+                let list_top = 76.0;
+                let idx = ((cy - list_top + self.full.page_scroll) / 42.0) as i32;
+                if cy >= list_top && cy < iy - 8.0 && idx >= 0
+                    && (idx as usize) < self.todos.len() {
+                    let i = idx as usize;
+                    if cx > list_x + list_w - 44.0 {
+                        self.todos.remove(i);
+                    } else {
+                        self.todos[i].0 = !self.todos[i].0;
+                    }
+                    save_state(self.water_ml, &self.todos);
+                    return true;
+                }
+                self.start_list_drag(cx, cy);
+                true
+            }
+            5 => self.ai_click(cx, cy, x, w),
+            6 | 7 => false,
+            8 => {
+                let pad = 26.0;
+                if hit(cx, cy, x + pad, 52.0, w - pad * 2.0 - 96.0, 38.0) {
+                    self.focus_field("clip_search");
+                    return true;
+                }
+                if hit(cx, cy, x + w - pad - 88.0, 52.0, 88.0, 38.0) {
+                    self.full.clip.retain(|(p, _)| *p);
+                    self.full.save();
+                    return true;
+                }
+                let q = self.full.clip_search.to_lowercase();
+                let items: Vec<usize> = self.full.clip.iter().enumerate()
+                    .filter(|(_, (_, t))| q.is_empty() || t.to_lowercase().contains(&q))
+                    .map(|(i, _)| i).collect();
+                let list_top = 122.0;
+                let row = ((cy - list_top + self.full.page_scroll) / 46.0) as i32;
+                if cy >= list_top && row >= 0 && (row as usize) < items.len() {
+                    let i = items[row as usize];
+                    if cx > x + w - pad - 44.0 {
+                        self.full.clip.remove(i);
+                        self.full.save();
+                    } else if cx > x + w - pad - 72.0 {
+                        self.full.clip[i].0 = !self.full.clip[i].0;
+                        self.full.save();
+                    } else {
+                        let text = self.full.clip[i].1.clone();
+                        self.full.last_clip = text.clone();
+                        clip_set(&text);
+                        self.toast("Copied", &truncate(&text.replace('\n', " "), 48));
+                    }
+                    return true;
+                }
+                self.start_list_drag(cx, cy);
+                true
+            }
+            9 => {
+                let pad = 26.0;
+                let by = self.content_bottom() - 38.0;
+                if hit(cx, cy, x + pad, by, 110.0, 34.0) {
+                    if !self.full.ocr_text.is_empty() {
+                        clip_set(&self.full.ocr_text.clone());
+                        self.toast("Copied", "OCR text copied.");
+                    }
+                    return true;
+                }
+                if hit(cx, cy, x + pad + 118.0, by, 90.0, 34.0) {
+                    self.full.ocr_text.clear();
+                    self.full.ocr_status =
+                        "Paste an image (Ctrl+V) or drop it here.".into();
+                    return true;
+                }
+                if cy > 52.0 && cy < by {
+                    self.focus_field("ocr");
+                    return true;
+                }
+                false
+            }
+            10 => {
+                let presets = [1.0f32, 5.0, 10.0, 15.0, 30.0];
+                let mut px = x + w / 2.0 - 196.0;
+                for mins in presets {
+                    if hit(cx, cy, px, 142.0 + yo, 52.0, 30.0) {
+                        self.full.timer_total = mins * 60.0;
+                        self.full.timer_left = self.full.timer_total;
+                        self.full.timer_running = false;
+                        self.full.save();
+                        return true;
+                    }
+                    px += 60.0;
+                }
+                if hit(cx, cy, px, 142.0 + yo, 52.0, 30.0) {
+                    self.focus_field("timer_custom");
+                    return true;
+                }
+                if hit(cx, cy, x + w / 2.0 - 104.0, 188.0 + yo, 96.0, 36.0) {
+                    if self.full.timer_left <= 0.0 {
+                        self.full.timer_left = self.full.timer_total;
+                    }
+                    self.full.timer_running = !self.full.timer_running;
+                    return true;
+                }
+                if hit(cx, cy, x + w / 2.0 + 8.0, 188.0 + yo, 96.0, 36.0) {
+                    self.full.timer_running = false;
+                    self.full.timer_left = self.full.timer_total;
+                    return true;
+                }
+                false
+            }
+            11 => {
+                let pad = 26.0;
+                if hit(cx, cy, x + pad, 52.0, w - pad * 2.0 - 188.0, 38.0) {
+                    self.focus_field("cal_url");
+                    return true;
+                }
+                if hit(cx, cy, x + w - pad - 180.0, 52.0, 88.0, 38.0) {
+                    self.import_calendar();
+                    return true;
+                }
+                if hit(cx, cy, x + w - pad - 88.0, 52.0, 88.0, 38.0) {
+                    if let Some(path) = pick_file("ICS files\0*.ics\0All files\0*.*\0") {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => {
+                                let events = parse_ics(&text);
+                                if events.is_empty() {
+                                    self.full.cal_status =
+                                        "No events found in that ICS. Check the URL/file and try again.".into();
+                                } else {
+                                    let n = events.len();
+                                    self.full.cal_events = events;
+                                    self.full.cal_status = format!(
+                                        "Imported {n} events. Stored only on this PC.");
+                                    self.full.save();
+                                }
+                            }
+                            Err(_) => {
+                                self.full.cal_status = "Could not read that file.".into();
+                            }
+                        }
+                    }
+                    return true;
+                }
+                self.start_list_drag(cx, cy);
+                true
+            }
+            12 => {
+                let pad = 26.0;
+                let side_w = if self.page_full { 188.0 } else { 148.0 };
+                if hit(cx, cy, x + pad, 52.0, side_w, 34.0) {
+                    self.full.notes.insert(0, String::new());
+                    self.full.note_idx = 0;
+                    self.full.save();
+                    self.focus_field("note");
+                    return true;
+                }
+                if cx < x + pad + side_w && cy >= 94.0 {
+                    let row = ((cy - 94.0 + self.full.page_scroll) / 42.0) as i32;
+                    if row >= 0 && (row as usize) < self.full.notes.len() {
+                        self.full.note_idx = row as usize;
+                        return true;
+                    }
+                    self.start_list_drag(cx, cy);
+                    return true;
+                }
+                let ex = x + pad + side_w + 12.0;
+                let by = self.content_bottom() - 38.0;
+                if hit(cx, cy, ex, by, 84.0, 34.0) {
+                    let note = self.full.notes.get(self.full.note_idx)
+                        .cloned().unwrap_or_default();
+                    if !note.is_empty() {
+                        clip_set(&note);
+                        self.toast("Copied", "Note copied.");
+                    }
+                    return true;
+                }
+                if hit(cx, cy, ex + 92.0, by, 84.0, 34.0) {
+                    if self.full.notes.len() > 1 {
+                        self.full.notes.remove(self.full.note_idx);
+                        self.full.note_idx = self.full.note_idx
+                            .min(self.full.notes.len() - 1);
+                    } else {
+                        self.full.notes[0].clear();
+                    }
+                    self.full.save();
+                    return true;
+                }
+                if cx >= ex && cy >= 52.0 && cy < by {
+                    self.focus_field("note");
+                    return true;
+                }
+                false
+            }
+            13 => {
+                let pad = 26.0;
+                let half = (w - pad * 2.0 - 52.0) / 2.0;
+                if hit(cx, cy, x + pad, 52.0, half, 36.0) {
+                    self.full.tr_from = (self.full.tr_from + 1) % LANGS.len();
+                    self.full.save();
+                    return true;
+                }
+                if hit(cx, cy, x + pad + half, 52.0, 52.0, 36.0) {
+                    std::mem::swap(&mut self.full.tr_from, &mut self.full.tr_to);
+                    std::mem::swap(&mut self.full.tr_in, &mut self.full.tr_out);
+                    self.full.save();
+                    return true;
+                }
+                if hit(cx, cy, x + pad + half + 52.0, 52.0, half, 36.0) {
+                    self.full.tr_to = (self.full.tr_to + 1) % LANGS.len();
+                    self.full.save();
+                    return true;
+                }
+                let box_y = 100.0;
+                let by = self.content_bottom() - 42.0;
+                if hit(cx, cy, x + pad, box_y, half, by - box_y) {
+                    self.focus_field("tr_in");
+                    return true;
+                }
+                if hit(cx, cy, x + pad, by, 120.0, 36.0) {
+                    self.do_translate();
+                    return true;
+                }
+                if hit(cx, cy, x + pad + 128.0, by, 84.0, 36.0) {
+                    if let Some(t) = clip_get() {
+                        self.full.tr_in = t;
+                    }
+                    return true;
+                }
+                let ox = x + pad + half + 52.0;
+                if hit(cx, cy, ox, by, 84.0, 36.0) {
+                    if !self.full.tr_out.is_empty() {
+                        clip_set(&self.full.tr_out.clone());
+                        self.toast("Copied", "Translation copied.");
+                    }
+                    return true;
+                }
+                if hit(cx, cy, ox + 92.0, by, 84.0, 36.0) {
+                    self.full.tr_in.clear();
+                    self.full.tr_out.clear();
+                    return true;
+                }
+                false
+            }
+            14 => {
+                let pad = 34.0;
+                let left_w = (w - pad * 2.0 - 12.0) * 0.535;
+                let ch = self.content_bottom() - 52.0;
+                if hit(cx, cy, x + pad + 16.0, 52.0 + ch - 46.0, left_w - 32.0, 34.0)
+                    || (cx < x + pad + left_w && cy > 94.0 && cy < 52.0 + ch - 52.0
+                        && !self.history.is_empty()) {
+                    self.goto(15);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn start_list_drag(&mut self, cx: f32, cy: f32) {
+        self.drag = Drag::ListScroll;
+        self.full.drag_start = (cx, cy, self.full.page_scroll, false);
+    }
+    pub fn pomo_total(&self) -> f32 {
+        if self.pomo_focus {
+            self.full.value("pomoFocus").parse::<f32>().unwrap_or(25.0) * 60.0
+        } else {
+            self.full.value("pomoBreak").parse::<f32>().unwrap_or(5.0) * 60.0
+        }
+    }
+    fn add_todo(&mut self) {
+        let task = self.full.todo_input.trim().to_string();
+        if !task.is_empty() {
+            self.todos.push((false, task));
+            self.full.todo_input.clear();
+            save_state(self.water_ml, &self.todos);
+        }
+    }
+    fn ai_click(&mut self, cx: f32, cy: f32, x: f32, w: f32) -> bool {
+        if !self.full.ai_chat {
+            if hit(cx, cy, x + 64.0, 19.0, w - 140.0, 40.0) {
+                self.focus_field("ai");
+                return true;
+            }
+            if (cx - (x + w - 42.0)).hypot(cy - 39.0) <= 22.0 {
+                self.send_ai();
+                return true;
+            }
+            return false;
+        }
+        let pad = 40.0;
+        if hit(cx, cy, x + pad, 48.0, 104.0, 30.0) {
+            self.full.ai_provider = (self.full.ai_provider + 1) % PROVIDERS.len();
+            self.full.ai_model = DEFAULT_MODELS[self.full.ai_provider].into();
+            self.full.save();
+            return true;
+        }
+        if hit(cx, cy, x + pad + 112.0, 48.0, 190.0, 30.0) {
+            self.focus_field("ai_model");
+            return true;
+        }
+        if hit(cx, cy, x + pad + 310.0, 48.0, w - pad * 2.0 - 310.0, 30.0) {
+            self.focus_field("ai_key");
+            return true;
+        }
+        let iy = self.h - 118.0;
+        if hit(cx, cy, x + pad, iy, 92.0, 40.0) {
+            self.full.ai_msgs.clear();
+            self.full.ai_chat = false;
+            self.full.page_scroll = 0.0;
+            return true;
+        }
+        if hit(cx, cy, x + pad + 100.0, iy, 40.0, 40.0) {
+            self.attach_ai();
+            return true;
+        }
+        if hit(cx, cy, x + pad + 148.0, iy, w - pad * 2.0 - 204.0, 40.0) {
+            self.focus_field("ai");
+            return true;
+        }
+        if (cx - (x + w - pad - 24.0)).hypot(cy - (iy + 20.0)) <= 23.0 {
+            self.send_ai();
+            return true;
+        }
+        self.start_list_drag(cx, cy);
+        true
+    }
+
+    /* Keyboard: WM_CHAR + WM_KEYDOWN saat field fokus. */
+    pub fn full_char(&mut self, code: u32) {
+        if self.full.focus.is_empty() || code < 32 {
+            return;
+        }
+        let Some(ch) = char::from_u32(code) else { return };
+        match self.full.focus {
+            "todo" => self.full.todo_input.push(ch),
+            "ai" => self.full.ai_input.push(ch),
+            "ai_model" => self.full.ai_model.push(ch),
+            "ai_key" => self.full.ai_key.push(ch),
+            "clip_search" => self.full.clip_search.push(ch),
+            "cal_url" => self.full.cal_url.push(ch),
+            "timer_custom" => {
+                if ch.is_ascii_digit() && self.full.timer_custom.len() < 3 {
+                    self.full.timer_custom.push(ch);
+                }
+            }
+            "note" => {
+                let i = self.full.note_idx;
+                if let Some(n) = self.full.notes.get_mut(i) {
+                    n.push(ch);
+                }
+            }
+            "tr_in" => self.full.tr_in.push(ch),
+            "ocr" => self.full.ocr_text.push(ch),
+            _ => {}
+        }
+        self.full.needs_draw = true;
+    }
+    pub fn full_key(&mut self, vk: usize) {
+        // Ctrl+V paste di field teks / OCR
+        let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+        if ctrl && vk == 0x56 {
+            if self.page == 9 {
+                self.ocr_paste();
+            } else if let Some(t) = clip_get() {
+                for ch in t.chars().take(4000) {
+                    if ch == '\n' {
+                        self.full_key(0x0D);
+                    } else if (ch as u32) >= 32 {
+                        self.full_char(ch as u32);
+                    }
+                }
+            }
+            self.full.needs_draw = true;
+            return;
+        }
+        match vk {
+            0x08 => {
+                // Backspace
+                match self.full.focus {
+                    "todo" => { self.full.todo_input.pop(); }
+                    "ai" => { self.full.ai_input.pop(); }
+                    "ai_model" => { self.full.ai_model.pop(); }
+                    "ai_key" => { self.full.ai_key.pop(); }
+                    "clip_search" => { self.full.clip_search.pop(); }
+                    "cal_url" => { self.full.cal_url.pop(); }
+                    "timer_custom" => { self.full.timer_custom.pop(); }
+                    "note" => {
+                        let i = self.full.note_idx;
+                        if let Some(n) = self.full.notes.get_mut(i) { n.pop(); }
+                    }
+                    "tr_in" => { self.full.tr_in.pop(); }
+                    "ocr" => { self.full.ocr_text.pop(); }
+                    _ => {}
+                }
+            }
+            0x0D => {
+                // Enter
+                match self.full.focus {
+                    "todo" => self.add_todo(),
+                    "ai" => self.send_ai(),
+                    "cal_url" => self.import_calendar(),
+                    "timer_custom" => {
+                        if let Ok(mins) = self.full.timer_custom.parse::<f32>() {
+                            if (1.0..=600.0).contains(&mins) {
+                                self.full.timer_total = mins * 60.0;
+                                self.full.timer_left = self.full.timer_total;
+                                self.full.timer_running = false;
+                                self.full.save();
+                            }
+                        }
+                        self.full.timer_custom.clear();
+                        self.full.focus = "";
+                    }
+                    "note" => {
+                        let i = self.full.note_idx;
+                        if let Some(n) = self.full.notes.get_mut(i) {
+                            n.push('\n');
+                        }
+                        self.full.save();
+                    }
+                    "tr_in" => self.full.tr_in.push('\n'),
+                    "ocr" => self.full.ocr_text.push('\n'),
+                    "ai_model" | "ai_key" => {
+                        self.full.save();
+                        self.full.focus = "";
+                    }
+                    _ => {}
+                }
+            }
+            0x1B => {
+                if self.full.all_open {
+                    self.full.all_open = false;
+                } else {
+                    self.full.focus = "";
+                    self.full.save();
+                }
+            }
+            _ => {}
+        }
+        self.full.needs_draw = true;
+    }
+
+    pub fn full_drop(&mut self, hdrop: usize) {
+        use windows::Win32::UI::Shell::*;
+        unsafe {
+            let hd = HDROP(hdrop as *mut std::ffi::c_void);
+            let count = DragQueryFileW(hd, 0xFFFFFFFF, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hd, i, None);
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let got = DragQueryFileW(hd, i, Some(&mut buf));
+                if got > 0 {
+                    let path = String::from_utf16_lossy(&buf[..got as usize]);
+                    if self.page == 9 {
+                        self.ocr_file(&path);
+                    } else if !self.full.shelf.contains(&path) {
+                        self.full.shelf.push(path);
+                    }
+                }
+            }
+            DragFinish(hd);
+        }
+        self.full.save();
+        if self.page != 9 {
+            self.goto(3);
+            self.expanded = true;
+        }
+        self.full.needs_draw = true;
+    }
+}
+
+pub fn open_path(path: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    unsafe {
+        let p: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()),
+                              None, None, SW_SHOWNORMAL);
+    }
+}
+
+/* ================= data + jaringan ================= */
+
+impl State {
+    pub fn ensure_data(&mut self) {
+        let now = now_tick();
+        if (self.page == 6 || self.page == 14)
+            && (self.full.weather.is_none() || now - self.full.weather_at > 900_000) {
+            self.full.weather_at = now;
+            let tx = self.full.weather_tx.clone();
+            std::thread::spawn(move || {
+                let json = https_get("api.open-meteo.com",
+                    "/v1/forecast?latitude=-5.36&longitude=104.97&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FJakarta&forecast_days=1");
+                let out = json.as_deref().and_then(|j| {
+                    let temp = json_num(j, "temperature_2m")? as f32;
+                    let code = json_num(j, "weather_code")? as i32;
+                    // daily arrays: ambil angka pertama setelah key
+                    let hi = json_array_first(j, "temperature_2m_max").unwrap_or(temp);
+                    let lo = json_array_first(j, "temperature_2m_min").unwrap_or(temp);
+                    Some((temp, hi, lo, code))
+                });
+                let _ = tx.send(out);
+            });
+        }
+        if (self.page == 7 || self.page == 6)
+            && (self.full.prayer.is_empty() || now - self.full.prayer_at > 3_600_000) {
+            self.full.prayer_at = now;
+            let tx = self.full.prayer_tx.clone();
+            let (y, m, d, _, _) = today_ymd();
+            let (lat, lon) = match self.full.value("prayerCity").as_str() {
+                "Bandar Lampung" => (-5.45, 105.27),
+                "Jakarta" => (-6.21, 106.85),
+                "Surabaya" => (-7.26, 112.74),
+                "Medan" => (3.59, 98.67),
+                "Makassar" => (-5.15, 119.43),
+                _ => (-5.36, 104.97),
+            };
+            std::thread::spawn(move || {
+                let path = format!(
+                    "/v1/timings/{d:02}-{m:02}-{y}?latitude={lat}&longitude={lon}&method=20");
+                let json = https_get("api.aladhan.com", &path);
+                let mut out = Vec::new();
+                if let Some(j) = json.as_deref() {
+                    for name in ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"] {
+                        if let Some(t) = json_string(j, name) {
+                            out.push((name.to_string(),
+                                      t.get(..5).unwrap_or(&t).to_string()));
+                        }
+                    }
+                }
+                let _ = tx.send(out);
+            });
+        }
+    }
+
+    pub fn send_ai(&mut self) {
+        let prompt = self.full.ai_input.trim().to_string();
+        if prompt.is_empty() || self.full.ai_busy {
+            return;
+        }
+        self.full.ai_input.clear();
+        self.full.ai_chat = true;
+        self.full.ai_msgs.push((true, prompt.clone()));
+        self.full.page_scroll = f32::MAX / 2.0;
+        let provider = self.full.ai_provider;
+        let model = if self.full.ai_model.trim().is_empty() {
+            DEFAULT_MODELS[provider].to_string()
+        } else {
+            self.full.ai_model.trim().to_string()
+        };
+        let key = self.full.ai_key.trim().to_string();
+        if provider != 3 && key.is_empty() {
+            self.full.ai_msgs.push((false,
+                "Add an API key above to start. It is stored only on this PC.".into()));
+            return;
+        }
+        self.full.ai_busy = true;
+        let history: Vec<(bool, String)> = self.full.ai_msgs.iter()
+            .rev().take(12).rev().cloned().collect();
+        let tx = self.full.ai_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ai_request(provider, &model, &key, &history));
+        });
+        self.full.needs_draw = true;
+    }
+
+    pub fn do_translate(&mut self) {
+        let text = self.full.tr_in.trim().to_string();
+        if text.is_empty() || self.full.tr_busy {
+            return;
+        }
+        self.full.tr_busy = true;
+        let from = LANGS[self.full.tr_from];
+        let to = LANGS[self.full.tr_to];
+        let provider = self.full.ai_provider;
+        let model = if self.full.ai_model.trim().is_empty() {
+            DEFAULT_MODELS[provider].to_string()
+        } else {
+            self.full.ai_model.trim().to_string()
+        };
+        let key = self.full.ai_key.trim().to_string();
+        let tx = self.full.tr_tx.clone();
+        std::thread::spawn(move || {
+            let out = if provider != 3 && !key.is_empty() {
+                let prompt = format!(
+                    "Translate this text from {} to {}. Reply with only the translation.\n\n{}",
+                    from.1, to.1, text);
+                ai_request(provider, &model, &key, &[(true, prompt)])
+            } else {
+                // MyMemory gratis tanpa key
+                let path = format!("/get?q={}&langpair={}|{}",
+                    url_encode(&text), from.0, to.0);
+                match https_get("api.mymemory.translated.net", &path) {
+                    Some(j) => json_string(&j, "translatedText")
+                        .ok_or_else(|| "Translation failed.".to_string()),
+                    None => Err("Translation failed. Check your connection.".into()),
+                }
+            };
+            let _ = tx.send(out);
+        });
+        self.full.needs_draw = true;
+    }
+
+    pub fn import_calendar(&mut self) {
+        let url = self.full.cal_url.trim().to_string();
+        if url.is_empty() {
+            self.full.cal_status =
+                "Paste the secret iCal address (https://calendar.google.com/calendar/ical/…/basic.ics).".into();
+            return;
+        }
+        self.full.cal_status = "Importing…".into();
+        self.full.save();
+        let tx = self.full.cal_tx.clone();
+        std::thread::spawn(move || {
+            let out = fetch_ics(&url).map(|text| parse_ics(&text));
+            let _ = tx.send(out);
+        });
+        self.full.needs_draw = true;
+    }
+
+    pub fn ocr_paste(&mut self) {
+        // Gambar clipboard (CF_DIB) -> BMP bytes -> AI vision bila
+        // ada key; tanpa key beri tahu jujur.
+        match clip_image_bmp() {
+            Some(bytes) => self.ocr_bytes(bytes, "image/bmp"),
+            None => {
+                if let Some(t) = clip_get() {
+                    self.full.ocr_text = t;
+                    self.full.ocr_status = "Pasted text. Edit it below.".into();
+                } else {
+                    self.full.ocr_status =
+                        "No image on the clipboard. Copy a screenshot first (Win+Shift+S).".into();
+                }
+            }
+        }
+        self.full.needs_draw = true;
+    }
+    pub fn ocr_file(&mut self, path: &str) {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let mime = if path.to_lowercase().ends_with(".png") {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                };
+                self.ocr_bytes(bytes, mime);
+            }
+            Err(_) => {
+                self.full.ocr_status = "Could not read that file.".into();
+            }
+        }
+        self.full.needs_draw = true;
+    }
+    fn ocr_bytes(&mut self, bytes: Vec<u8>, mime: &str) {
+        let provider = self.full.ai_provider;
+        let key = self.full.ai_key.trim().to_string();
+        if provider == 3 || key.is_empty() {
+            self.full.ocr_status =
+                "Image received. Add an AI API key on the Ask AI page to read it, or paste text.".into();
+            return;
+        }
+        self.full.ocr_status = "Reading image…".into();
+        let model = if self.full.ai_model.trim().is_empty() {
+            DEFAULT_MODELS[provider].to_string()
+        } else {
+            self.full.ai_model.trim().to_string()
+        };
+        let tx = self.full.tr_tx.clone();
+        let b64 = base64(&bytes);
+        let mime = mime.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(ai_vision(provider, &model, &key, &b64, &mime));
+        });
+        self.full.tr_busy = true;
+        self.full.ocr_pending = true;
+    }
+
+    /* Dipanggil tiap tick dari step utama. */
+    pub fn full_step(&mut self, hwnd: HWND, dt: f32) {
+        let now = now_tick();
+        // Timer
+        if self.full.timer_running {
+            self.full.timer_left -= dt;
+            self.full.needs_draw = true;
+            if self.full.timer_left <= 0.0 {
+                self.full.timer_left = 0.0;
+                self.full.timer_running = false;
+                beep();
+                let mins = (self.full.timer_total / 60.0) as u32;
+                self.toast("Timer done",
+                           &format!("{}:{:02} countdown finished.",
+                                    mins, (self.full.timer_total % 60.0) as u32));
+                self.expanded = true;
+            }
+        }
+        // Pomodoro selesai -> toast (step utama sudah ganti fase)
+        // Clipboard capture (default off)
+        if self.full.on("clipboardCapture") && now - self.full.clip_poll_at > 1000 {
+            self.full.clip_poll_at = now;
+            if let Some(t) = clip_get() {
+                if t != self.full.last_clip {
+                    self.full.last_clip = t.clone();
+                    if !self.full.clip.iter().any(|(_, x)| *x == t) {
+                        self.full.clip.insert(0, (false, t));
+                        self.full.clip.truncate(60);
+                        self.full.save();
+                        self.full.needs_draw = true;
+                    }
+                }
+            }
+        }
+        // Hasil jaringan
+        while let Ok(out) = self.full.weather_rx.try_recv() {
+            match out {
+                Some(w) => {
+                    self.full.weather = Some(w);
+                    self.full.weather_state = "Partly cloudy";
+                }
+                None => self.full.weather_state = "Could not load weather",
+            }
+            self.full.needs_draw = true;
+        }
+        while let Ok(list) = self.full.prayer_rx.try_recv() {
+            if !list.is_empty() {
+                self.full.prayer = list;
+            }
+            self.full.needs_draw = true;
+        }
+        while let Ok(out) = self.full.ai_rx.try_recv() {
+            self.full.ai_busy = false;
+            match out {
+                Ok(text) => self.full.ai_msgs.push((false, text)),
+                Err(e) => self.full.ai_msgs.push((false, e)),
+            }
+            self.full.page_scroll = f32::MAX / 2.0;
+            self.full.needs_draw = true;
+        }
+        while let Ok(out) = self.full.tr_rx.try_recv() {
+            self.full.tr_busy = false;
+            let was_ocr = self.full.ocr_pending;
+            self.full.ocr_pending = false;
+            match out {
+                Ok(text) => {
+                    if was_ocr {
+                        self.full.ocr_text = text;
+                        self.full.ocr_status = "Done. Edit the text below.".into();
+                    } else {
+                        self.full.tr_out = text;
+                    }
+                }
+                Err(e) => {
+                    if was_ocr {
+                        self.full.ocr_status = e;
+                    } else {
+                        self.full.tr_out = e;
+                    }
+                }
+            }
+            self.full.needs_draw = true;
+        }
+        while let Ok(out) = self.full.cal_rx.try_recv() {
+            match out {
+                Ok(events) if !events.is_empty() => {
+                    let n = events.len();
+                    self.full.cal_events = events;
+                    self.full.cal_status = format!(
+                        "Imported {n} events from Google Calendar. Stored only on this PC.");
+                    self.full.save();
+                }
+                Ok(_) => {
+                    self.full.cal_status =
+                        "No events found in that ICS. Check the URL/file and try again.".into();
+                }
+                Err(e) => {
+                    self.full.cal_status = format!(
+                        "Import failed ({e}). In Google Calendar: Settings → your calendar → Secret address in iCal format. Or download the .ics and use ICS file.");
+                }
+            }
+            self.full.needs_draw = true;
+        }
+        // Toast/HUD kedaluwarsa
+        if let Some((_, _, until)) = self.full.toast_msg {
+            if now > until {
+                self.full.toast_msg = None;
+                self.full.needs_draw = true;
+            }
+        }
+        if let Some((_, _, until)) = self.full.hud {
+            if now > until {
+                self.full.hud = None;
+                self.full.needs_draw = true;
+            }
+        }
+        // HUD volume (hanya bila toggle on, default off)
+        if self.full.on("hudVolume") {
+            if let Some(v) = volume_get() {
+                if self.full.last_vol >= 0.0 && (v - self.full.last_vol).abs() > 0.005
+                    && self.drag != Drag::Volume {
+                    self.full.hud = Some((format!("Volume {}%", (v * 100.0) as i32),
+                                          v, now + 1600));
+                    self.expanded = true;
+                    self.full.needs_draw = true;
+                }
+                self.full.last_vol = v;
+            }
+        }
+        // HUD Caps Lock (default off)
+        if self.full.on("hudCaps") {
+            let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
+            if caps != self.full.caps {
+                self.full.caps = caps;
+                self.full.hud = Some((
+                    if caps { "Caps Lock on".into() } else { "Caps Lock off".into() },
+                    if caps { 1.0 } else { 0.0 }, now + 1600));
+                self.expanded = true;
+                self.full.needs_draw = true;
+            }
+        }
+        // Backup harian (default on): JSON kecil ke Documents
+        if self.full.on("dailyBackup") {
+            let (y, m, d, _, _) = today_ymd();
+            let today = format!("{y}-{m:02}-{d:02}");
+            if self.full.backup_done_day != today {
+                self.full.backup_done_day = today;
+                self.write_backup();
+                self.full.save();
+            }
+        }
+        // Pomodoro fase berganti -> toast bila toggle on
+        if self.pomo_focus != self.full.prev_pomo_focus {
+            self.full.prev_pomo_focus = self.pomo_focus;
+            if self.full.on("pomoNotify") || self.full.on("catReminders") {
+                beep();
+                self.toast(if self.pomo_focus { "Break done" } else { "Focus done" },
+                           if self.pomo_focus { "Back to focus." }
+                           else { "Take a break." });
+                self.expanded = true;
+            }
+        }
+        // Reminder water/prayer (cek tiap menit)
+        if now - self.full.reminder_at > 60_000 {
+            self.full.reminder_at = now;
+            let (_, _, _, hh, mm) = today_ymd();
+            if self.full.on("waterReminder") && (8..18).contains(&hh) && mm == 0 {
+                let goal: u32 = self.full.value("waterGoal").parse().unwrap_or(1500);
+                if self.water_ml < goal {
+                    self.toast("Time to drink",
+                               &format!("{} ml of {} ml today.", self.water_ml, goal));
+                    self.expanded = true;
+                }
+            }
+            if self.full.on("prayerReminder") || self.full.on("prayerEarly") {
+                let now_min = hh as i32 * 60 + mm as i32;
+                for (name, time) in self.full.prayer.clone() {
+                    if let Some(t) = parse_hhmm(&time) {
+                        if (self.full.on("prayerReminder") && t == now_min)
+                            || (self.full.on("prayerEarly") && t - 10 == now_min) {
+                            self.toast(&format!("{name} {time}"),
+                                       "Prayer time in Pringsewu.");
+                            self.expanded = true;
+                        }
+                    }
+                }
+            }
+        }
+        // Shortcut global (default off)
+        {
+            let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+            let alt = unsafe { GetAsyncKeyState(0x12) } < 0;
+            let space = unsafe { GetAsyncKeyState(0x20) } < 0;
+            let tkey = unsafe { GetAsyncKeyState(0x54) } < 0;
+            let down = ctrl && alt && (space || tkey);
+            if down && !self.full.shortcut_down {
+                if space && self.full.on("aiShortcut") {
+                    self.expanded = true;
+                    self.goto(5);
+                    self.focus_field("ai");
+                } else if tkey && self.full.on("ocrShortcut") {
+                    self.expanded = true;
+                    self.goto(9);
+                }
+            }
+            self.full.shortcut_down = down;
+        }
+        // Settings window ikut digambar ulang
+        if self.full.settings_hwnd != 0 && self.full.needs_draw {
+            let sh = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
+            self.draw_settings(sh);
+        }
+        let _ = hwnd;
+    }
+
+    pub fn write_backup(&self) {
+        let docs = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+        let dir = std::path::Path::new(&docs)
+            .join("Documents").join("Notch Island Backups");
+        let _ = std::fs::create_dir_all(&dir);
+        let (y, m, d, _, _) = today_ymd();
+        let path = dir.join(format!("notch-native-{y}-{m:02}-{d:02}.json"));
+        // API key tidak pernah masuk backup.
+        let mut out = String::from("{\n");
+        out += &format!("\"water_ml\": {},\n\"todos\": [", self.water_ml);
+        for (i, (done, task)) in self.todos.iter().enumerate() {
+            if i > 0 { out += ", "; }
+            out += &format!("{{\"done\": {}, \"task\": \"{}\"}}",
+                            done, json_escape(task));
+        }
+        out += "],\n\"notes\": [";
+        for (i, n) in self.full.notes.iter().enumerate() {
+            if i > 0 { out += ", "; }
+            out += &format!("\"{}\"", json_escape(n));
+        }
+        out += &format!("],\n\"notifications\": {}\n}}\n", self.history.len());
+        let _ = std::fs::write(path, out);
+        // Simpan 7 terakhir
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut files: Vec<_> = entries.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
+                .collect();
+            files.sort();
+            while files.len() > 7 {
+                let _ = std::fs::remove_file(files.remove(0));
+            }
+        }
+    }
+}
+
+pub fn json_array_first(json: &str, key: &str) -> Option<f32> {
+    let pat = format!("\"{key}\":[");
+    let start = json.find(&pat)? + pat.len();
+    let rest = json[start..].trim_start();
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+pub fn ai_request(provider: usize, model: &str, key: &str,
+                  history: &[(bool, String)]) -> std::result::Result<String, String> {
+    match provider {
+        0 => {
+            // Gemini
+            let mut parts = String::new();
+            for (is_user, msg) in history {
+                if !parts.is_empty() { parts += ","; }
+                parts += &format!("{{\"role\":\"{}\",\"parts\":[{{\"text\":\"{}\"}}]}}",
+                    if *is_user { "user" } else { "model" }, json_escape(msg));
+            }
+            let body = format!("{{\"contents\":[{parts}]}}");
+            let path = format!("/v1beta/models/{model}:generateContent");
+            let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
+            let json = https_post("generativelanguage.googleapis.com", &path,
+                                  &headers, &body)
+                .ok_or("Could not reach Gemini. Check your connection.")?;
+            json_string(&json, "text")
+                .ok_or_else(|| ai_error(&json, "Gemini"))
+        }
+        1 => {
+            let mut msgs = String::new();
+            for (is_user, msg) in history {
+                if !msgs.is_empty() { msgs += ","; }
+                msgs += &format!("{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                    if *is_user { "user" } else { "assistant" }, json_escape(msg));
+            }
+            let body = format!("{{\"model\":\"{}\",\"messages\":[{msgs}]}}",
+                               json_escape(model));
+            let headers = format!(
+                "Content-Type: application/json\r\nAuthorization: Bearer {key}\r\n");
+            let json = https_post("api.openai.com", "/v1/chat/completions",
+                                  &headers, &body)
+                .ok_or("Could not reach OpenAI. Check your connection.")?;
+            json_string(&json, "content")
+                .ok_or_else(|| ai_error(&json, "OpenAI"))
+        }
+        2 => {
+            let mut msgs = String::new();
+            for (is_user, msg) in history {
+                if !msgs.is_empty() { msgs += ","; }
+                msgs += &format!("{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                    if *is_user { "user" } else { "assistant" }, json_escape(msg));
+            }
+            let body = format!(
+                "{{\"model\":\"{}\",\"max_tokens\":1024,\"messages\":[{msgs}]}}",
+                json_escape(model));
+            let headers = format!(
+                "Content-Type: application/json\r\nx-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n");
+            let json = https_post("api.anthropic.com", "/v1/messages",
+                                  &headers, &body)
+                .ok_or("Could not reach Claude. Check your connection.")?;
+            json_string(&json, "text")
+                .ok_or_else(|| ai_error(&json, "Claude"))
+        }
+        _ => {
+            // Ollama lokal http://localhost:11434 (tanpa TLS: pakai
+            // WinHTTP non-secure lewat https_post tidak bisa; beri
+            // pesan jujur bila gagal)
+            let prompt = history.last().map(|x| x.1.clone()).unwrap_or_default();
+            let body = format!("{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false}}",
+                               json_escape(model), json_escape(&prompt));
+            match http_post_local(11434, "/api/generate", &body) {
+                Some(json) => json_string(&json, "response")
+                    .ok_or_else(|| "Ollama returned no text.".to_string()),
+                None => Err("Could not reach Ollama at localhost:11434. Is it running?".into()),
+            }
+        }
+    }
+}
+
+pub fn ai_error(json: &str, who: &str) -> String {
+    if let Some(msg) = json_string(json, "message") {
+        format!("{who} error: {}", truncate(&msg, 140))
+    } else {
+        format!("{who} returned no text. Check the model and API key.")
+    }
+}
+
+pub fn ai_vision(provider: usize, model: &str, key: &str,
+                 b64: &str, mime: &str) -> std::result::Result<String, String> {
+    let prompt = "Read all text in this image exactly. Reply with only the text.";
+    match provider {
+        0 => {
+            let body = format!(
+                "{{\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":\"{prompt}\"}},{{\"inline_data\":{{\"mime_type\":\"{mime}\",\"data\":\"{b64}\"}}}}]}}]}}");
+            let path = format!("/v1beta/models/{model}:generateContent");
+            let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
+            let json = https_post("generativelanguage.googleapis.com", &path,
+                                  &headers, &body)
+                .ok_or("Could not reach Gemini.")?;
+            json_string(&json, "text").ok_or_else(|| ai_error(&json, "Gemini"))
+        }
+        1 => {
+            let body = format!(
+                "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{prompt}\"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:{mime};base64,{b64}\"}}}}]}}]}}",
+                json_escape(model));
+            let headers = format!(
+                "Content-Type: application/json\r\nAuthorization: Bearer {key}\r\n");
+            let json = https_post("api.openai.com", "/v1/chat/completions",
+                                  &headers, &body)
+                .ok_or("Could not reach OpenAI.")?;
+            json_string(&json, "content").ok_or_else(|| ai_error(&json, "OpenAI"))
+        }
+        2 => {
+            let body = format!(
+                "{{\"model\":\"{}\",\"max_tokens\":1024,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{mime}\",\"data\":\"{b64}\"}}}},{{\"type\":\"text\",\"text\":\"{prompt}\"}}]}}]}}",
+                json_escape(model));
+            let headers = format!(
+                "Content-Type: application/json\r\nx-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n");
+            let json = https_post("api.anthropic.com", "/v1/messages",
+                                  &headers, &body)
+                .ok_or("Could not reach Claude.")?;
+            json_string(&json, "text").ok_or_else(|| ai_error(&json, "Claude"))
+        }
+        _ => Err("OCR needs a cloud AI key (Gemini/OpenAI/Claude).".into()),
+    }
+}
+
+pub fn http_post_local(port: u16, path: &str, body: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len());
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    resp.split_once("\r\n\r\n").map(|x| x.1.to_string())
+}
+
+pub fn base64(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else { '=' });
+        out.push(if chunk.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub fn clip_image_bmp() -> Option<Vec<u8>> {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        // CF_DIB = 8: BITMAPINFOHEADER + piksel; bungkus jadi BMP
+        if let Ok(h) = GetClipboardData(8) {
+            let size = GlobalSize(HGLOBAL(h.0));
+            let ptr = GlobalLock(HGLOBAL(h.0));
+            if !ptr.is_null() && size > 40 && size < 20_000_000 {
+                let dib = std::slice::from_raw_parts(ptr as *const u8, size);
+                let header_size = u32::from_le_bytes(
+                    dib[0..4].try_into().unwrap_or([40, 0, 0, 0])) as usize;
+                let mut bmp = Vec::with_capacity(size + 14);
+                bmp.extend_from_slice(b"BM");
+                bmp.extend_from_slice(&((size + 14) as u32).to_le_bytes());
+                bmp.extend_from_slice(&[0, 0, 0, 0]);
+                bmp.extend_from_slice(&((14 + header_size) as u32).to_le_bytes());
+                bmp.extend_from_slice(dib);
+                out = Some(bmp);
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+pub fn fetch_ics(url: &str) -> std::result::Result<String, String> {
+    let rest = url.strip_prefix("https://")
+        .ok_or("URL must start with https://")?;
+    let (host, path) = rest.split_once('/')
+        .ok_or("That does not look like an ICS URL.")?;
+    https_get(host, &format!("/{path}"))
+        .ok_or_else(|| "network error".to_string())
+}
+
+pub fn parse_ics(text: &str) -> Vec<(i64, String)> {
+    // Unfold baris lanjutan, ambil SUMMARY + DTSTART per VEVENT.
+    let unfolded = text.replace("\r\n ", "").replace("\n ", "");
+    let mut events = Vec::new();
+    let mut title = String::new();
+    let mut start: Option<i64> = None;
+    for line in unfolded.lines() {
+        let line = line.trim_end();
+        if line == "BEGIN:VEVENT" {
+            title.clear();
+            start = None;
+        } else if let Some(v) = line.strip_prefix("SUMMARY:") {
+            title = v.replace("\\,", ",").replace("\\n", " ");
+        } else if line.starts_with("DTSTART") {
+            if let Some((_, v)) = line.split_once(':') {
+                start = parse_ics_time(v.trim());
+            }
+        } else if line == "END:VEVENT" {
+            if let Some(t) = start {
+                events.push((t, if title.is_empty() {
+                    "(no title)".into()
+                } else {
+                    title.clone()
+                }));
+            }
+        }
+    }
+    events.sort();
+    events
+}
+
+pub fn parse_ics_time(v: &str) -> Option<i64> {
+    // 20261226T133000 / 20261226T133000Z / 20261226 (all-day)
+    let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 8 {
+        return None;
+    }
+    let y: i64 = digits[0..4].parse().ok()?;
+    let m: i64 = digits[4..6].parse().ok()?;
+    let d: i64 = digits[6..8].parse().ok()?;
+    let (hh, mm) = if digits.len() >= 12 {
+        (digits[8..10].parse::<i64>().ok()?,
+         digits[10..12].parse::<i64>().ok()?)
+    } else {
+        (0, 0)
+    };
+    // Z = UTC; Indonesia WIB = UTC+7 (asumsi lokal Aru)
+    let offset = if v.ends_with('Z') { 7 * 60 } else { 0 };
+    Some(days_from_civil(y, m, d) * 1440 + hh * 60 + mm + offset)
+}
+
+/* ================= Settings dedicated window ================= */
+
+pub const SETTINGS_MENUS: [(&str, (f32, f32, f32)); 18] = [
+    ("General", (0.55, 0.55, 0.58)),
+    ("Display", (0.04, 0.52, 1.00)),
+    ("Pages", (0.75, 0.35, 0.95)),
+    ("Appearance", (0.98, 0.31, 0.42)),
+    ("Music and lyrics", (1.00, 0.27, 0.23)),
+    ("Notifications", (1.00, 0.41, 0.38)),
+    ("Widgets", (0.39, 0.82, 1.00)),
+    ("Ask AI", (0.75, 0.35, 0.95)),
+    ("To-do", (0.19, 0.82, 0.35)),
+    ("Pomodoro", (1.00, 0.27, 0.23)),
+    ("Water", (0.30, 0.70, 1.00)),
+    ("Prayer", (0.20, 0.83, 0.65)),
+    ("Shelf", (1.00, 0.62, 0.04)),
+    ("Clipboard & OCR", (0.25, 0.78, 0.88)),
+    ("HUD & popups", (1.00, 0.58, 0.00)),
+    ("Backup", (0.56, 0.56, 0.58)),
+    ("Help", (0.04, 0.52, 1.00)),
+    ("About", (0.78, 0.64, 0.29)),
+];
+
+pub enum Row {
+    Toggle(&'static str, &'static str, &'static str),
+    Cycle(&'static str, &'static str, &'static [&'static str]),
+    Action(&'static str, &'static str),
+    Info(&'static str),
+}
+
+pub fn settings_rows(menu: usize) -> Vec<Row> {
+    match menu {
+        0 => vec![
+            Row::Toggle("Start with Windows", "Open Notch Island when you sign in.", "autostart"),
+            Row::Toggle("Mascot", "Show the cat in the idle pill.", "mascot"),
+            Row::Toggle("Hide in full screen", "Hide the notch while a full-screen app or game runs.", "hideFullscreen"),
+            Row::Toggle("Reminder sounds", "Play a sound with reminders.", "reminderSounds"),
+            Row::Cycle("Notch size", "notchSize", &["auto", "100", "115", "130", "150"]),
+        ],
+        1 => vec![
+            Row::Cycle("Display mode", "displayMode", &["standard", "minimalistic"]),
+            Row::Cycle("Ring next to clock", "ringMode", &["auto", "battery", "water", "todo", "off"]),
+            Row::Toggle("Click-through", "Clicks pass through the idle pill.", "clickThrough"),
+            Row::Toggle("Idle cat only", "Shrink to just the cat after idle time.", "idleCat"),
+        ],
+        2 => vec![
+            Row::Toggle("Today page", "Show the Today summary page.", "todayPage"),
+            Row::Toggle("Page icons", "Show icons in the dock.", "pageIcons"),
+            Row::Info("Pages can be opened from the All grid in the dock. Settings stays pinned on the right."),
+        ],
+        3 => vec![
+            Row::Cycle("Appearance", "appearance", &["classic", "floating", "glass"]),
+            Row::Toggle("Open on click", "Open the panel on click instead of hover.", "openOnClick"),
+            Row::Toggle("Motion blur", "Blur page transitions (uses more GPU).", "motionBlur"),
+        ],
+        4 => vec![
+            Row::Toggle("Show lyrics", "Allow the lyric toggle on the Music page.", "showLyrics"),
+            Row::Toggle("Equalizer", "Show the equalizer while music plays.", "equalizer"),
+            Row::Info("Lyrics appear only after you press the quote button. Title, artist and duration are sent to LRCLIB."),
+        ],
+        5 => vec![
+            Row::Toggle("Show notifications", "Pop new Windows notifications in the pill.", "showNotifs"),
+            Row::Toggle("Message preview", "Show message text in the pill and history.", "notifPreview"),
+            Row::Toggle("Notification bell badge", "Yellow bell when a notification arrives.", "bellBadge"),
+            Row::Action("Clear notification history", "clearHistory"),
+        ],
+        6 => vec![
+            Row::Cycle("Left widget", "widgetLeft", &["weather", "week", "prayer", "water", "focus", "world", "battery", "moon", "countdown"]),
+            Row::Cycle("Right widget", "widgetRight", &["week", "weather", "prayer", "water", "focus", "world", "battery", "moon", "countdown"]),
+            Row::Cycle("Temperature unit", "tempUnit", &["c", "f"]),
+        ],
+        7 => vec![
+            Row::Info("Provider, model and API key are set on the Ask AI page. The key is stored only on this PC and never enters backups."),
+            Row::Toggle("Ask AI shortcut", "Ctrl+Alt+Space opens Ask AI.", "aiShortcut"),
+            Row::Action("Clear AI chat", "clearAi"),
+        ],
+        8 => vec![
+            Row::Toggle("To-do reminders", "Remind about open tasks.", "todoReminder"),
+            Row::Info("Tasks are stored only on this PC."),
+        ],
+        9 => vec![
+            Row::Cycle("Focus minutes", "pomoFocus", &["15", "25", "30", "45", "50"]),
+            Row::Cycle("Break minutes", "pomoBreak", &["5", "10", "15"]),
+            Row::Toggle("Pomodoro notification", "Cat reminder when a session ends.", "pomoNotify"),
+        ],
+        10 => vec![
+            Row::Cycle("Daily goal (ml)", "waterGoal", &["1500", "2000", "2500", "3000"]),
+            Row::Toggle("Water reminder", "Remind you to drink during active hours.", "waterReminder"),
+            Row::Action("Reset today's water", "resetWater"),
+        ],
+        11 => vec![
+            Row::Cycle("City", "prayerCity", &["Pringsewu", "Bandar Lampung", "Jakarta", "Surabaya", "Medan", "Makassar"]),
+            Row::Toggle("Prayer reminder", "Cat reminder at prayer time.", "prayerReminder"),
+            Row::Toggle("Reminder 10 minutes before", "Also remind 10 minutes early.", "prayerEarly"),
+            Row::Info("Times from Aladhan, Kemenag method (20)."),
+        ],
+        12 => vec![
+            Row::Toggle("Remember shelf after restart", "Keep shelf files between restarts.", "shelfRemember"),
+            Row::Action("Clear shelf", "clearShelf"),
+            Row::Info("Drag files onto the pill to add them to the shelf."),
+        ],
+        13 => vec![
+            Row::Toggle("Clipboard capture", "Keep a local clipboard history (max 60).", "clipboardCapture"),
+            Row::Toggle("Smart OCR shortcut", "Ctrl+Alt+T opens OCR.", "ocrShortcut"),
+            Row::Action("Clear clipboard history", "clearClip"),
+        ],
+        14 => vec![
+            Row::Toggle("Volume HUD", "Show a popup when volume changes.", "hudVolume"),
+            Row::Toggle("Brightness HUD", "Show a popup when brightness changes.", "hudBrightness"),
+            Row::Toggle("Caps Lock HUD", "Show a popup when Caps Lock toggles.", "hudCaps"),
+            Row::Toggle("Battery toast", "Toast when charging starts or stops.", "batteryToast"),
+            Row::Toggle("Device toast", "Toast when a device connects.", "deviceToast"),
+            Row::Toggle("Cat reminders", "Cat toast for timer, water and prayer.", "catReminders"),
+        ],
+        15 => vec![
+            Row::Toggle("Daily backup", "Back up once a day to Documents\\Notch Island Backups (keep 7).", "dailyBackup"),
+            Row::Action("Back up now", "backupNow"),
+            Row::Action("Restore latest backup", "restoreBackup"),
+            Row::Info("Backups never contain your API key."),
+        ],
+        16 => vec![
+            Row::Info("Hover the pill to open it. Pin keeps it open. The grid button in the dock shows all pages; the dock scrolls sideways."),
+            Row::Info("Music: quote button toggles synced lyrics; click a lyric line to seek. Volume slider is on the right."),
+            Row::Info("Shelf: drag files onto the pill. Clipboard: turn on capture first. OCR: copy a screenshot, then Ctrl+V on the OCR page."),
+            Row::Info("Ask AI: pick a provider and paste your own API key. Everything else stays on this PC."),
+        ],
+        _ => vec![
+            Row::Info("Notch Island — native build. Free, made by Aru."),
+            Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
+            Row::Action("Exit Notch Island", "exit"),
+        ],
+    }
+}
+
+impl State {
+    pub fn open_settings(&mut self) {
+        unsafe {
+            if self.full.settings_hwnd != 0 {
+                let hwnd = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+                self.draw_settings(hwnd);
+                return;
+            }
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let hinst = HINSTANCE(instance.0);
+            let class_name: Vec<u16> = format!("NotchNativeSettings-{}",
+                GetCurrentProcessId()).encode_utf16().chain(std::iter::once(0)).collect();
+            let class = PCWSTR(class_name.as_ptr());
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst,
+                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: CreateSolidBrush(COLORREF(0)),
+                lpszClassName: class,
+                hIconSm: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(monitor, &mut mi);
+            let sx = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - 816) / 2;
+            let sy = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - 728) / 2;
+            if let Ok(hwnd) = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST, class, w!("Settings — Notch Island"),
+                WS_POPUP, sx, sy, 816, 728, None, None, Some(hinst), None,
+            ) {
+                self.full.settings_hwnd = hwnd.0 as isize;
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+                self.draw_settings(hwnd);
+            }
+        }
+    }
+
+    pub fn draw_settings(&mut self, hwnd: HWND) {
+        unsafe {
+            let rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+            let _ = self.rt.BindDC(self.mem_dc, &rc);
+            self.rt.BeginDraw();
+            self.rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            let a = 1.0f32;
+            self.rrect(0.0, 0.0, 816.0, 728.0, 18.0, color(0.07, 0.07, 0.08, 0.99));
+            // Titlebar
+            self.cat(34.0, 22.0, 0.8, a);
+            self.txt("Settings", 58.0, 12.0, 200.0, 17.0, true, (1.0, 1.0, 1.0), a);
+            self.txt_c("—", 816.0 - 96.0, 10.0, 32.0, 16.0, false, (0.8, 0.8, 0.82), a);
+            self.txt_c("×", 816.0 - 52.0, 8.0, 32.0, 20.0, false, (0.8, 0.8, 0.82), a);
+            // Sidebar 239, 18 menu tanpa scroll
+            self.rrect(0.0, 44.0, 239.0, 684.0, 0.0, color(1.0, 1.0, 1.0, 0.03));
+            for (i, (name, c)) in SETTINGS_MENUS.iter().enumerate() {
+                let ry = 52.0 + i as f32 * 37.0;
+                if i == self.full.settings_menu {
+                    self.rrect(10.0, ry, 219.0, 34.0, 10.0,
+                               color(1.0, 1.0, 1.0, 0.10));
+                }
+                self.rrect(18.0, ry + 5.0, 24.0, 24.0, 7.0, color(c.0, c.1, c.2, a));
+                self.txt_c(&name.chars().next().unwrap_or('•').to_string(),
+                           18.0, ry + 9.0, 24.0, 12.0, true, (1.0, 1.0, 1.0), a);
+                self.txt(name, 52.0, ry + 8.0, 170.0, 13.5,
+                         i == self.full.settings_menu, (1.0, 1.0, 1.0), a);
+            }
+            // Konten
+            let menu = self.full.settings_menu;
+            self.txt(SETTINGS_MENUS[menu].0, 263.0, 58.0, 400.0, 22.0, true,
+                     (1.0, 1.0, 1.0), a);
+            let rows = settings_rows(menu);
+            let mut ry = 102.0 - self.full.settings_scroll;
+            for row in &rows {
+                match row {
+                    Row::Toggle(label, desc, key) => {
+                        self.rrect(263.0, ry, 522.0, 62.0, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.txt(label, 283.0, ry + 10.0, 380.0, 14.5, true,
+                                 (1.0, 1.0, 1.0), a);
+                        self.txt(desc, 283.0, ry + 32.0, 420.0, 12.0, false, GREY, a);
+                        let on = self.full.on(key);
+                        // Switch
+                        self.rrect(785.0 - 52.0, ry + 16.0, 52.0, 30.0, 15.0,
+                                   if on { color(0.19, 0.82, 0.35, a) }
+                                   else { color(0.30, 0.30, 0.32, a) });
+                        self.circle(if on { 785.0 - 15.0 } else { 785.0 - 37.0 },
+                                    ry + 31.0, 12.0, color(1.0, 1.0, 1.0, a), true);
+                        ry += 72.0;
+                    }
+                    Row::Cycle(label, key, options) => {
+                        self.rrect(263.0, ry, 522.0, 62.0, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.txt(label, 283.0, ry + 20.0, 300.0, 14.5, true,
+                                 (1.0, 1.0, 1.0), a);
+                        let val = self.full.value(key);
+                        let shown = if val.is_empty() { options[0] } else { &val };
+                        self.btn(&format!("{shown}  ›"), 785.0 - 150.0, ry + 14.0,
+                                 150.0, 34.0, (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
+                        ry += 72.0;
+                    }
+                    Row::Action(label, _) => {
+                        self.btn(label, 263.0, ry, 260.0, 40.0,
+                                 (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
+                        ry += 52.0;
+                    }
+                    Row::Info(text) => {
+                        let h = self.wrap_height(text, 482.0, 13.0, false) + 28.0;
+                        self.rrect(263.0, ry, 522.0, h, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.text_wrap(text, 283.0, ry + 14.0, 482.0, 13.0, false,
+                                       color(0.85, 0.85, 0.87, a));
+                        ry += h + 10.0;
+                    }
+                }
+            }
+            let _ = self.rt.EndDraw(None, None);
+            // Alpha paksa area settings (layered)
+            if !self.bits.is_null() {
+                let px = std::slice::from_raw_parts_mut(
+                    self.bits, (WIN_W * WIN_H) as usize);
+                for yy in 0..728usize {
+                    for xx in 0..816usize {
+                        let p = &mut px[yy * WIN_W as usize + xx];
+                        if *p >> 24 == 0 {
+                            *p |= 0xF8 << 24;
+                        }
+                    }
+                }
+            }
+            let screen = GetDC(None);
+            let mut dst = POINT { x: 0, y: 0 };
+            let mut src = POINT { x: 0, y: 0 };
+            let mut size = SIZE { cx: 816, cy: 728 };
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            dst.x = wr.left;
+            dst.y = wr.top;
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8, BlendFlags: 0,
+                SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&mut dst),
+                Some(&mut size), Some(self.mem_dc), Some(&mut src),
+                COLORREF(0), Some(&blend), ULW_ALPHA);
+            ReleaseDC(None, screen);
+        }
+    }
+
+    pub fn settings_click(&mut self, cx: f32, cy: f32) {
+        // Minimize / close
+        if cy < 44.0 && cx > 816.0 - 64.0 {
+            let hwnd = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            self.full.settings_hwnd = 0;
+            return;
+        }
+        if cy < 44.0 && cx > 816.0 - 108.0 {
+            let hwnd = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            return;
+        }
+        if cx < 239.0 && cy >= 52.0 {
+            let idx = ((cy - 52.0) / 37.0) as usize;
+            if idx < SETTINGS_MENUS.len() {
+                self.full.settings_menu = idx;
+                self.full.settings_scroll = 0.0;
+            }
+            return;
+        }
+        if cx < 263.0 {
+            return;
+        }
+        let rows = settings_rows(self.full.settings_menu);
+        let mut ry = 102.0 - self.full.settings_scroll;
+        for row in &rows {
+            match row {
+                Row::Toggle(_, _, key) => {
+                    if hit(cx, cy, 263.0, ry, 522.0, 62.0) {
+                        let now = !self.full.on(key);
+                        self.full.set.insert(key.to_string(), now);
+                        self.full.save();
+                        self.apply_setting(key, now);
+                        return;
+                    }
+                    ry += 72.0;
+                }
+                Row::Cycle(_, key, options) => {
+                    if hit(cx, cy, 263.0, ry, 522.0, 62.0) {
+                        let cur = self.full.value(key);
+                        let idx = options.iter().position(|o| *o == cur).unwrap_or(0);
+                        let next = options[(idx + 1) % options.len()];
+                        self.full.val.insert(key.to_string(), next.to_string());
+                        self.full.save();
+                        return;
+                    }
+                    ry += 72.0;
+                }
+                Row::Action(_, action) => {
+                    if hit(cx, cy, 263.0, ry, 260.0, 40.0) {
+                        self.settings_action(action);
+                        return;
+                    }
+                    ry += 52.0;
+                }
+                Row::Info(text) => {
+                    ry += self.wrap_height(text, 482.0, 13.0, false) + 38.0;
+                }
+            }
+        }
+    }
+
+    fn apply_setting(&mut self, key: &str, on: bool) {
+        if key == "autostart" {
+            set_autostart(on);
+        }
+        if key == "clipboardCapture" && on {
+            self.full.last_clip = clip_get().unwrap_or_default();
+        }
+    }
+    fn settings_action(&mut self, action: &str) {
+        match action {
+            "clearHistory" => {
+                self.history.clear();
+                save_history(&self.history);
+            }
+            "clearAi" => self.full.ai_msgs.clear(),
+            "resetWater" => {
+                self.water_ml = 0;
+                save_state(self.water_ml, &self.todos);
+            }
+            "clearShelf" => {
+                self.full.shelf.clear();
+                self.full.save();
+            }
+            "clearClip" => {
+                self.full.clip.clear();
+                self.full.save();
+            }
+            "backupNow" => {
+                self.write_backup();
+                self.toast("Backup done",
+                           "Saved to Documents\\Notch Island Backups.");
+            }
+            "restoreBackup" => self.restore_backup(),
+            "exit" => unsafe {
+                let main = HWND(self.main_hwnd as *mut std::ffi::c_void);
+                let _ = DestroyWindow(main);
+            },
+            _ => {}
+        }
+        self.full.needs_draw = true;
+    }
+
+    pub fn tray_menu(&mut self, hwnd: HWND) {
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            if let Ok(menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(menu, MF_STRING, 1, w!("Settings…"));
+                let _ = AppendMenuW(menu, MF_STRING, 2, w!("All pages"));
+                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Ask AI"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(menu, MF_STRING, 4, w!("About Notch Island"));
+                let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Notch Island"));
+                let _ = SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                         pt.x, pt.y, None, hwnd, None);
+                let _ = DestroyMenu(menu);
+                match cmd.0 {
+                    1 => self.open_settings(),
+                    2 => {
+                        self.expanded = true;
+                        self.full.all_open = true;
+                    }
+                    3 => {
+                        self.expanded = true;
+                        self.goto(5);
+                    }
+                    4 => {
+                        self.full.settings_menu = 17;
+                        self.open_settings();
+                    }
+                    5 => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub fn set_autostart(on: bool) {
+    // HKCU Run key lewat reg.exe (tanpa feature registry tambahan)
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut cmd = std::process::Command::new("reg");
+    if on {
+        cmd.args(["add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                  "/v", "NotchNative", "/t", "REG_SZ", "/d", &exe, "/f"]);
+    } else {
+        cmd.args(["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                  "/v", "NotchNative", "/f"]);
+    }
+    let _ = cmd.output();
+}
+
+pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let cx = (lp.0 & 0xFFFF) as i16 as f32;
+            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    if cy < 44.0 && cx < 816.0 - 108.0 {
+                        // Drag titlebar
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let mut wr = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut wr);
+                        st.full.settings_drag =
+                            Some((pt.x - wr.left, pt.y - wr.top, wr.left, wr.top));
+                        let _ = SetCapture(hwnd);
+                    } else {
+                        st.settings_click(cx, cy);
+                        if st.full.settings_hwnd != 0 {
+                            st.draw_settings(hwnd);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    if let Some((ox, oy, _, _)) = st.full.settings_drag {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST),
+                            pt.x - ox, pt.y - oy, 816, 728,
+                            SWP_NOACTIVATE);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.full.settings_drag = None;
+                }
+            });
+            let _ = ReleaseCapture();
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.full.settings_scroll =
+                        (st.full.settings_scroll - delta / 120.0 * 56.0).clamp(0.0, 600.0);
+                    st.draw_settings(hwnd);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.full.settings_hwnd = 0;
+                }
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+impl State {
+    pub fn widget_card(&mut self, kind: &str, x: f32, y: f32, w: f32, h: f32, a: f32) {
+        match kind {
+            "weather" => self.weather_card(x, y, w, h, a),
+            "week" => self.week_card(x, y, w, h, a, true),
+            _ => {
+                self.card(x, y, w, h, a);
+                let (title, big, sub) = match kind {
+                    "prayer" => {
+                        let (name, time, cd, _) = self.next_prayer();
+                        ("Next prayer", name, format!("{time} · {cd}"))
+                    }
+                    "water" => {
+                        let goal: u32 = self.full.value("waterGoal")
+                            .parse().unwrap_or(1500);
+                        ("Water", format!("{:.1} L", self.water_ml as f32 / 1000.0),
+                         format!("{}% of {:.1} L",
+                                 self.water_ml * 100 / goal.max(1),
+                                 goal as f32 / 1000.0))
+                    }
+                    "focus" => ("Focus today", self.pomo_sessions.to_string(),
+                                "sessions done".into()),
+                    "battery" => {
+                        let (pct, charging) = battery();
+                        ("Battery",
+                         pct.map(|p| format!("{p}%")).unwrap_or("—".into()),
+                         if charging { "Charging".into() } else { "On battery".into() })
+                    }
+                    "moon" => {
+                        let (y, m, d, _, _) = today_ymd();
+                        let age = (days_from_civil(y, m, d) as f64 - 10957.0)
+                            .rem_euclid(29.53);
+                        let illum = ((1.0 - (age / 29.53 * std::f64::consts::TAU).cos())
+                            / 2.0 * 100.0) as i32;
+                        let phase = match age {
+                            a if a < 1.8 => "New moon",
+                            a if a < 5.5 => "Waxing crescent",
+                            a if a < 9.2 => "First quarter",
+                            a if a < 12.9 => "Waxing gibbous",
+                            a if a < 16.6 => "Full moon",
+                            a if a < 20.3 => "Waning gibbous",
+                            a if a < 24.0 => "Last quarter",
+                            _ => "Waning crescent",
+                        };
+                        ("Moon", "🌙".into(), format!("{phase} · {illum}% illuminated"))
+                    }
+                    "countdown" => {
+                        let label = self.full.value("countdownLabel");
+                        let date = self.full.value("countdownDate");
+                        let parts: Vec<i64> = date.split('-')
+                            .filter_map(|p| p.parse().ok()).collect();
+                        let days = if parts.len() == 3 {
+                            let (y, m, d, _, _) = today_ymd();
+                            days_from_civil(parts[0], parts[1], parts[2])
+                                - days_from_civil(y, m, d)
+                        } else { 0 };
+                        ("Countdown", format!("{days}"),
+                         format!("days to {label} · {date}"))
+                    }
+                    "world" => {
+                        let (_, _, _, hh, mm) = today_ymd();
+                        ("World clock",
+                         format!("Jakarta {:02}:{:02}", hh, mm),
+                         format!("Tokyo {:02}:{:02}", (hh + 2) % 24, mm))
+                    }
+                    _ => ("Widgets", "—".into(), String::new()),
+                };
+                self.txt(title, x + 16.0, y + 14.0, w - 32.0, 13.0, true, GREY, a);
+                self.txt(&truncate(&big, 18), x + 16.0, y + 40.0, w - 32.0,
+                         34.0, true, (1.0, 1.0, 1.0), a);
+                self.txt(&truncate(&sub, 36), x + 16.0, y + 86.0, w - 32.0,
+                         13.0, false, (0.78, 0.78, 0.80), a);
+                if kind == "water" {
+                    let goal: u32 = self.full.value("waterGoal")
+                        .parse().unwrap_or(1500);
+                    let f = (self.water_ml as f32 / goal.max(1) as f32).clamp(0.0, 1.0);
+                    self.rrect(x + 16.0, y + h - 34.0, w - 32.0, 7.0, 3.5,
+                               color(0.25, 0.25, 0.27, a));
+                    if f > 0.0 {
+                        self.rrect(x + 16.0, y + h - 34.0,
+                                   ((w - 32.0) * f).max(7.0), 7.0, 3.5,
+                                   page_color(2, a));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn restore_backup(&mut self) {
+        let docs = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+        let dir = std::path::Path::new(&docs)
+            .join("Documents").join("Notch Island Backups");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .map(|e| e.flatten().map(|x| x.path())
+                .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
+                .collect::<Vec<_>>())
+            .unwrap_or_default();
+        files.sort();
+        let Some(path) = files.last() else {
+            self.toast("No backup found", "Back up first, then restore.");
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        if let Some(w) = json_num(&text, "water_ml") {
+            self.water_ml = w as u32;
+        }
+        // Notes: array string setelah "notes":
+        if let Some(start) = text.find("\"notes\": [") {
+            let rest = &text[start + 10..];
+            let mut notes = Vec::new();
+            let mut chars = rest.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == ']' {
+                    break;
+                }
+                if c == '"' {
+                    let mut out = String::new();
+                    while let Some(c2) = chars.next() {
+                        if c2 == '\\' {
+                            match chars.next() {
+                                Some('n') => out.push('\n'),
+                                Some(other) => out.push(other),
+                                None => {}
+                            }
+                        } else if c2 == '"' {
+                            break;
+                        } else {
+                            out.push(c2);
+                        }
+                    }
+                    notes.push(out);
+                }
+            }
+            if !notes.is_empty() {
+                self.full.notes = notes;
+                self.full.note_idx = 0;
+            }
+        }
+        save_state(self.water_ml, &self.todos);
+        self.full.save();
+        self.toast("Backup restored", "Water and notes restored. API key untouched.");
+    }
+}
+
+/* Dialog file native (lampiran AI / ICS). */
+pub fn pick_file(filter: &str) -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::*;
+    use windows::core::PWSTR;
+    unsafe {
+        let mut buf = vec![0u16; 1024];
+        let filter_w: Vec<u16> = filter.encode_utf16().chain([0, 0]).collect();
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: PCWSTR(filter_w.as_ptr()),
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+            ..Default::default()
+        };
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+            Some(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    }
+}
+
+impl State {
+    pub fn attach_ai(&mut self) {
+        let Some(path) = pick_file(
+            "Images and text\0*.png;*.jpg;*.jpeg;*.txt;*.md\0All files\0*.*\0") else {
+            return;
+        };
+        let name = std::path::Path::new(&path).file_name()
+            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let lower = path.to_lowercase();
+        if lower.ends_with(".txt") || lower.ends_with(".md") {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let prompt = if self.full.ai_input.trim().is_empty() {
+                        format!("Summarize this file ({name}):\n\n{}",
+                                truncate(&text, 6000))
+                    } else {
+                        format!("{}\n\nFile {name}:\n{}",
+                                self.full.ai_input.trim(), truncate(&text, 6000))
+                    };
+                    self.full.ai_input = prompt;
+                    self.send_ai();
+                }
+                Err(_) => self.toast("Could not read file", &name),
+            }
+            return;
+        }
+        // Gambar -> vision dengan prompt input (atau deskripsikan)
+        let provider = self.full.ai_provider;
+        let key = self.full.ai_key.trim().to_string();
+        if provider == 3 || key.is_empty() {
+            self.full.ai_msgs.push((false,
+                "Add an API key above to send image attachments.".into()));
+            return;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let prompt = if self.full.ai_input.trim().is_empty() {
+                    format!("Describe this image ({name}).")
+                } else {
+                    self.full.ai_input.trim().to_string()
+                };
+                self.full.ai_input.clear();
+                self.full.ai_msgs.push((true, format!("📎 {name}\n{prompt}")));
+                self.full.ai_busy = true;
+                let model = if self.full.ai_model.trim().is_empty() {
+                    DEFAULT_MODELS[provider].to_string()
+                } else {
+                    self.full.ai_model.trim().to_string()
+                };
+                let mime = if lower.ends_with(".png") { "image/png" } else { "image/jpeg" };
+                let b64 = base64(&bytes);
+                let tx = self.full.ai_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(ai_vision_prompt(
+                        provider, &model, &key, &b64, mime, &prompt));
+                });
+            }
+            Err(_) => self.toast("Could not read file", &name),
+        }
+        self.full.needs_draw = true;
+    }
+}
+
+pub fn ai_vision_prompt(provider: usize, model: &str, key: &str,
+                        b64: &str, mime: &str, prompt: &str)
+                        -> std::result::Result<String, String> {
+    // Sama ai_vision tapi prompt bebas: pakai ulang lewat OCR prompt
+    // bila prompt default, selain itu bangun body per provider.
+    if prompt.starts_with("Read all text") {
+        return ai_vision(provider, model, key, b64, mime);
+    }
+    let p = json_escape(prompt);
+    match provider {
+        0 => {
+            let body = format!(
+                "{{\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":\"{p}\"}},{{\"inline_data\":{{\"mime_type\":\"{mime}\",\"data\":\"{b64}\"}}}}]}}]}}");
+            let path = format!("/v1beta/models/{model}:generateContent");
+            let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
+            let json = https_post("generativelanguage.googleapis.com", &path,
+                                  &headers, &body)
+                .ok_or("Could not reach Gemini.")?;
+            json_string(&json, "text").ok_or_else(|| ai_error(&json, "Gemini"))
+        }
+        1 => {
+            let body = format!(
+                "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{p}\"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:{mime};base64,{b64}\"}}}}]}}]}}",
+                json_escape(model));
+            let headers = format!(
+                "Content-Type: application/json\r\nAuthorization: Bearer {key}\r\n");
+            let json = https_post("api.openai.com", "/v1/chat/completions",
+                                  &headers, &body)
+                .ok_or("Could not reach OpenAI.")?;
+            json_string(&json, "content").ok_or_else(|| ai_error(&json, "OpenAI"))
+        }
+        2 => {
+            let body = format!(
+                "{{\"model\":\"{}\",\"max_tokens\":1024,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{mime}\",\"data\":\"{b64}\"}}}},{{\"type\":\"text\",\"text\":\"{p}\"}}]}}]}}",
+                json_escape(model));
+            let headers = format!(
+                "Content-Type: application/json\r\nx-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n");
+            let json = https_post("api.anthropic.com", "/v1/messages",
+                                  &headers, &body)
+                .ok_or("Could not reach Claude.")?;
+            json_string(&json, "text").ok_or_else(|| ai_error(&json, "Claude"))
+        }
+        _ => Err("Image attachments need a cloud AI key.".into()),
+    }
+}
