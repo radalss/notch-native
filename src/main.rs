@@ -44,6 +44,10 @@ const IDLE_W: f32 = 271.0;
 const IDLE_H: f32 = 44.0;
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
+/* Pill lirik idle melebar mengikuti panjang baris aktif
+   (diukur DirectWrite), dibatasi supaya tetap di dalam jendela. */
+const LYRIC_PILL_MAX_W: f32 = 660.0;
+const LYRIC_PILL_PAD: f32 = 88.0; // thumb+gap kiri 48, eq+gap kanan 40
 const OPEN_H: f32 = 252.0;
 const WM_TRAY: u32 = WM_APP + 1;
 
@@ -123,6 +127,11 @@ struct State {
     lyric_lines: Vec<(f64, String)>,
     lyric_tx: std::sync::mpsc::Sender<(String, &'static str, Vec<(f64, String)>)>,
     lyric_rx: Receiver<(String, &'static str, Vec<(f64, String)>)>,
+    lyric_pill_line: String, // baris yang sudah diukur lebarnya
+    lyric_pill_text: String, // teks tampil (di-ellipsis hanya bila > max)
+    lyric_pill_w: f32,
+    hover_latch: bool, // latch: kursor diam tidak membuka ulang pill
+    last_cursor: (i32, i32),
     art_bmp: Option<(usize, ID2D1Bitmap)>,
 }
 
@@ -691,6 +700,61 @@ impl State {
             }
         }
     }
+    /* Lebar teks asli menurut DirectWrite (font/ukuran sama
+       dengan yang digambar), untuk pill yang melebar otomatis. */
+    fn measure_text(&self, s: &str, size: f32, bold: bool) -> f32 {
+        unsafe {
+            let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            if let Ok(fmt) = self.dwrite.CreateTextFormat(
+                w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"),
+            ) {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let wide: Vec<u16> = s.encode_utf16().collect();
+                if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &fmt, 10000.0, size * 1.6) {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut m).is_ok() && m.width > 0.0 {
+                        return m.width;
+                    }
+                }
+            }
+        }
+        s.chars().count() as f32 * size * 0.52
+    }
+    /* Lebar pill idle: standar, atau mengikuti baris lirik aktif
+       saat lirik on + musik play (thumb + teks + equalizer).
+       Diukur ulang hanya saat baris berganti. */
+    fn idle_width(&mut self) -> f32 {
+        if self.toast.is_some() || !self.lyrics_on || !self.media.playing {
+            return IDLE_W;
+        }
+        let Some((idx, active)) = self.lyric_active() else { return IDLE_W };
+        let line = self.lyric_lines[idx[active]].1.trim().to_string();
+        if line.is_empty() {
+            return IDLE_W;
+        }
+        if line != self.lyric_pill_line {
+            let max_text = LYRIC_PILL_MAX_W - LYRIC_PILL_PAD;
+            let mut text = line.clone();
+            if self.measure_text(&text, 14.5, true) > max_text {
+                // Baris sangat panjang: potong seperlunya + ellipsis
+                // sampai muat di lebar maksimum, bukan 30 karakter.
+                let mut chars: Vec<char> = line.chars().collect();
+                while chars.len() > 8 {
+                    chars.pop();
+                    text = chars.iter().collect::<String>().trim_end().to_string() + "…";
+                    if self.measure_text(&text, 14.5, true) <= max_text {
+                        break;
+                    }
+                }
+            }
+            self.lyric_pill_w = (self.measure_text(&text, 14.5, true) + LYRIC_PILL_PAD)
+                .clamp(IDLE_W, LYRIC_PILL_MAX_W);
+            self.lyric_pill_text = text;
+            self.lyric_pill_line = line;
+        }
+        self.lyric_pill_w
+    }
     fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: D2D1_COLOR_F) {
         unsafe {
             self.rt.FillRoundedRectangle(
@@ -1128,10 +1192,15 @@ impl State {
                     let line = self.lyric_active()
                         .map(|(idx, active)| self.lyric_lines[idx[active]].1.clone())
                         .unwrap_or_default();
+                    // Teks penuh; pill sudah melebar mengikuti baris ini.
+                    let shown = if self.lyric_pill_line == line.trim()
+                        && !self.lyric_pill_text.is_empty() {
+                        self.lyric_pill_text.clone()
+                    } else { line };
                     if !self.draw_art(x + 12.0, h / 2.0 - 14.0, 28.0, a) {
                         self.cat(x + 26.0, h / 2.0, 0.8, a);
                     }
-                    self.text(&truncate(&line, 30), x + 48.0, h / 2.0 - 10.0, w - 88.0,
+                    self.text(&shown, x + 48.0, h / 2.0 - 10.0, w - LYRIC_PILL_PAD,
                               14.5, true, color(1.0, 1.0, 1.0, a),
                               DWRITE_TEXT_ALIGNMENT_LEADING);
                     self.eq(x + w - 30.0, h / 2.0, t, a);
@@ -1264,11 +1333,38 @@ impl State {
             if GetCursorPos(&mut pt).is_ok() {
                 let (px, py, pw, ph) = self.pill_rect(hwnd);
                 let open_w = if self.page == 0 && self.lyrics_on { LYRICS_W } else { OPEN_W };
-                let (hw, hh) = if self.expanded { (open_w, OPEN_H) } else { (pw, ph) };
-                let hx = px + (pw - hw) / 2.0;
-                let inside = (pt.x as f32) >= hx && (pt.x as f32) <= hx + hw
-                    && (pt.y as f32) >= py && (pt.y as f32) <= py + hh;
-                self.expanded = inside || self.pinned || self.drag != Drag::None;
+                let in_rect = |hw: f32, hh: f32| {
+                    let hx = px + (pw - hw) / 2.0;
+                    (pt.x as f32) >= hx && (pt.x as f32) <= hx + hw
+                        && (pt.y as f32) >= py && (pt.y as f32) <= py + hh
+                };
+                let inside_pill = in_rect(pw, ph);
+                // Rect pill idle tujuan (bisa lebih lebar dari panel
+                // saat lirik panjang): latch baru lepas setelah
+                // kursor benar-benar keluar dari rect ini, jadi
+                // pill yang melebar saat collapse / ganti baris
+                // tidak membuka lagi kursor yang diam/wiggle.
+                let idle_target_w = if self.toast.is_none() && self.lyrics_on
+                    && self.media.playing { self.lyric_pill_w } else { IDLE_W };
+                let inside_idle = in_rect(idle_target_w, IDLE_H);
+                if self.expanded {
+                    self.expanded = in_rect(open_w, OPEN_H)
+                        || self.pinned || self.drag != Drag::None;
+                    if !self.expanded {
+                        self.hover_latch = true;
+                    }
+                } else {
+                    if !inside_idle {
+                        self.hover_latch = false;
+                    }
+                    // Pill yang melebar ke bawah kursor diam (ganti
+                    // baris lirik) tidak membuka panel; kursor harus
+                    // bergerak masuk sendiri.
+                    let moved = self.last_cursor != (pt.x, pt.y);
+                    self.expanded = (inside_pill && !self.hover_latch && moved)
+                        || self.pinned || self.drag != Drag::None;
+                }
+                self.last_cursor = (pt.x, pt.y);
             }
         }
         while let Ok(info) = self.media_rx.try_recv() {
@@ -1333,16 +1429,23 @@ impl State {
             }
         }
         let open_w = if self.page == 0 && self.lyrics_on { LYRICS_W } else { OPEN_W };
-        let (tw, th) = if self.expanded { (open_w, OPEN_H) } else { (IDLE_W, IDLE_H) };
+        // Idle melebar otomatis mengikuti baris lirik aktif.
+        let idle_w = self.idle_width();
+        let (tw, th) = if self.expanded { (open_w, OPEN_H) } else { (idle_w, IDLE_H) };
         let (k, c) = (210.0f32, 27.0f32);
+        let prev_dw = tw - self.w;
         self.vw += ((tw - self.w) * k - self.vw * c) * dt;
         self.vh += ((th - self.h) * k - self.vh * c) * dt;
         self.w += self.vw * dt;
         self.h += self.vh * dt;
-        /* Tanpa bounce unhover: saat menyusut, ukuran tidak boleh
-           melewati target lalu expand balik. */
+        /* Tanpa bounce: saat idle, lebar tidak boleh melewati
+           target ke arah mana pun (menyusut ke idle maupun
+           melebar/menyusut mengikuti baris lirik berikutnya). */
         if !self.expanded {
-            if self.w < tw { self.w = tw; self.vw = self.vw.max(0.0); }
+            if prev_dw != 0.0 && (tw - self.w) * prev_dw <= 0.0 {
+                self.w = tw;
+                self.vw = 0.0;
+            }
             if self.h < th { self.h = th; self.vh = self.vh.max(0.0); }
         }
         if (tw - self.w).abs() < 0.4 && self.vw.abs() < 4.0 { self.w = tw; self.vw = 0.0; }
@@ -1968,6 +2071,11 @@ fn run() -> std::result::Result<(), String> {
                 lyric_lines: Vec::new(),
                 lyric_tx,
                 lyric_rx,
+                lyric_pill_line: String::new(),
+                lyric_pill_text: String::new(),
+                lyric_pill_w: IDLE_W,
+                hover_latch: false,
+                last_cursor: (-1, -1),
                 art_bmp: None,
             });
         });
