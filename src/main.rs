@@ -32,6 +32,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MessageBeep, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Ukuran logis sama dengan Notch Island (panel 494, dock 252).
@@ -918,7 +919,7 @@ fn exit_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("Exit Notch Native"));
             let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                     pt.x, pt.y, 0, hwnd, None);
+                                     pt.x, pt.y, None, hwnd, None);
             let _ = DestroyMenu(menu);
             if cmd.0 == 1 {
                 let _ = DestroyWindow(hwnd);
