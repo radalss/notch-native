@@ -26,7 +26,6 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Ukuran logis sama dengan Notch Island (panel 494x215, dock 252).
@@ -62,7 +61,6 @@ struct State {
     last_tick: u64,
     frame_ms: f32,
     second: u16,
-    tracking: bool,
 }
 
 thread_local! {
@@ -303,7 +301,46 @@ impl State {
         }
     }
 
+    /// Rect pill saat ini dalam koordinat layar.
+    fn pill_rect(&self, hwnd: HWND) -> (f32, f32, f32, f32) {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut wr);
+        }
+        let x = wr.left as f32 + (WIN_W as f32 - self.w) / 2.0;
+        (x, wr.top as f32, self.w, self.h)
+    }
+
     fn step(&mut self, hwnd: HWND) {
+        /* Hover TIDAK mengandalkan WM_MOUSEMOVE/WM_MOUSELEAVE:
+           jendela layered per-pixel-alpha hanya menerima pesan
+           mouse di piksel opaque, dan jendela lain di atas pill
+           (mis. Notch Island WebView2 yang juga di tengah atas)
+           bisa menangkap mouse lebih dulu — pill muncul tapi hover
+           tidak pernah sampai, persis laporan di PC Aru. Polling
+           posisi kursor global tiap tick kebal dua-duanya.
+           Area hover: saat expanded pakai ukuran panel penuh
+           (kursor di tepi panel tidak memicu collapse di tengah
+           animasi membuka), saat collapse/idle pakai ukuran pill
+           saat ini (masuk lagi ke panel yang menyusut = buka lagi,
+           diam di idle = tetap idle). */
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let (px, py, pw, ph) = self.pill_rect(hwnd);
+                let (hw, hh) = if self.expanded {
+                    (OPEN_W, OPEN_H)
+                } else {
+                    (pw, ph)
+                };
+                let hx = px + (pw - hw) / 2.0;
+                let inside = (pt.x as f32) >= hx
+                    && (pt.x as f32) <= hx + hw
+                    && (pt.y as f32) >= py
+                    && (pt.y as f32) <= py + hh;
+                self.expanded = inside;
+            }
+        }
         let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
         let dt = ((now.saturating_sub(self.last_tick)) as f32 / 1000.0).clamp(0.001, 0.05);
         if self.last_tick > 0 {
@@ -322,6 +359,14 @@ impl State {
         if (th - self.h).abs() < 0.4 && self.vh.abs() < 4.0 { self.h = th; self.vh = 0.0; }
         self.page_t = (self.page_t + dt / 0.34).min(1.0);
         let sec = unsafe { GetLocalTime().wSecond };
+        if sec != self.second {
+            /* Tetap di atas jendela topmost lain (Notch Island)
+               supaya klik panel juga sampai, tanpa mengambil fokus. */
+            unsafe {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0;
         if animating || !self.expanded || sec != self.second {
             self.second = sec;
@@ -361,32 +406,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
-        WM_MOUSEMOVE => {
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    st.expanded = true;
-                    if !st.tracking {
-                        st.tracking = true;
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut tme);
-                    }
-                }
+        /* Hover diurus polling kursor di step(); di sini hanya
+           hit-test: di dalam pill = HTCLIENT (klik ganti halaman /
+           klik kanan keluar sampai), di luar pill = HTTRANSPARENT
+           supaya area transparan 700x300 tidak memblokir aplikasi
+           di bawahnya. lParam WM_NCHITTEST = koordinat layar. */
+        WM_NCHITTEST => {
+            let sx = (lp.0 & 0xFFFF) as i16 as f32;
+            let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let inside = STATE.with(|s| {
+                s.borrow().as_ref().map(|st| {
+                    let (px, py, pw, ph) = st.pill_rect(hwnd);
+                    sx >= px && sx <= px + pw && sy >= py && sy <= py + ph
+                })
             });
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    st.expanded = false;
-                    st.tracking = false;
-                }
-            });
-            LRESULT(0)
+            match inside {
+                Some(true) => LRESULT(HTCLIENT as isize),
+                Some(false) => LRESULT(HTTRANSPARENT as isize),
+                None => DefWindowProcW(hwnd, msg, wp, lp),
+            }
         }
         WM_LBUTTONDOWN => {
             STATE.with(|s| {
@@ -684,7 +722,6 @@ fn run() -> std::result::Result<(), String> {
                 last_tick: 0,
                 frame_ms: 0.0,
                 second: 61,
-                tracking: false,
             });
         });
         /* Tampilkan dulu baru present: UpdateLayeredWindow pada
