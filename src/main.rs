@@ -138,6 +138,18 @@ struct State {
     notifs: Vec<Notif>,
     seen_notif: std::collections::HashSet<u32>,
     toast: Option<(Notif, u32, u64)>, // notif, burst count, until tick
+    // Toast charge/device persis preview (#mini-charge/#mini-device):
+    // antre setelah notif, durasi 3,5 dtk, animasi masuk spring.
+    charge_toast: Option<(bool, u8, u64, u64)>, // plugged, pct, start, until
+    charge_queue: Option<bool>,
+    charge_stable: Option<bool>, // status cas stabil terakhir
+    charge_pending: Option<(bool, u64)>, // kandidat + sejak tick (debounce 1,2 dtk)
+    device_toast: Option<(String, &'static str, bool, u64, u64)>, // nama, kind, connected, start, until
+    device_queue: Vec<(String, &'static str, bool)>,
+    known_devices: Option<Vec<DeviceInfo>>,
+    pending_devices: std::collections::HashMap<String, u8>,
+    device_rx: Receiver<Vec<DeviceInfo>>,
+    device_poll_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
     history: Vec<Notif>, // riwayat per app, terbaru dulu, maks 200
     notif_open: std::collections::HashSet<String>, // grup terbuka (bisa banyak, seperti preview)
     notif_scroll: f32,
@@ -685,6 +697,109 @@ struct UndoClear {
 
 /* Notifikasi Windows (UserNotificationListener), poll thread sendiri.
    Butuh izin akses notifikasi; bila ditolak, daftar kosong. */
+#[derive(Clone, PartialEq)]
+struct DeviceInfo { id: String, name: String, kind: &'static str }
+
+/* Daftar device untuk toast connect/disconnect, sama WebView:
+   endpoint audio aktif + Bluetooth terhubung + drive USB
+   removable. Headset BT muncul dua kali (audio+BT): nama sama
+   cukup satu, utamakan ikon Bluetooth. */
+fn list_devices() -> Vec<DeviceInfo> {
+    let mut out: Vec<DeviceInfo> = Vec::new();
+    // Audio endpoints aktif
+    unsafe {
+        use windows::core::GUID;
+        use windows::Win32::Media::Audio::{eAll, DEVICE_STATE_ACTIVE};
+        use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
+        use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+        let key = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+        if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE) {
+                for i in 0..collection.GetCount().unwrap_or(0) {
+                    let Ok(device) = collection.Item(i) else { continue };
+                    let Ok(idp) = device.GetId() else { continue };
+                    let id = idp.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(idp.0 as *const _));
+                    let mut name = String::new();
+                    if let Ok(store) = device.OpenPropertyStore(STGM_READ) {
+                        if let Ok(mut pv) = store.GetValue(&key) {
+                            if let Ok(pw) = windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&pv) {
+                                name = pw.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(pw.0 as *const _));
+                            }
+                            let _ = windows::Win32::System::Com::StructuredStorage::PropVariantClear(&mut pv);
+                        }
+                    }
+                    if !name.is_empty() {
+                        out.push(DeviceInfo { id: format!("audio:{id}"), name, kind: "audio" });
+                    }
+                }
+            }
+        }
+    }
+    // Bluetooth terhubung (classic + LE)
+    {
+        use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
+        use windows::Devices::Enumeration::DeviceInformation;
+        for selector in [
+            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+        ].into_iter().flatten() {
+            let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) else { continue };
+            let Ok(list) = op.get() else { continue };
+            for info in list {
+                let name = info.Name().map(|v| v.to_string()).unwrap_or_default();
+                let id = info.Id().map(|v| v.to_string()).unwrap_or_default();
+                if !name.is_empty() && !id.is_empty() {
+                    out.push(DeviceInfo { id: format!("bt:{id}"), name, kind: "bluetooth" });
+                }
+            }
+        }
+    }
+    // Drive USB removable
+    unsafe {
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+        let mask = GetLogicalDrives();
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 { continue; }
+            let letter = (b'A' + i as u8) as char;
+            let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+            if GetDriveTypeW(PCWSTR(root.as_ptr())) != 2 { continue; } // DRIVE_REMOVABLE
+            let mut label = [0u16; 261];
+            let ok = GetVolumeInformationW(PCWSTR(root.as_ptr()), Some(&mut label), None, None, None, None);
+            let name = if ok.is_ok() {
+                let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+                String::from_utf16_lossy(&label[..end])
+            } else { String::new() };
+            let name = if name.trim().is_empty() { format!("USB Drive ({letter}:)") } else { name };
+            out.push(DeviceInfo { id: format!("usb:{letter}"), name, kind: "usb" });
+        }
+    }
+    out.sort_by_key(|d| if d.kind == "bluetooth" { 0 } else { 1 });
+    let mut seen: Vec<String> = Vec::new();
+    out.retain(|d| {
+        let key = d.name.trim().to_lowercase();
+        if key.is_empty() || seen.contains(&key) { false } else { seen.push(key); true }
+    });
+    out
+}
+
+/* Poll device 4 detik di thread sendiri (FindAll BT bisa lambat),
+   hanya jalan bila toggle deviceToast on (AtomicBool dari tick). */
+fn spawn_device_poll(on: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Receiver<Vec<DeviceInfo>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        loop {
+            if on.load(std::sync::atomic::Ordering::Relaxed) {
+                if tx.send(list_devices()).is_err() { return; }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        }
+    });
+    rx
+}
+
 fn spawn_notif_poll() -> Receiver<Vec<Notif>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || unsafe {
@@ -1131,6 +1246,24 @@ impl State {
        thumb 30 + teks 16 + pad total 123, maks 643, min 210. */
     fn idle_width(&mut self) -> f32 {
         let sc = self.idle_scale();
+        // Toast charge preview: pad 26x2 + ring 36 + gap 10 +
+        // baterai 34+cap 6 + gap 10 + "82%" 17 + gap 7 + label 14.
+        if let Some((plugged, pct, _, _)) = self.charge_toast {
+            let label = if plugged { "Charging" } else { "Battery power" };
+            let w = 52.0 + 36.0 + 10.0 + 40.0 + 10.0
+                + self.measure_text(&format!("{pct}%"), 17.0, true) + 7.0
+                + self.measure_text(label, 14.0, false);
+            return w.max(IDLE_W) * sc;
+        }
+        // Toast device preview: pad 26x2 + ikon 36 + gap 10 +
+        // nama 15 bold (maks 460) + gap 7 + label 14.
+        if let Some((name, _, connected, _, _)) = self.device_toast.clone() {
+            let label = if connected { "Connected" } else { "Disconnected" };
+            let w = 52.0 + 36.0 + 10.0
+                + self.measure_text(&name, 15.0, true).min(460.0) + 7.0
+                + self.measure_text(label, 14.0, false);
+            return w.max(IDLE_W) * sc;
+        }
         if self.toast.is_some() || !self.lyrics_on || !self.media.playing {
             let mut w = 52.0; // padding 26 x2
             let mut parts = 0;
@@ -1336,10 +1469,11 @@ impl State {
         self.cat_svg(cx - w / 2.0, cy - (w * 34.0 / 44.0) / 2.0, w, a);
     }
     fn cat_preview(&self, x: f32, cy: f32, a: f32, s: f32) {
-        // Idle preview: maskot 42x34, align-self flex-end
-        // margin-bottom 3 -> dasar di cy+17 (h/2+2 dipanggil).
-        let w = 34.0 * s; // pemanggil s=42/34 -> lebar 42
-        self.cat_svg(x, cy - 9.3 * s, w, a);
+        // Idle preview terukur (Playwright): pill 271x55, maskot
+        // slot 42x34 di y=9, svg 44x34 overflow visible di y=9
+        // (tengah maskot 26, pill tengah 27.5). Dulu y=18 ->
+        // kucing 9px terlalu bawah, pill terasa tidak pas.
+        self.cat_svg(x, cy - 18.5 * s, 44.0 * s, a);
     }
     /* Ring baterai idle persis preview: lingkaran hijau redup,
        arc terang sebanding persen, petir di tengah. */
@@ -1363,10 +1497,12 @@ impl State {
         }
     }
     fn eq(&self, x: f32, cy: f32, t: f32, a: f32, s: f32) {
-        // Preview: 4 bar lebar 4, gap 3 (total 25), tinggi maks 20.
+        // Preview: 4 bar lebar 4, gap 3 (total 25), tinggi maks 20,
+        // align-items flex-end: dasar bar rata di cy+10, bukan
+        // tengah (bar pendek dulu melayang seperti titik pause).
         for i in 0..4 {
             let h = (4.0 + 16.0 * (0.5 + 0.5 * (t * 6.0 + i as f32 * 1.7).sin())) * s;
-            self.rrect(x + i as f32 * 7.0 * s, cy - h / 2.0, 4.0 * s, h,
+            self.rrect(x + i as f32 * 7.0 * s, cy + 10.0 * s - h, 4.0 * s, h,
                        2.0 * s, color(1.0, 1.0, 1.0, 0.9 * a));
         }
     }
@@ -2081,6 +2217,136 @@ impl State {
                     self.text(&truncate(&format!("{} {}", n.title, n.body), 38),
                               x + 48.0, h / 2.0 + 1.0, w - 60.0, 12.5, false,
                               color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else if self.charge_toast.is_some() || self.device_toast.is_some() {
+                    /* Toast charge/device persis preview: masuk
+                       toastSpringSmooth .4s (opacity 0, naik 6px,
+                       scale .985), keluar fade+naik 260ms terakhir.
+                       Isi charge: ring 36 arc + petir pulse, baterai
+                       34x17 fill, persen + label; arc+fill animasi
+                       .9s cubic ke persen. Device: lingkaran ikon
+                       36 pulse saat connected, nama + label. */
+                    let sc = self.idle_scale();
+                    let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+                    let (start, until) = if let Some((_, _, st, un)) = self.charge_toast {
+                        (st, un)
+                    } else if let Some((_, _, _, st, un)) = self.device_toast {
+                        (st, un)
+                    } else { (now_ms, now_ms) };
+                    let tin = ((now_ms.saturating_sub(start)) as f32 / 400.0).clamp(0.0, 1.0);
+                    let ein = 1.0 - (1.0 - tin).powi(3);
+                    let tout = ((until.saturating_sub(now_ms)) as f32 / 260.0).clamp(0.0, 1.0);
+                    let ta = a * ein * tout;
+                    let dy = (-6.0 * (1.0 - ein) - 4.0 * (1.0 - tout)) * sc;
+                    let cy = h / 2.0 + dy;
+                    if let Some((plugged, pct, _, _)) = self.charge_toast {
+                        let col = if plugged { color(0.19, 0.82, 0.35, ta) }
+                                  else { color(1.0, 0.84, 0.04, ta) };
+                        let prog = ((now_ms.saturating_sub(start)) as f32 / 900.0).clamp(0.0, 1.0);
+                        let eprog = 1.0 - (1.0 - prog).powi(3);
+                        let frac = pct as f32 / 100.0 * eprog;
+                        let rcx = x + (26.0 + 18.0) * sc;
+                        // Ring: bg putih .16, fg arc dari atas searah jarum jam.
+                        unsafe {
+                            let e = D2D1_ELLIPSE { point: Vector2 { X: rcx, Y: cy },
+                                radiusX: 15.5 * sc, radiusY: 15.5 * sc };
+                            self.rt.DrawEllipse(&e, &self.brush(color(1.0, 1.0, 1.0, 0.16 * ta)), 3.5 * sc, None);
+                        }
+                        let steps = (frac * 48.0).ceil() as i32;
+                        for i in 0..steps {
+                            let t0 = -std::f32::consts::FRAC_PI_2 + (i as f32 / 48.0) * std::f32::consts::TAU;
+                            let t1 = -std::f32::consts::FRAC_PI_2
+                                + ((i + 1) as f32 / 48.0).min(frac) * std::f32::consts::TAU;
+                            self.line(rcx + 15.5 * sc * t0.cos(), cy + 15.5 * sc * t0.sin(),
+                                      rcx + 15.5 * sc * t1.cos(), cy + 15.5 * sc * t1.sin(),
+                                      3.5 * sc, col);
+                        }
+                        // Petir tengah, pulse .8s alternate saat plugged.
+                        let pulse = if plugged {
+                            1.0 + 0.18 * (0.5 + 0.5 * (t * std::f32::consts::PI / 0.8).sin())
+                        } else { 1.0 };
+                        self.text("⚡", rcx - 10.0 * sc, cy - 10.0 * sc * pulse,
+                                  20.0 * sc, 14.0 * sc * pulse, true, col,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER);
+                        // Baterai 34x17 + cap, fill animasi sama.
+                        let bx = x + (26.0 + 36.0 + 10.0) * sc;
+                        self.rrect_stroke(bx, cy - 8.5 * sc, 34.0 * sc, 17.0 * sc, 5.0 * sc,
+                                          color(1.0, 1.0, 1.0, 0.55 * ta), 2.0 * sc);
+                        self.rrect(bx + 34.0 * sc + 2.0 * sc, cy - 3.5 * sc, 3.0 * sc, 7.0 * sc,
+                                   2.0 * sc, color(1.0, 1.0, 1.0, 0.55 * ta));
+                        if frac > 0.0 {
+                            self.rrect(bx + 2.0 * sc, cy - 6.5 * sc,
+                                       (30.0 * frac).max(3.0) * sc, 13.0 * sc, 2.0 * sc, col);
+                        }
+                        let tx = bx + (40.0 + 10.0) * sc;
+                        let pct_s = format!("{pct}%");
+                        let pct_w = self.measure_text(&pct_s, 17.0, true) * sc;
+                        self.text(&pct_s, tx, cy - 12.0 * sc, pct_w + 4.0, 17.0 * sc, true,
+                                  color(1.0, 1.0, 1.0, ta), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.text(if plugged { "Charging" } else { "Battery power" },
+                                  tx + pct_w + 7.0 * sc, cy - 9.0 * sc, 140.0 * sc, 14.0 * sc,
+                                  false, color(0.78, 0.78, 0.80, ta),
+                                  DWRITE_TEXT_ALIGNMENT_LEADING);
+                    } else if let Some((name, kind, connected, _, _)) = self.device_toast.clone() {
+                        let col = if connected { color(0.19, 0.82, 0.35, ta) }
+                                  else { color(1.0, 0.84, 0.04, ta) };
+                        let bg = if connected { color(0.19, 0.82, 0.35, 0.16 * ta) }
+                                 else { color(1.0, 0.84, 0.04, 0.14 * ta) };
+                        let pulse = if connected {
+                            1.0 + 0.10 * (0.5 + 0.5 * (t * std::f32::consts::PI / 0.8).sin())
+                        } else { 1.0 };
+                        let icx = x + (26.0 + 18.0) * sc;
+                        self.circle(icx, cy, 18.0 * sc * pulse, bg, true);
+                        // Glyph per kind (SVG preview 20x20 stroke 1.8).
+                        let g = sc * 20.0 / 24.0;
+                        let (gx, gy) = (icx - 10.0 * sc, cy - 10.0 * sc);
+                        let pt = |px: f32, py: f32| (gx + px * g, gy + py * g);
+                        match kind {
+                            "bluetooth" => {
+                                for (x1, y1, x2, y2) in [(7.0,7.0,17.0,17.0),(17.0,17.0,12.0,22.0),
+                                    (12.0,22.0,12.0,2.0),(12.0,2.0,17.0,7.0),(17.0,7.0,7.0,17.0)] {
+                                    let (ax, ay) = pt(x1, y1); let (bx2, by2) = pt(x2, y2);
+                                    self.line(ax, ay, bx2, by2, 1.8 * g, col);
+                                }
+                            }
+                            "audio" => {
+                                // Headphone: arc atas + dua earcup + mic.
+                                for i in 0..16 {
+                                    let a0 = std::f32::consts::PI + (i as f32 / 16.0) * std::f32::consts::PI;
+                                    let a1 = std::f32::consts::PI + ((i + 1) as f32 / 16.0) * std::f32::consts::PI;
+                                    let (ax, ay) = pt(12.0 + 8.0 * a0.cos(), 13.0 + 8.0 * a0.sin());
+                                    let (bx2, by2) = pt(12.0 + 8.0 * a1.cos(), 13.0 + 8.0 * a1.sin());
+                                    self.line(ax, ay, bx2, by2, 1.8 * g, col);
+                                }
+                                self.rrect_stroke(gx + 2.5 * g, gy + 14.0 * g, 4.0 * g, 7.0 * g, 1.6 * g, col, 1.8 * g);
+                                self.rrect_stroke(gx + 17.5 * g, gy + 14.0 * g, 4.0 * g, 7.0 * g, 1.6 * g, col, 1.8 * g);
+                                let (ax, ay) = pt(20.0, 21.0); let (bx2, by2) = pt(16.0, 21.0);
+                                self.line(ax, ay, bx2, by2, 1.8 * g, col);
+                            }
+                            _ => {
+                                // USB: panah atas + cabang + lingkaran/kotak.
+                                for (x1, y1, x2, y2) in [(12.0,3.0,12.0,15.0),(12.0,3.0,9.5,5.5),
+                                    (12.0,3.0,14.5,5.5),(7.0,8.0,7.0,12.0),(7.0,12.0,10.0,14.0),
+                                    (17.0,6.0,17.0,11.0),(17.0,11.0,14.0,13.0)] {
+                                    let (ax, ay) = pt(x1, y1); let (bx2, by2) = pt(x2, y2);
+                                    self.line(ax, ay, bx2, by2, 1.8 * g, col);
+                                }
+                                let (ccx, ccy) = pt(12.0, 17.5);
+                                self.circle(ccx, ccy, 2.5 * g, col, false);
+                                self.rrect_stroke(gx + 5.5 * g, gy + 5.0 * g, 3.0 * g, 3.0 * g, 0.5 * g, col, 1.8 * g);
+                                let (dcx, dcy) = pt(17.0, 4.5);
+                                self.circle(dcx, dcy, 1.5 * g, col, false);
+                            }
+                        }
+                        let tx = x + (26.0 + 36.0 + 10.0) * sc;
+                        let name_w = self.measure_text(&name, 15.0, true).min(460.0) * sc;
+                        self.text(&truncate(&name, 48), tx, cy - 11.0 * sc, name_w + 4.0,
+                                  15.0 * sc, true, color(1.0, 1.0, 1.0, ta),
+                                  DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.text(if connected { "Connected" } else { "Disconnected" },
+                                  tx + name_w + 7.0 * sc, cy - 9.0 * sc, 140.0 * sc, 14.0 * sc,
+                                  false, color(0.78, 0.78, 0.80, ta),
+                                  DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
                 } else if self.lyrics_on && self.media.playing
                     && self.lyric_active().is_some()
                 {
@@ -2128,7 +2394,7 @@ impl State {
                 let mut first = true;
                 if self.full.on("mascot") {
                     // cat_preview basis 34 lebar -> skala 42/34.
-                    self.cat_preview(cx, h / 2.0 + 2.0 * sc, a, sc * 42.0 / 34.0);
+                    self.cat_preview(cx, h / 2.0, a, sc);
                     cx += 42.0 * sc;
                     first = false;
                 }
@@ -2547,6 +2813,102 @@ impl State {
         if let Some((_, _, until)) = self.toast {
             if now > until { self.toast = None; }
         }
+        /* Animasi charge preview: colok/cabut cas -> toast pill
+           3,5 dtk. Debounce status stabil 1,2 dtk supaya kontak
+           longgar tidak berkedip. Default off (batteryToast),
+           pilihan tersimpan dipertahankan. */
+        {
+            let (_, charging) = battery();
+            if !self.full.on("batteryToast") {
+                self.charge_stable = Some(charging);
+                self.charge_pending = None;
+                self.charge_queue = None;
+            } else if self.charge_stable.is_none() {
+                self.charge_stable = Some(charging);
+            } else if Some(charging) != self.charge_stable {
+                match self.charge_pending {
+                    Some((p, since)) if p == charging => {
+                        if now.saturating_sub(since) >= 1200 {
+                            self.charge_stable = Some(charging);
+                            self.charge_pending = None;
+                            self.charge_queue = Some(charging);
+                        }
+                    }
+                    _ => self.charge_pending = Some((charging, now)),
+                }
+            } else {
+                self.charge_pending = None;
+            }
+        }
+        /* Animasi device connect preview: poll 4 dtk, perubahan
+           harus terlihat 2 poll beruntun (anti flap), antre
+           setelah notif + charge. Default off (deviceToast). */
+        self.device_poll_on.store(self.full.on("deviceToast"),
+            std::sync::atomic::Ordering::Relaxed);
+        while let Ok(list) = self.device_rx.try_recv() {
+            if !self.full.on("deviceToast") {
+                self.known_devices = None;
+                continue;
+            }
+            let Some(known) = self.known_devices.clone() else {
+                self.known_devices = Some(list);
+                continue;
+            };
+            let mut diffs: Vec<(DeviceInfo, bool)> = Vec::new();
+            for d in &list {
+                if !known.iter().any(|k| k.id == d.id) { diffs.push((d.clone(), true)); }
+            }
+            for d in &known {
+                if !list.iter().any(|k| k.id == d.id) { diffs.push((d.clone(), false)); }
+            }
+            let mut seen: Vec<String> = Vec::new();
+            for (dev, connected) in diffs {
+                let key = format!("{}|{}", dev.id, connected);
+                seen.push(key.clone());
+                let count = self.pending_devices.get(&key).copied().unwrap_or(0) + 1;
+                if count >= 2 {
+                    self.pending_devices.remove(&key);
+                    if let Some(k) = &mut self.known_devices {
+                        if connected { k.push(dev.clone()); }
+                        else { k.retain(|x| x.id != dev.id); }
+                    }
+                    // Flap saat toast tampil / antre berlawanan: abaikan/niadakan.
+                    let cur_same = self.device_toast.as_ref()
+                        .map(|(n, _, c, _, _)| n == &dev.name && *c != connected)
+                        .unwrap_or(false);
+                    if !cur_same {
+                        if let Some(i) = self.device_queue.iter()
+                            .position(|(n, _, c)| n == &dev.name && *c != connected) {
+                            self.device_queue.remove(i);
+                        } else if !self.device_queue.iter()
+                            .any(|(n, _, c)| n == &dev.name && *c == connected) {
+                            self.device_queue.push((dev.name.clone(), dev.kind, connected));
+                        }
+                    }
+                } else {
+                    self.pending_devices.insert(key, count);
+                }
+            }
+            self.pending_devices.retain(|k, _| seen.contains(k));
+        }
+        // Tampilkan toast charge/device bergantian, tidak menimpa
+        // notif / panel terbuka (preview: antre).
+        if let Some((_, _, _, until)) = self.charge_toast {
+            if now > until { self.charge_toast = None; }
+        }
+        if let Some((_, _, _, _, until)) = self.device_toast {
+            if now > until { self.device_toast = None; }
+        }
+        if !self.expanded && self.toast.is_none()
+            && self.charge_toast.is_none() && self.device_toast.is_none() {
+            if let Some(plugged) = self.charge_queue.take() {
+                let pct = battery().0.unwrap_or(0);
+                self.charge_toast = Some((plugged, pct, now, now + 3500));
+            } else if !self.device_queue.is_empty() {
+                let (name, kind, connected) = self.device_queue.remove(0);
+                self.device_toast = Some((name, kind, connected, now, now + 3500));
+            }
+        }
         if self.undo.is_some() {
             // Hover toast Undo = pause timer 8 detik.
             let mut pt = POINT::default();
@@ -2596,6 +2958,7 @@ impl State {
         // Idle melebar otomatis mengikuti baris lirik aktif.
         let idle_w = self.idle_width();
         let minimal = !self.expanded && self.toast.is_none()
+            && self.charge_toast.is_none() && self.device_toast.is_none()
             && self.full.value("displayMode") == "minimalistic"
             && !(self.lyrics_on && self.media.playing);
         let (tw, th) = if self.expanded {
@@ -2609,6 +2972,7 @@ impl State {
            ±0,85 dtk, bukan ±0,55) supaya ganti baris terasa smooth,
            bukan menyentak. Expand/collapse panel tetap cepat. */
         let lyric_pill = !self.expanded && self.toast.is_none()
+            && self.charge_toast.is_none() && self.device_toast.is_none()
             && self.lyrics_on && self.media.playing;
         let (k, c) = if lyric_pill { (85.0f32, 17.5f32) } else { (210.0, 27.0) };
         self.lyric_pill_fade = (self.lyric_pill_fade + dt / 0.45).min(1.0);
@@ -2662,7 +3026,7 @@ impl State {
         }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0
             || (self.notif_scroll_target - self.notif_scroll).abs() > 0.05;
-        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.undo.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
+        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.charge_toast.is_some() || self.device_toast.is_some() || self.undo.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
             self.second = sec;
             self.draw(hwnd);
         }
@@ -3465,6 +3829,7 @@ fn run() -> std::result::Result<(), String> {
         SelectObject(mem_dc, dib.into());
 
         let (lyric_tx, lyric_rx) = channel();
+        let device_poll_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 factory,
@@ -3500,6 +3865,16 @@ fn run() -> std::result::Result<(), String> {
                 notifs: Vec::new(),
                 seen_notif: std::collections::HashSet::new(),
                 toast: None,
+                charge_toast: None,
+                charge_queue: None,
+                charge_stable: None,
+                charge_pending: None,
+                device_toast: None,
+                device_queue: Vec::new(),
+                known_devices: None,
+                pending_devices: std::collections::HashMap::new(),
+                device_rx: spawn_device_poll(device_poll_on.clone()),
+                device_poll_on,
                 history: load_history(),
                 notif_open: std::collections::HashSet::new(),
                 notif_scroll: 0.0,
