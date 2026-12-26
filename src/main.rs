@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
-const IDLE_W: f32 = 271.0;
+const IDLE_W: f32 = 252.0;
 const IDLE_H: f32 = 44.0;
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -1093,7 +1093,9 @@ impl State {
        Diukur ulang hanya saat baris berganti. */
     fn idle_width(&mut self) -> f32 {
         if self.toast.is_some() || !self.lyrics_on || !self.media.playing {
-            return IDLE_W;
+            // Fit-content seperti preview: tanpa equalizer pill
+            // menyusut, tidak menyisakan celah kosong di kanan.
+            return if self.media.playing { IDLE_W } else { 224.0 };
         }
         let Some((idx, active)) = self.lyric_active() else { return IDLE_W };
         let line = self.lyric_lines[idx[active]].1.trim().to_string();
@@ -1197,6 +1199,71 @@ impl State {
             }
             self.rt.DrawLine(Vector2 { X: cx + 13.0 * s, Y: cy + 6.0 * s },
                              Vector2 { X: cx + 20.0 * s, Y: cy - 4.0 * s }, &pink, 2.2 * s, None);
+        }
+    }
+
+    /* Kucing idle persis mockup preview: badan terisi gelap
+       #26262b, garis pink, mata putih, hidung/mulut/kumis,
+       ekor melengkung kanan. (cat() outline dipakai toast.) */
+    fn cat_preview(&self, x: f32, cy: f32, a: f32) {
+        let pink = color(0.98, 0.31, 0.42, a);
+        let fur = color(0.15, 0.15, 0.17, a);
+        // ekor
+        self.line(x + 27.0, cy + 9.0, x + 33.0, cy + 4.0, 2.4, pink);
+        self.line(x + 33.0, cy + 4.0, x + 34.0, cy - 4.0, 2.4, pink);
+        // telinga
+        for (ex, dir) in [(x + 6.0, -1.0f32), (x + 24.0, 1.0f32)] {
+            unsafe {
+                if let Ok(geo) = self.factory.CreatePathGeometry() {
+                    if let Ok(sink) = geo.Open() {
+                        sink.BeginFigure(Vector2 { X: ex, Y: cy - 4.0 }, D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLine(Vector2 { X: ex + dir * 2.0, Y: cy - 13.0 });
+                        sink.AddLine(Vector2 { X: ex + dir * -6.0, Y: cy - 8.0 });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        self.rt.FillGeometry(&geo, &self.brush(fur), None);
+                        self.rt.DrawGeometry(&geo, &self.brush(pink), 1.5, None);
+                    }
+                }
+            }
+        }
+        // kepala
+        unsafe {
+            let e = D2D1_ELLIPSE { point: Vector2 { X: x + 15.0, Y: cy + 1.0 },
+                                   radiusX: 12.5, radiusY: 11.0 };
+            self.rt.FillEllipse(&e, &self.brush(fur));
+            self.rt.DrawEllipse(&e, &self.brush(pink), 1.5, None);
+        }
+        for ex in [x + 11.0, x + 19.0] {
+            self.circle(ex, cy, 1.6, color(1.0, 1.0, 1.0, a), true);
+        }
+        self.tri(x + 15.0, cy + 3.5, 1.6, 1.0, pink);
+        self.line(x + 15.0, cy + 5.0, x + 12.5, cy + 6.5, 1.1, color(1.0,1.0,1.0,a));
+        self.line(x + 15.0, cy + 5.0, x + 17.5, cy + 6.5, 1.1, color(1.0,1.0,1.0,a));
+        for (x1, y1, x2, y2) in [(2.0,2.0,7.0,3.0),(2.5,6.0,7.0,5.0),
+                                  (28.0,2.0,23.0,3.0),(27.5,6.0,23.0,5.0)] {
+            self.line(x + x1, cy + y1, x + x2, cy + y2, 1.0, color(1.0,1.0,1.0,0.65*a));
+        }
+    }
+    /* Ring baterai idle persis preview: lingkaran hijau redup,
+       arc terang sebanding persen, petir di tengah. */
+    fn batt_ring(&self, cx: f32, cy: f32, pct: u8, charging: bool, a: f32) {
+        let r = 9.0;
+        unsafe {
+            let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
+            self.rt.DrawEllipse(&e, &self.brush(color(0.19,0.82,0.35,0.25*a)), 3.2, None);
+        }
+        let steps = ((pct as f32 / 100.0) * 40.0).ceil() as i32;
+        for i in 0..steps {
+            let t0 = -std::f32::consts::FRAC_PI_2 + (i as f32 / 40.0) * std::f32::consts::TAU;
+            let t1 = -std::f32::consts::FRAC_PI_2 + ((i + 1) as f32 / 40.0) * std::f32::consts::TAU;
+            self.line(cx + r * t0.cos(), cy + r * t0.sin(),
+                      cx + r * t1.cos(), cy + r * t1.sin(), 3.2,
+                      color(0.19, 0.82, 0.35, a));
+        }
+        if charging {
+            self.text("⚡", cx - 7.0, cy - 7.0, 14.0, 11.0, true,
+                      color(0.19, 0.82, 0.35, a), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
     fn eq(&self, x: f32, cy: f32, t: f32, a: f32) {
@@ -1857,30 +1924,28 @@ impl State {
                 } else if w < 100.0 {
                     self.cat(x + w / 2.0, h / 2.0, 1.0, a);
                 } else {
-                /* Idle rapi simetris (screenshot 2026-12-26: grup
-                   kanan mepet tepi, kucing kebesaran): padding
-                   kiri/kanan sama 22px seperti preview, baterai
-                   dan equalizer satu grup dengan gap 8px, jam di
-                   tengah ruang tersisa. Equalizer hanya saat
-                   musik play; tanpa eq baterai geser ke tepi
-                   padding yang sama, tidak meninggalkan celah. */
+                /* Idle persis mockup preview: urutan kucing,
+                   ring baterai, persen, jam, equalizer (hanya
+                   saat musik play), gap 7-9px, padding 20px
+                   kiri/kanan, lebar fit-content. */
+                let mut cx = x + 20.0;
                 if self.full.on("mascot") {
-                    self.cat(x + 36.0, h / 2.0, 0.82, a);
+                    self.cat_preview(cx, h / 2.0 + 2.0, a);
+                    cx += 43.0;
                 }
-                let right_edge = x + w - 22.0;
-                let eq_w = if self.media.playing { 30.0 } else { 0.0 };
-                let batt_right = right_edge - eq_w;
-                let clock_cx = (x + 58.0 + batt_right - 58.0) / 2.0;
-                self.text(&clock, clock_cx - 40.0, h / 2.0 - 13.0, 80.0, 20.0, true,
-                          color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_CENTER);
                 let (pct, charging) = battery();
                 if let Some(p) = pct {
-                    self.text(&format!("{}{}%", if charging { "⚡" } else { "" }, p),
-                              batt_right - 52.0, h / 2.0 - 9.0, 52.0, 13.5, true,
-                              color(0.45, 0.85, 0.55, a), DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    self.batt_ring(cx + 9.5, h / 2.0, p, charging, a);
+                    cx += 24.0;
+                    self.text(&format!("{}%", p), cx, h / 2.0 - 9.0, 38.0, 13.5, true,
+                              color(0.45, 0.85, 0.55, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    cx += 45.0;
                 }
+                self.text(&clock, cx, h / 2.0 - 13.0, 62.0, 20.0, true,
+                          color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                cx += 70.0;
                 if self.media.playing {
-                    self.eq(right_edge - 21.5, h / 2.0, t, a);
+                    self.eq(cx, h / 2.0, t, a);
                 }
                 }
             }
