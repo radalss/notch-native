@@ -30,17 +30,26 @@ expand maks 680×364, Notifications 840×520, Settings 816×728).
 - [x] 2b Album art asli (WIC decode thumbnail media session) +
   lirik sinkron LRCLIB (WinHTTP native), toggle-only, panel 650,
   klik baris seek, pill lirik idle
-- [x] 2c History per app (persisten maks 200) + detail grup +
-  clear per app/all + Undo 8 detik (hover pause), ikon app asli
-  (GetLogo, cache per app, fallback inisial)
+- [x] 2c History per app (persisten maks 200) + Undo 8 detik
+  (hover pause), ikon app asli (GetLogo, cache per app, fallback
+  inisial). Disamakan preview 2026-12-26: panel 560x330, kartu
+  per app dibuka inline (banyak sekaligus), "History by app" +
+  hitungan, trash per grup, daftar scroll wheel/drag + fade
+  bawah, expand 840x520, judul kuning, Undo toast tengah
 - HUD volume/brightness/Caps, toast baterai/device
 
-## Tahap 3 — halaman sisanya
-- Widgets (cuaca Open-Meteo, minggu ini), Prayer (Aladhan, arc)
-- Shelf drag-drop file + drag-out, Clipboard history
-- Ask AI (provider + API key lokal, lampiran), OCR, Translate,
-  Notes, Timer, Calendar ICS, Today
-- All-pages grid, swipe dua jari, expand 680×364 per halaman
+## Tahap 3 — halaman sisanya (target: semua seperti preview
+## notch-preview__5.html, 17 halaman)
+Sudah native: Music, Pomodoro, Water, TodoList, Notifications.
+Belum: Widgets, Prayer, Shelf, Ask AI, Clipboard, OCR, Timer,
+Calendar, Notes, Translate, Today, Settings.
+- Dock scroll + label hover + All-pages grid (17 tile), swipe
+  dua jari antar halaman, expand 680x364 per halaman
+- Widgets (cuaca Open-Meteo, minggu ini), Prayer (Aladhan, arc),
+  Today (ringkasan notif + minggu ini), Timer, Calendar ICS
+- Shelf drag-drop file + drag-out, Clipboard history, Notes,
+  Translate, OCR
+- Ask AI (provider + API key lokal, lampiran)
 
 ## Tahap 4 — Settings + sistem
 - Settings window dedicated 816×728, sidebar ikon warna, semua menu
