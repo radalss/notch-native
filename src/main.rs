@@ -42,7 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
-pub const VERSION: &str = "0.5.12"; // versi terlihat di About + tray
+pub const VERSION: &str = "0.5.13"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -1155,7 +1155,13 @@ impl State {
        Crossfade .85s antar lagu (dua grad-layer), expanded
        tidak masuk key supaya hover tidak berkedip. */
     fn grad_target(&self) -> Option<(f32, f32, f32)> {
-        if !self.media.available { return None; }
+        // Aru 2026-12-27: gradasi hanya di halaman Music saat
+        // lagu playing. Pill/idle/halaman lain/pause/stop: tidak
+        // ada gradasi (crossfade keluar lewat grad_update).
+        if !self.expanded || self.page != 0
+            || !self.media.available || !self.media.playing {
+            return None;
+        }
         // Fallback warna accent kalau album art tidak ada,
         // supaya gradasi tetap kelihatan.
         let c = self.media.art.as_ref().and_then(|a| a.color)
@@ -2601,15 +2607,26 @@ impl State {
                 &self.brush(bg),
             );
             // Gradasi album di atas bg, di bawah semua konten.
+            // Hanya halaman Music saat playing (grad_target);
+            // vis memudarkan ikut transisi halaman + collapse
+            // ke pill supaya tidak bocor ke permukaan lain.
             {
                 let now_g = windows::Win32::System::SystemInformation::GetTickCount64();
                 self.grad_update(now_g);
                 let t = self.grad_t(now_g);
-                if let Some(f) = self.grad_from {
-                    self.draw_gradient_layer(x, top_y, w, h, radius, f, 1.0 - t);
-                }
-                if let Some(to) = self.grad_to {
-                    self.draw_gradient_layer(x, top_y, w, h, radius, to, t);
+                let e = self.page_ease();
+                let page_vis = if self.full.all_open { 0.0 }
+                    else if self.page == 0 { e }
+                    else if self.prev_page == Some(0) && self.page_t < 1.0 { 1.0 - e }
+                    else { 0.0 };
+                let vis = open * page_vis;
+                if vis > 0.003 {
+                    if let Some(f) = self.grad_from {
+                        self.draw_gradient_layer(x, top_y, w, h, radius, f, (1.0 - t) * vis);
+                    }
+                    if let Some(to) = self.grad_to {
+                        self.draw_gradient_layer(x, top_y, w, h, radius, to, t * vis);
+                    }
                 }
             }
             if floating || self.full.on("glass") {
