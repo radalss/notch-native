@@ -42,7 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
-pub const VERSION: &str = "0.5.15"; // versi terlihat di About + tray
+pub const VERSION: &str = "0.5.16"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -3047,7 +3047,7 @@ impl State {
                 for cand in [14.5f32, 13.5, 12.5, 11.5, 10.5] {
                     let tw = 30.0 + self.measure_text(&batt, cand, true)
                         + self.measure_text(&date, cand, false)
-                        + self.measure_text(&clock_s, cand, true) + 18.0;
+                        + self.measure_text(&clock_s, cand, true) + 28.0;
                     if tw <= avail {
                         head_size = cand;
                         break;
@@ -3058,7 +3058,7 @@ impl State {
                 let cw = self.measure_text(&clock_s, head_size, true);
                 let ring_w = if batt.is_empty() { 0.0 } else { 30.0 };
                 let total = ring_w + bw + dw + cw
-                    + if date.is_empty() { 0.0 } else { 18.0 };
+                    + if date.is_empty() { 0.0 } else { 28.0 };
                 let mut hx = head_left + (avail - total).max(0.0) / 2.0;
                 let hy = 14.0 + (14.5 - head_size) * 0.5;
                 if !batt.is_empty() {
@@ -3073,7 +3073,7 @@ impl State {
                     self.text(&batt, hx, hy, bw + 4.0, head_size, true,
                               color(0.49, 0.89, 0.66, ha),
                               DWRITE_TEXT_ALIGNMENT_LEADING);
-                    hx += bw;
+                    hx += bw + 10.0;
                 }
                 if !date.is_empty() {
                     self.text(&date, hx, hy, dw + 4.0, head_size, false,
