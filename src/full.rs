@@ -112,6 +112,7 @@ pub struct Full {
     pub toast_msg: Option<(String, String, u64)>,
     pub hud: Option<(String, f32, u64)>,
     pub hud_pending: Option<(String, f32, u64)>, // HUD antre saat panel terbuka/toast aktif (label, frac, queued_at)
+    pub hud_disp: f32, // nilai bar HUD yang digambar, dianimasikan ke target (preview transition width .18s ease-out)
     pub last_vol: f32,
     pub caps: bool,
     pub clip_poll_at: u64,
@@ -184,7 +185,7 @@ impl Full {
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
             settings_drag: None, settings_mouse: (-1.0, -1.0),
-            toast_msg: None, hud: None, hud_pending: None, last_vol: -1.0, caps: false,
+            toast_msg: None, hud: None, hud_pending: None, hud_disp: 0.0, last_vol: -1.0, caps: false,
             clip_poll_at: 0, backup_done_day: String::new(),
             ocr_pending: false, pupil: (0.0, 0.0), reminder_at: 0, prev_pomo_focus: true,
             shortcut_down: false,
@@ -4239,6 +4240,17 @@ impl State {
                 self.full.needs_draw = true;
             }
         }
+        // Bar HUD smooth persis preview (.hud-bar i transition
+        // width .18s ease-out): nilai gambar mengejar target
+        // gradual tiap frame, tidak lompat per langkah 10%.
+        if let Some((_, target, _)) = self.full.hud {
+            let k = 1.0 - (-dt / 0.055).exp();
+            self.full.hud_disp += (target - self.full.hud_disp) * k;
+            if (target - self.full.hud_disp).abs() < 0.001 {
+                self.full.hud_disp = target;
+            }
+            self.full.needs_draw = true;
+        }
         if let Some((_, _, until)) = self.full.hud {
             if now > until {
                 self.full.hud = None;
@@ -5043,7 +5055,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.9. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.10. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],

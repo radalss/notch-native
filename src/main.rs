@@ -42,7 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
-pub const VERSION: &str = "0.5.9"; // versi terlihat di About + tray
+pub const VERSION: &str = "0.5.10"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -2753,7 +2753,8 @@ impl State {
                        ikon 17 + bar 130x6 #2c2c2e fill putih
                        + persen/label kanan, gap 10. */
                     let sc = self.idle_scale();
-                    let (label, frac, _) = self.full.hud.clone().unwrap();
+                    let (label, _target, _) = self.full.hud.clone().unwrap();
+                    let frac = self.full.hud_disp;
                     let icon = if label.starts_with("Brightness") { "☀️" }
                         else if label.starts_with("Caps") { "Aa" }
                         else if label.starts_with("Wi-Fi") { "📶" }
@@ -2778,7 +2779,10 @@ impl State {
                                        color(1.0, 1.0, 1.0, a));
                         }
                     }
-                    let right = Self::hud_right(&label);
+                    let right = if label.starts_with("Volume")
+                        || label.starts_with("Brightness") {
+                        format!("{}%", (frac * 100.0).round() as i32)
+                    } else { Self::hud_right(&label) };
                     let tx = if caps { bx } else { bx + 140.0 * sc };
                     self.text(&right, tx, cy - 10.0 * sc,
                               (w - (bx - x) - 140.0 * sc).max(30.0),
