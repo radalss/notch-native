@@ -526,6 +526,13 @@ impl State {
             if page == 5 && self.page != 16 {
                 self.ai_return_page = Some(self.page);
             }
+            // Transisi crossfade+slide arah dock (preview):
+            // simpan halaman lama + arah dari posisi dock.
+            // Dari All pages grid: halaman baru animasi masuk
+            // saja (grid bukan halaman yang di-crossfade).
+            self.prev_page = if self.full.all_open { None }
+                             else { Some(self.page) };
+            self.page_dir = if page > self.page { 1.0 } else { -1.0 };
             self.page = page;
             self.page_t = 0.0;
             self.notif_full = false;
@@ -607,12 +614,26 @@ impl State {
             }
             let active = i == self.page && !self.full.all_open;
             let hov = hover(cx) && mx >= view_x && mx <= view_x + view_w;
-            let c = if active { page_color(i, a) }
+            // Warna ikon/label dock bertransisi selama crossfade
+            // halaman (preview: transition color .2s): halaman
+            // baru abu->warna page, halaman lama warna->abu.
+            let grey = color(0.78, 0.78, 0.80, a);
+            let transitioning = self.prev_page.is_some()
+                && self.page_t < 1.0 && !self.full.all_open;
+            let e = self.page_ease();
+            let c = if transitioning && active {
+                        mix_color(grey, page_color(i, a), e)
+                    } else if transitioning
+                        && self.prev_page == Some(i) {
+                        mix_color(page_color(i, a), grey, e)
+                    } else if active { page_color(i, a) }
                     else if hov { color(1.0, 1.0, 1.0, a) }
-                    else { color(0.78, 0.78, 0.80, a) };
-            let iy = if hov || active { dy + 15.0 } else { dy + 20.0 };
+                    else { grey };
+            let was_prev = transitioning && self.prev_page == Some(i);
+            let iy = if hov || active || was_prev { dy + 15.0 }
+                     else { dy + 20.0 };
             self.dock_icon(i, cx, iy, c);
-            if hov || active {
+            if hov || active || was_prev {
                 // Label terpusat persis di bawah ikon (cx).
                 // Clamp hanya selebar teks aslinya supaya tidak
                 // kepotong clip di tepi area scroll — clamp kotak
@@ -789,8 +810,8 @@ impl State {
 /* ================= halaman ================= */
 
 impl State {
-    pub fn draw_full_page(&mut self, x: f32, w: f32, a: f32, slide: f32) {
-        match self.page {
+    pub fn draw_full_page(&mut self, page: usize, x: f32, w: f32, a: f32, slide: f32) {
+        match page {
             1 => self.draw_pomo(x, w, a, slide),
             2 => self.draw_water(x, w, a, slide),
             3 => self.draw_shelf(x, w, a, slide),
@@ -1603,9 +1624,18 @@ impl State {
         // M18 86 Q140 -42 262 86, horizon y86, track/done
         // stroke 3 (#64d2ff), sun r6.5 #ffd60a (malam #a7c7e7),
         // milestone jam HH.00 label 11.5 radial offset 15.
+        // SEMUA ukuran viewBox diskala `sc` seperti SVG
+        // preserveAspectRatio meet: normal sc=min(259,9/280,
+        // 80/96)=0,833 sehingga font label efektif 9,6px dan
+        // lebar teks "05.00" 25,2px (terukur render preview
+        // 09:13, jarak antar-label 31-37px, tidak tabrakan).
+        // Dulu font/dot/sun/stroke tidak diskala (11,5px,
+        // teks +-34px) sehingga label menumpuk/berantakan.
+        // Expand preview height:auto -> sc = inner_w/280.
         {
             let inner_w = left_w - 36.0;
-            let sc = (inner_w / 280.0).min(80.0 / 96.0);
+            let sc = if self.page_full { inner_w / 280.0 }
+                     else { (inner_w / 280.0).min(80.0 / 96.0) };
             let ox = lx + (inner_w - 280.0 * sc) / 2.0;
             let oy = cy + ch - 28.0 - 96.0 * sc - 2.0;
             let qpt = |t: f32| {
@@ -1614,39 +1644,72 @@ impl State {
                  oy + (u*u*86.0 + 2.0*u*t*(-42.0) + t*t*86.0) * sc)
             };
             self.line(ox + 10.0*sc, oy + 86.0*sc, ox + 270.0*sc, oy + 86.0*sc,
-                      1.5, color(1.0,1.0,1.0,a*0.14));
+                      1.5 * sc, color(1.0,1.0,1.0,a*0.14));
             for i in 0..60 {
                 let (x1,y1) = qpt(i as f32/60.0);
                 let (x2,y2) = qpt((i+1) as f32/60.0);
                 let done = (i as f32 + 0.5)/60.0 <= frac;
-                self.line(x1,y1,x2,y2,3.0,
+                self.line(x1,y1,x2,y2,3.0 * sc,
                     if done { color(0.392,0.824,1.0,a) }
                     else { color(1.0,1.0,1.0,a*0.16) });
             }
-            // Milestone jam (step 60, span>8 jam step 120)
+            // Milestone jam (step 60, span>8 jam step 120).
+            // Kumpulkan dulu, lalu jaga jarak antar-label
+            // (rect teks terukur + gap 3px) supaya tidak ada
+            // yang tabrakan di span terpanjang (Fajr->Dhuhr
+            // 8 label, Isha->Fajr 9 label).
             let span = (next_min - prev_min).max(1.0);
             let step = if span > 480.0 { 120.0 } else { 60.0 };
+            let font = 11.5 * sc;
+            let mut marks: Vec<(f32, f32, f32, f32, String, f32)> = Vec::new();
             let mut t = ((prev_min + 1.0) / step).ceil() * step;
             while t < next_min {
                 let f = (t - prev_min) / span;
                 let (px,py) = qpt(f);
-                self.circle(px, py, 2.7, color(1.0,1.0,1.0,a*0.78), true);
                 let vx = (px - ox)/sc - 140.0;
                 let vy = (py - oy)/sc - 86.0;
                 let dist = (vx*vx + vy*vy).sqrt().max(1.0);
                 let lx2 = ((px - ox)/sc + vx/dist*15.0).clamp(22.0, 258.0);
                 let ly2 = ((py - oy)/sc + vy/dist*15.0).clamp(13.0, 82.0);
                 let hh = (((t/60.0).floor() as i32 % 24) + 24) % 24;
-                self.txt_c(&format!("{hh:02}.00"),
-                           ox + lx2*sc - 22.0, oy + ly2*sc - 7.0, 44.0,
-                           11.5, true, (1.0,1.0,1.0), a*0.82);
+                let label = format!("{hh:02}.00");
+                let tw = self.measure_text(&label, font, true);
+                marks.push((px, py, ox + lx2*sc, oy + ly2*sc, label, tw));
                 t += step;
+            }
+            for i in 1..marks.len() {
+                let (prev_cx, prev_cy, prev_w) =
+                    (marks[i-1].2, marks[i-1].3, marks[i-1].5);
+                let need = prev_cx + (prev_w + marks[i].5) / 2.0 + 3.0;
+                if (marks[i].3 - prev_cy).abs() < font * 1.25
+                    && marks[i].2 < need {
+                    marks[i].2 = need.min(ox + 258.0 * sc);
+                }
+            }
+            for (px, py, cx2, base_y, label, _tw) in &marks {
+                // Dot preview: r2.7 fill .78 stroke 1 rgba(0,0,0,.55).
+                self.circle(*px, *py, 3.2 * sc,
+                            color(0.0,0.0,0.0,a*0.55), true);
+                self.circle(*px, *py, 2.7 * sc,
+                            color(1.0,1.0,1.0,a*0.78), true);
+                // Halo label preview: paint-order stroke 3
+                // viewBox (#1f1f21 .92) -> offset 1,25px.
+                let top = base_y - font * 0.82;
+                let halo = 1.5 * sc;
+                for (dx, dy) in [(-halo,0.0),(halo,0.0),(0.0,-halo),(0.0,halo),
+                                 (-halo*0.7,-halo*0.7),(halo*0.7,-halo*0.7),
+                                 (-halo*0.7,halo*0.7),(halo*0.7,halo*0.7)] {
+                    self.txt_c(label, cx2 - 22.0 + dx, top + dy, 44.0,
+                               font, true, (0.122,0.122,0.129), a*0.92);
+                }
+                self.txt_c(label, cx2 - 22.0, top, 44.0,
+                           font, true, (1.0,1.0,1.0), a*0.82);
             }
             let (sx,sy) = qpt(frac);
             let night = next_name.starts_with("Fajr");
             let sun = if night { (0.655,0.780,0.906) } else { (1.0,0.839,0.039) };
-            self.circle(sx, sy, 9.0, color(sun.0,sun.1,sun.2,a*0.30), true);
-            self.circle(sx, sy, 6.5, color(sun.0,sun.1,sun.2,a), true);
+            self.circle(sx, sy, 9.0 * sc, color(sun.0,sun.1,sun.2,a*0.30), true);
+            self.circle(sx, sy, 6.5 * sc, color(sun.0,sun.1,sun.2,a), true);
         }
         self.txt(&self.full.value("prayerCity"), lx, cy + ch - 28.0,
                  left_w - 36.0, 12.0, false, GREY, a);
@@ -4496,6 +4559,8 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Toggle("Wi-Fi", "Show a popup when Wi-Fi changes.", "hudWifi"),
             Row::Toggle("Bluetooth headset", "Toast when a Bluetooth headset connects.", "hudBluetooth"),
             Row::Toggle("Other devices", "Toast when a device connects.", "deviceToast"),
+            Row::Action("Test charge animation", "testCharge"),
+            Row::Action("Test device animation", "testDevice"),
         ],
         14 => vec![
             Row::Toggle("Daily backup", "Back up once a day to Documents\\Notch Island Backups (keep 7).", "dailyBackup"),
@@ -4516,7 +4581,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native build. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.1. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -4823,9 +4888,33 @@ impl State {
         if key == "clipboardCapture" && on {
             self.full.last_clip = clip_get().unwrap_or_default();
         }
+        // Toggle HUD dinyalakan: baseline di-reset ke status
+        // sekarang supaya event colok/cabut / connect berikutnya
+        // pasti terdeteksi (bukan baseline basi dari sebelum
+        // toggle menyala).
+        if key == "batteryToast" && on {
+            self.charge_stable = Some(battery().1);
+            self.charge_pending = None;
+            self.charge_queue = None;
+        }
+        if key == "deviceToast" && on {
+            self.known_devices = None;
+            self.pending_devices.clear();
+        }
     }
     fn settings_action(&mut self, action: &str) {
         match action {
+            // Tes animasi HUD dari Settings: antre toast yang
+            // sama seperti event asli (tampil di pill idle,
+            // tidak perlu toggle menyala) supaya jalur
+            // deteksi vs tampilan bisa dibedakan saat debug.
+            "testCharge" => {
+                self.charge_queue = Some(battery().1);
+            }
+            "testDevice" => {
+                self.device_queue.push(
+                    ("Test device".into(), "usb", true));
+            }
             "clearHistory" => {
                 self.history.clear();
                 save_history(&self.history);

@@ -42,6 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
+pub const VERSION: &str = "0.5.1"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -120,6 +121,8 @@ struct State {
     pinned: bool,
     page: usize,
     page_t: f32,
+    prev_page: Option<usize>, // halaman lama selama crossfade
+    page_dir: f32, // arah slide mengikuti posisi dock (+1/-1)
     last_tick: u64,
     frame_ms: f32,
     second: u16,
@@ -207,6 +210,11 @@ fn page_color(page: usize, a: f32) -> D2D1_COLOR_F {
     let (r, g, b) = PAGE_COLORS[page];
     color(r, g, b, a)
 }
+fn mix_color(c1: D2D1_COLOR_F, c2: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    color(c1.r + (c2.r - c1.r) * t, c1.g + (c2.g - c1.g) * t,
+          c1.b + (c2.b - c1.b) * t, c1.a + (c2.a - c1.a) * t)
+}
 fn fmt_time(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -237,7 +245,10 @@ fn battery() -> (Option<u8>, bool) {
         let mut s = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
         if GetSystemPowerStatus(&mut s).is_ok() {
             let pct = if s.BatteryLifePercent == 255 { None } else { Some(s.BatteryLifePercent) };
-            (pct, s.ACLineStatus == 1 || s.BatteryFlag & 8 != 0)
+            // ACLineStatus: 0=baterai, 1=colok, 255=tidak diketahui
+            // (pakai bit charging BatteryFlag saja bila 255).
+            (pct, if s.ACLineStatus == 255 { s.BatteryFlag & 8 != 0 }
+                  else { s.ACLineStatus == 1 })
         } else {
             (None, false)
         }
@@ -704,7 +715,7 @@ struct DeviceInfo { id: String, name: String, kind: &'static str }
    endpoint audio aktif + Bluetooth terhubung + drive USB
    removable. Headset BT muncul dua kali (audio+BT): nama sama
    cukup satu, utamakan ikon Bluetooth. */
-fn list_devices() -> Vec<DeviceInfo> {
+fn list_audio_usb() -> Vec<DeviceInfo> {
     let mut out: Vec<DeviceInfo> = Vec::new();
     // Audio endpoints aktif
     unsafe {
@@ -737,25 +748,6 @@ fn list_devices() -> Vec<DeviceInfo> {
             }
         }
     }
-    // Bluetooth terhubung (classic + LE)
-    {
-        use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
-        use windows::Devices::Enumeration::DeviceInformation;
-        for selector in [
-            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
-            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
-        ].into_iter().flatten() {
-            let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) else { continue };
-            let Ok(list) = op.get() else { continue };
-            for info in list {
-                let name = info.Name().map(|v| v.to_string()).unwrap_or_default();
-                let id = info.Id().map(|v| v.to_string()).unwrap_or_default();
-                if !name.is_empty() && !id.is_empty() {
-                    out.push(DeviceInfo { id: format!("bt:{id}"), name, kind: "bluetooth" });
-                }
-            }
-        }
-    }
     // Drive USB removable
     unsafe {
         use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
@@ -775,11 +767,45 @@ fn list_devices() -> Vec<DeviceInfo> {
             out.push(DeviceInfo { id: format!("usb:{letter}"), name, kind: "usb" });
         }
     }
+    out
+}
+
+/* Bluetooth terhubung (classic + LE). FindAllAsync bisa
+   lambat/menggantung di sebagian PC; dipanggil dari thread
+   terpisah dengan timeout di spawn_device_poll supaya daftar
+   audio/USB tidak ikut tertahan (toast device tidak muncul
+   sama sekali bila enumerasi BT macet). */
+fn list_bluetooth() -> Vec<DeviceInfo> {
+    let mut out: Vec<DeviceInfo> = Vec::new();
+    use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
+    use windows::Devices::Enumeration::DeviceInformation;
+    for selector in [
+        BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+        BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+    ].into_iter().flatten() {
+        let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector) else { continue };
+        let Ok(list) = op.get() else { continue };
+        for info in list {
+            let name = info.Name().map(|v| v.to_string()).unwrap_or_default();
+            let id = info.Id().map(|v| v.to_string()).unwrap_or_default();
+            if !name.is_empty() && !id.is_empty() {
+                out.push(DeviceInfo { id: format!("bt:{id}"), name, kind: "bluetooth" });
+            }
+        }
+    }
+    out
+}
+
+/* Gabung audio/USB + Bluetooth, dedup nama (headset BT muncul
+   sebagai endpoint audio + device BT: cukup satu, ikon BT). */
+fn merge_devices(mut out: Vec<DeviceInfo>, bt: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    out.extend(bt);
     out.sort_by_key(|d| if d.kind == "bluetooth" { 0 } else { 1 });
     let mut seen: Vec<String> = Vec::new();
     out.retain(|d| {
         let key = d.name.trim().to_lowercase();
-        if key.is_empty() || seen.contains(&key) { false } else { seen.push(key); true }
+        if key.is_empty() || seen.contains(&key) { false }
+        else { seen.push(key); true }
     });
     out
 }
@@ -790,9 +816,23 @@ fn spawn_device_poll(on: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Recei
     let (tx, rx) = channel();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut last_bt: Vec<DeviceInfo> = Vec::new();
         loop {
             if on.load(std::sync::atomic::Ordering::Relaxed) {
-                if tx.send(list_devices()).is_err() { return; }
+                // BT di thread sendiri, timeout 2,5 dtk: bila
+                // enumerasi BT macet, pakai daftar BT terakhir
+                // dan audio/USB tetap terkirim tiap 4 dtk.
+                let (btx, brx) = channel();
+                std::thread::spawn(move || unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let _ = btx.send(list_bluetooth());
+                });
+                if let Ok(bt) = brx.recv_timeout(
+                    std::time::Duration::from_millis(2500)) {
+                    last_bt = bt;
+                }
+                let list = merge_devices(list_audio_usb(), last_bt.clone());
+                if tx.send(list).is_err() { return; }
             }
             std::thread::sleep(std::time::Duration::from_secs(4));
         }
@@ -2173,18 +2213,46 @@ impl State {
         unsafe { self.rt.PopAxisAlignedClip(); }
     }
 
+    /* Transisi ganti halaman persis preview: halaman lama
+       overlay crossfade + geser keluar -dir*16px scale .995,
+       halaman baru masuk dari +dir*22px, durasi .36 dtk
+       spring-soft (pageSpringSmooth/pageLeaveSmooth).
+       Arah dir mengikuti posisi ikon di dock (goto).
+       Dulu hanya halaman baru fade/slide +26 satu arah dan
+       halaman lama langsung hilang (terasa tidak ada animasi).
+       Konten di-clip ke panel supaya slide tidak tumpah
+       keluar pill ke desktop. */
+    fn page_ease(&self) -> f32 {
+        let t = self.page_t.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+    fn draw_page_of(&mut self, page: usize, x: f32, w: f32, a: f32, slide: f32) {
+        match page {
+            0 => self.draw_music(x, w, a, slide),
+            15 => self.draw_notifications(x, w, a, slide),
+            _ => self.draw_full_page(page, x, w, a, slide),
+        }
+    }
     fn draw_page(&mut self, x: f32, w: f32, a: f32) {
-        let slide = (1.0 - self.page_t) * 26.0;
-        let aa = a * self.page_t;
         if self.full.all_open {
-            self.draw_all_pages(x, w, aa);
+            self.draw_all_pages(x, w, a);
             return;
         }
-        match self.page {
-            0 => self.draw_music(x, w, aa, slide),
-            15 => self.draw_notifications(x, w, aa, slide),
-            _ => self.draw_full_page(x, w, aa, slide),
+        let e = self.page_ease();
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(x, 0.0, w, self.h),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
+        if let Some(prev) = self.prev_page {
+            if self.page_t < 1.0 && prev != self.page {
+                self.draw_page_of(prev, x, w, a * (1.0 - e),
+                                  -self.page_dir * 16.0 * e);
+            }
+        }
+        let slide = self.page_dir * 22.0 * (1.0 - e);
+        self.draw_page_of(self.page, x, w, a * e, slide);
+        unsafe { self.rt.PopAxisAlignedClip(); }
     }
 
     fn draw(&mut self, hwnd: HWND) {
@@ -2431,7 +2499,15 @@ impl State {
                 // Pin kiri atas: aktif = lingkaran aksen penuh.
                 let g = self.music_geom();
                 if self.pinned {
-                    self.circle(g.pin.0, g.pin.1, 13.0, page_color(self.page, ha), true);
+                    // Warna pin ikut crossfade halaman lama->baru.
+                    let pc = match self.prev_page {
+                        Some(prev) if self.page_t < 1.0 =>
+                            mix_color(page_color(prev, ha),
+                                      page_color(self.page, ha),
+                                      self.page_ease()),
+                        _ => page_color(self.page, ha),
+                    };
+                    self.circle(g.pin.0, g.pin.1, 13.0, pc, true);
                 } else {
                     self.circle(g.pin.0, g.pin.1, 13.0, color(0.4, 0.4, 0.43, ha), false);
                 }
@@ -2451,30 +2527,54 @@ impl State {
                 let batt = pct.map(|p| format!("{}{}%  ", if charging { "⚡" } else { "" }, p))
                     .unwrap_or_default();
                 let mut head_left = x + 46.0;
-                if !self.full.all_open && self.page != 0 && self.page != 5 {
-                    // Warna judul inline preview (bukan warna dock):
-                    // Prayer/OCR biru, Clipboard/Notes/Notifications
-                    // kuning, Calendar merah, Translate hijau,
-                    // Ask AI ungu, sisanya putih.
-                    let tc = match self.page {
-                        7 | 9 => color(0.39, 0.82, 1.0, ha),
-                        8 | 12 | 15 => color(1.0, 0.84, 0.04, ha),
-                        11 => color(1.0, 0.27, 0.23, ha),
-                        13 => color(0.19, 0.82, 0.35, ha),
-                        5 => color(0.75, 0.35, 0.95, ha),
-                        10 => color(1.0, 0.62, 0.04, ha),
-                        _ => color(1.0, 1.0, 1.0, ha),
-                    };
-                    let title = match self.page {
+                if !self.full.all_open {
+                    // Judul header ikut crossfade+slide halaman
+                    // (di preview pg-head bagian dari halaman):
+                    // judul lama memudar geser keluar, judul baru
+                    // masuk dari arah dock. Warna judul inline
+                    // preview (bukan warna dock): Prayer/OCR biru,
+                    // Clipboard/Notes/Notifications kuning,
+                    // Calendar merah, Translate hijau, Timer oranye.
+                    let title_of = |pg: usize| match pg {
                         9 => "Screenshot OCR",
                         12 => "Quick Notes",
-                        _ => PAGES[self.page],
+                        _ => PAGES[pg],
+                    };
+                    let title_col = |pg: usize, alpha: f32| match pg {
+                        7 | 9 => color(0.39, 0.82, 1.0, alpha),
+                        8 | 12 | 15 => color(1.0, 0.84, 0.04, alpha),
+                        11 => color(1.0, 0.27, 0.23, alpha),
+                        13 => color(0.19, 0.82, 0.35, alpha),
+                        10 => color(1.0, 0.62, 0.04, alpha),
+                        _ => color(1.0, 1.0, 1.0, alpha),
                     };
                     let title_size = if self.is_full() { 20.0 } else { 18.0 };
-                    let title_w = self.measure_text(title, title_size, true);
-                    self.text(title, x + 52.0, 12.0, title_w + 4.0, title_size, true,
-                              tc, DWRITE_TEXT_ALIGNMENT_LEADING);
-                    head_left = x + 52.0 + title_w + 14.0;
+                    let e = self.page_ease();
+                    let mut titles: Vec<(usize, f32, f32)> = Vec::new();
+                    if let Some(prev) = self.prev_page {
+                        if self.page_t < 1.0 && prev != 0 && prev != 5 {
+                            titles.push((prev, ha * (1.0 - e),
+                                         -self.page_dir * 16.0 * e));
+                        }
+                    }
+                    if self.page != 0 && self.page != 5 {
+                        let alpha = if self.prev_page.is_some()
+                            && self.page_t < 1.0 { ha * e } else { ha };
+                        let off = if self.prev_page.is_some()
+                            && self.page_t < 1.0 {
+                            self.page_dir * 22.0 * (1.0 - e)
+                        } else { 0.0 };
+                        titles.push((self.page, alpha, off));
+                    }
+                    for (pg, alpha, off) in &titles {
+                        let title = title_of(*pg);
+                        let tw = self.measure_text(title, title_size, true);
+                        self.text(title, x + 52.0 + off, 12.0, tw + 4.0,
+                                  title_size, true,
+                                  title_col(*pg, *alpha),
+                                  DWRITE_TEXT_ALIGNMENT_LEADING);
+                        head_left = head_left.max(x + 52.0 + tw + 14.0);
+                    }
                 }
                 // Kontrol kanan: expand di x+w-26 (r14), eq tepat di
                 // kirinya bila musik play.
@@ -2499,7 +2599,14 @@ impl State {
                     // (28px, preview): 680x364, Notifications 840x520.
                     let (bx, by) = (x + w - 26.0, 25.0);
                     if self.is_full() {
-                        self.circle(bx, by, 14.0, page_color(self.page, ha), true);
+                        let pc = match self.prev_page {
+                            Some(prev) if self.page_t < 1.0 =>
+                                mix_color(page_color(prev, ha),
+                                          page_color(self.page, ha),
+                                          self.page_ease()),
+                            _ => page_color(self.page, ha),
+                        };
+                        self.circle(bx, by, 14.0, pc, true);
                     } else {
                         self.circle(bx, by, 14.0, color(1.0, 1.0, 1.0, ha * 0.08), true);
                         self.circle(bx, by, 14.0, color(1.0, 1.0, 1.0, ha * 0.16), false);
@@ -2993,7 +3100,15 @@ impl State {
         }
         if (tw - self.w).abs() < 0.4 && self.vw.abs() < 4.0 { self.w = tw; self.vw = 0.0; }
         if (th - self.h).abs() < 0.4 && self.vh.abs() < 4.0 { self.h = th; self.vh = 0.0; }
-        self.page_t = (self.page_t + dt / 0.34).min(1.0);
+        // Durasi transisi halaman preview .36 dtk; animSpeed
+        // slow/fast dan Reduce motion (.1 dtk) dihormati.
+        let page_dur = if self.full.on("reducedMotion") { 0.10 }
+            else { match self.full.value("animSpeed").as_str() {
+                "slow" => 0.50, "fast" => 0.22, _ => 0.36 } };
+        self.page_t = (self.page_t + dt / page_dur).min(1.0);
+        if self.page_t >= 1.0 {
+            self.prev_page = None;
+        }
         self.full_step(hwnd, dt);
         // Scroll Notifications smooth menuju target (wheel/drag).
         let scroll_diff = self.notif_scroll_target - self.notif_scroll;
@@ -3323,7 +3438,7 @@ fn tray_icon(hwnd: HWND, add: bool) {
             hIcon: app_icon(true),
             ..Default::default()
         };
-        let tip: Vec<u16> = "Notch Native".encode_utf16().collect();
+        let tip: Vec<u16> = format!("Notch Native v{VERSION}").encode_utf16().collect();
         nid.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &nid);
     }
@@ -3847,6 +3962,8 @@ fn run() -> std::result::Result<(), String> {
                 pinned: false,
                 page: 0,
                 page_t: 1.0,
+                prev_page: None,
+                page_dir: 1.0,
                 last_tick: 0,
                 frame_ms: 0.0,
                 second: 61,
