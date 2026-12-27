@@ -270,3 +270,10 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   x0,62, alpha .19/.085/.025/0, crossfade .85 dtk antar
   lagu, expanded tidak masuk key. Teks lirik adaptif:
   luminansi efektif > .30 -> gelap #161616.
+- Brightness v0.5.7 masih belum bisa di PC Aru (HUD
+  Windows muncul, pill tidak): DDC panel internal bisa
+  sukses tapi konstan, or_else tidak sampai LCD. Poll
+  sekarang baca DDC+LCD, HUD bila salah satu berubah,
+  nilai tampil LCD didahulukan. Tombol Test brightness
+  di Settings > HUD & popups menampilkan nilai terbaca
+  DDC/LCD + toggle untuk bukti macet di mana.

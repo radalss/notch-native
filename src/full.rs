@@ -92,6 +92,8 @@ pub struct Full {
     pub todo_confirm: Option<usize>, // konfirmasi hapus inline
     pub todo_remind_at: u64,
     pub last_bright: i32,
+    pub last_bright_ddc: i32,
+    pub last_bright_lcd: i32,
     pub bright_poll_at: u64,
     pub vol_hud_suppress_until: u64, // device connect: HUD volume efek samping endpoint switch ditahan
     pub last_lang: u32,
@@ -177,7 +179,7 @@ impl Full {
             ocr_status: "On-device OCR with Windows. The image stays on this PC.".into(),
             todo_input: String::new(), todo_selected: 0, todo_cal_ym: (0, 0),
             todo_cal_min: false, todo_week: false, todo_adding: false,
-            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, bright_poll_at: 0, vol_hud_suppress_until: 0, last_lang: 0, last_wifi: String::new(), todo_sel: None,
+            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, last_bright_ddc: -1, last_bright_lcd: -1, bright_poll_at: 0, vol_hud_suppress_until: 0, last_lang: 0, last_wifi: String::new(), todo_sel: None,
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
             settings_drag: None, settings_mouse: (-1.0, -1.0),
@@ -475,6 +477,15 @@ pub fn now_tick() -> u64 {
    awal dxva2 juga dulu return None tanpa fallback LCD. */
 pub fn brightness_pct() -> Option<i32> {
     brightness_ddc().or_else(brightness_lcd)
+}
+/* Diagnostik brightness: baca DUA sumber. Di panel laptop
+   internal GetMonitorBrightness (DDC) bisa sukses tapi
+   mengembalikan nilai konstan, sehingga or_else tidak
+   pernah sampai ke LCD dan HUD tidak pernah terpicu
+   (laporan Aru v0.5.7: HUD Windows muncul, pill tidak).
+   Poll memantau perubahan di sumber mana pun. */
+pub fn brightness_diag() -> (Option<i32>, Option<i32>) {
+    (brightness_ddc(), brightness_lcd())
 }
 fn brightness_ddc() -> Option<i32> {
     use windows::Win32::Devices::Display::*;
@@ -4147,12 +4158,19 @@ impl State {
         if self.full.on("hudBrightness")
             && now.saturating_sub(self.full.bright_poll_at) >= 250 {
             self.full.bright_poll_at = now;
-            if let Some(b) = brightness_pct() {
-                if self.full.last_bright >= 0 && b != self.full.last_bright {
+            let (ddc, lcd) = brightness_diag();
+            let changed = (ddc.is_some() && self.full.last_bright_ddc >= 0
+                           && ddc != Some(self.full.last_bright_ddc))
+                || (lcd.is_some() && self.full.last_bright_lcd >= 0
+                    && lcd != Some(self.full.last_bright_lcd));
+            if let Some(b) = lcd.or(ddc) {
+                if changed {
                     self.queue_hud(format!("Brightness {b}%"), b as f32 / 100.0);
                 }
                 self.full.last_bright = b;
             }
+            if let Some(v) = ddc { self.full.last_bright_ddc = v; }
+            if let Some(v) = lcd { self.full.last_bright_lcd = v; }
         }
         if self.full.on("hudLanguage") {
             unsafe {
@@ -4860,6 +4878,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Toggle("Bluetooth headset", "Popup when a Bluetooth headset connects or disconnects.", "hudBluetooth"),
             Row::Toggle("Other devices", "Connected and disconnected animation for USB drives and audio devices.", "deviceToast"),
             Row::Action("Test HUD (volume)", "testHud"),
+            Row::Action("Test brightness (show read values)", "testBrightness"),
             Row::Action("Test charge animation", "testCharge"),
             Row::Action("Test device animation", "testDevice"),
         ],
@@ -5258,7 +5277,7 @@ impl State {
             self.charge_queue = None;
         }
         if on && key == "hudVolume" { self.full.last_vol = -1.0; }
-        if on && key == "hudBrightness" { self.full.last_bright = -1; self.full.bright_poll_at = 0; }
+        if on && key == "hudBrightness" { self.full.last_bright = -1; self.full.last_bright_ddc = -1; self.full.last_bright_lcd = -1; self.full.bright_poll_at = 0; }
         if on && key == "hudLanguage" { self.full.last_lang = 0; }
         if on && key == "hudWifi" { self.full.last_wifi.clear(); }
         if on && key == "hudCaps" {
@@ -5278,6 +5297,20 @@ impl State {
             "testHud" => {
                 let v = volume_get().unwrap_or(0.59);
                 self.queue_hud(format!("Volume {}%", (v * 100.0) as i32), v);
+            }
+            "testBrightness" => {
+                // Bukti di PC: nilai terbaca DDC vs LCD +
+                // HUD pill dengan nilai tampil (LCD didahulukan).
+                let (ddc, lcd) = brightness_diag();
+                let fmt = |v: Option<i32>| v.map(|x| format!("{x}%"))
+                    .unwrap_or_else(|| "not readable".into());
+                self.toast("Brightness read",
+                    &format!("DDC {} · LCD {} · toggle {}",
+                        fmt(ddc), fmt(lcd),
+                        if self.full.on("hudBrightness") { "on" } else { "off" }));
+                if let Some(b) = lcd.or(ddc) {
+                    self.queue_hud(format!("Brightness {b}%"), b as f32 / 100.0);
+                }
             }
             "testCharge" => {
                 self.charge_queue = Some(battery().1);
