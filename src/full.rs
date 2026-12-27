@@ -480,8 +480,34 @@ pub fn brightness_pct() -> Option<i32> {
         let ok = GetMonitorBrightness(mons[0].hPhysicalMonitor,
                                       &mut min, &mut cur, &mut max);
         let _ = DestroyPhysicalMonitors(&mons);
-        if ok == 0 || max <= min { return None; }
+        if ok == 0 || max <= min { return brightness_lcd(); }
         Some(((cur - min) * 100 / (max - min)) as i32)
+    }
+}
+/* Brightness panel laptop internal: IOCTL_VIDEO_QUERY_
+   DISPLAY_BRIGHTNESS ke \\.\LCD (dxva2/DDC-CI gagal di
+   panel internal, itu sebab HUD brightness ga pernah
+   muncul di laptop). DISPLAY_BRIGHTNESS: policy, AC, DC. */
+pub fn brightness_lcd() -> Option<i32> {
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::core::w;
+    unsafe {
+        let h = CreateFileW(w!("\\\\.\\LCD"), 0x80000000u32, // GENERIC_READ
+            FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, None).ok()?;
+        let mut buf = [0u8; 3];
+        let mut ret = 0u32;
+        // IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS
+        let ok = DeviceIoControl(h, 0x00230494, None, 0,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void), 3,
+            Some(&mut ret), None);
+        let _ = CloseHandle(h);
+        if ok.is_err() || ret < 3 { return None; }
+        // policy 1=AC, 2=DC; ambil sesuai policy, fallback max
+        let v = match buf[0] { 1 => buf[1], 2 => buf[2],
+                               _ => buf[1].max(buf[2]) };
+        Some(v as i32)
     }
 }
 /* SSID Wi-Fi terhubung (Wlan API), "" bila tidak terhubung. */
@@ -3927,7 +3953,6 @@ impl State {
                 self.toast("Timer done",
                            &format!("{}:{:02} countdown finished.",
                                     mins, (self.full.timer_total % 60.0) as u32));
-                self.expanded = true;
             }
         }
         // Pomodoro selesai -> toast (step utama sudah ganti fase)
@@ -4058,8 +4083,7 @@ impl State {
                     && self.drag != Drag::Volume {
                     self.full.hud = Some((format!("Volume {}%", (v * 100.0) as i32),
                                           v, now + 1600));
-                    self.expanded = true;
-                    self.full.needs_draw = true;
+                        self.full.needs_draw = true;
                 }
                 self.full.last_vol = v;
             }
@@ -4072,7 +4096,6 @@ impl State {
                 self.full.hud = Some((
                     if caps { "Caps Lock on".into() } else { "Caps Lock off".into() },
                     if caps { 1.0 } else { 0.0 }, now + 1600));
-                self.expanded = true;
                 self.full.needs_draw = true;
             }
         }
@@ -4082,8 +4105,7 @@ impl State {
                 if self.full.last_bright >= 0 && b != self.full.last_bright {
                     self.full.hud = Some((format!("Brightness {b}%"),
                                           b as f32 / 100.0, now + 1600));
-                    self.expanded = true;
-                    self.full.needs_draw = true;
+                        self.full.needs_draw = true;
                 }
                 self.full.last_bright = b;
             }
@@ -4097,8 +4119,7 @@ impl State {
                     self.full.hud = Some((
                         format!("Input language {lang:04X}"),
                         1.0, now + 1600));
-                    self.expanded = true;
-                    self.full.needs_draw = true;
+                        self.full.needs_draw = true;
                 }
                 self.full.last_lang = lang;
             }
@@ -4110,7 +4131,6 @@ impl State {
                     if ssid.is_empty() { "Wi-Fi disconnected".into() }
                     else { format!("Wi-Fi {ssid}") },
                     if ssid.is_empty() { 0.0 } else { 1.0 }, now + 1600));
-                self.expanded = true;
                 self.full.needs_draw = true;
             }
             if !ssid.is_empty() || self.full.last_wifi.is_empty() {
@@ -4136,8 +4156,7 @@ impl State {
                     self.toast("To-do reminder",
                                &format!("{left} task(s) left today."));
                     if self.full.on("sounds") { beep(); }
-                    self.expanded = true;
-                }
+                    }
             }
         }
         // Backup harian (default on): JSON kecil ke Documents
@@ -4158,7 +4177,6 @@ impl State {
                 self.toast(if self.pomo_focus { "Break done" } else { "Focus done" },
                            if self.pomo_focus { "Back to focus." }
                            else { "Take a break." });
-                self.expanded = true;
             }
         }
         // Reminder water/prayer (cek tiap menit)
@@ -4170,8 +4188,7 @@ impl State {
                 if self.water_ml < goal {
                     self.toast("Time to drink",
                                &format!("{} ml of {} ml today.", self.water_ml, goal));
-                    self.expanded = true;
-                }
+                    }
             }
             if self.full.on("prayerReminder") || self.full.on("prayerBefore10") {
                 let now_min = hh as i32 * 60 + mm as i32;
@@ -4187,8 +4204,7 @@ impl State {
                                 && t == now_min {
                                 media_control("pause");
                             }
-                            self.expanded = true;
-                        }
+                                    }
                     }
                 }
             }
@@ -4202,12 +4218,10 @@ impl State {
             let down = ctrl && alt && (space || tkey);
             if down && !self.full.shortcut_down {
                 if space && self.full.on("aiShortcut") {
-                    self.expanded = true;
-                    self.goto(5);
+                        self.goto(5);
                     self.focus_field("ai");
                 } else if tkey && self.full.on("ocrShortcut") {
-                    self.expanded = true;
-                    self.goto(9);
+                        self.goto(9);
                 }
             }
             self.full.shortcut_down = down;
@@ -4661,6 +4675,11 @@ pub const SETTINGS_MENUS: [(&str, &str, (f32, f32, f32), &str); 18] = [
 pub enum Row {
     Toggle(&'static str, &'static str, &'static str),
     Cycle(&'static str, &'static str, &'static [&'static str]),
+    // Segmented preview .setwin-seg: semua pilihan kelihatan
+    // (Standard|Minimalistic), bukan cycle yang cuma nunjukin
+    // nilai aktif kecil-kecil sampai Aru ngira opsinya gaada.
+    Seg(&'static str, &'static str, &'static str,
+        &'static [(&'static str, &'static str)]),
     Action(&'static str, &'static str),
     Info(&'static str),
 }
@@ -4679,16 +4698,30 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Toggle("Hide in full screen", "Hide the notch while a full-screen app or game runs.", "fullscreen"),
         ],
         1 => vec![
+            Row::Cycle("Notch size", "notchSize", &["auto", "100", "115", "130", "150"]),
             Row::Toggle("Minimal notch", "A smaller pill when nothing is playing.", "minimal"),
-            Row::Toggle("Mascot", "Show the cat in the idle pill.", "mascot"),
-            Row::Toggle("Date & time", "Show the full date and clock in the header.", "datetime"),
-            Row::Toggle("Battery percentage", "Show the battery percent next to the ring.", "batteryPct"),
-            Row::Toggle("Equalizer bars", "Show the equalizer while music plays.", "equalizer"),
-            Row::Cycle("Display mode", "displayMode", &["standard", "minimalistic"]),
-            Row::Cycle("Minimal style", "minimalStyle", &["cat", "hidden"]),
-            Row::Cycle("Idle cat", "idleCatMode", &["off", "1", "5", "15"]),
-            Row::Cycle("Layer mode", "layerMode", &["clickthrough", "behind", "top"]),
-            Row::Cycle("Ring next to clock", "ringMode", &["auto", "battery", "water", "todo", "off"]),
+            Row::Toggle("Mascot", "Show the Notch Island mascot in the pill.", "mascot"),
+            Row::Toggle("Date & time", "The full date and clock beside the status ring.", "datetime"),
+            Row::Toggle("Battery percentage", "The percentage beside the battery ring.", "batteryPct"),
+            Row::Toggle("Equalizer bars", "Bars that follow the Windows audio level.", "equalizer"),
+            Row::Seg("Display mode",
+                     "Standard shows clock, battery and equalizer. Minimalistic shows only the cat; hover still opens the panel and toasts still appear.",
+                     "displayMode",
+                     &[("standard", "Standard"), ("minimalistic", "Minimalistic")]),
+            Row::Cycle("Ring next to the clock", "ringMode", &["auto", "water", "todo", "off"]),
+            Row::Seg("Minimal style",
+                     "Cat only shows the cat. Almost hidden leaves a small pill with only the cat; hover brings it back.",
+                     "minimalStyle",
+                     &[("cat", "Cat only"), ("hidden", "Almost hidden")]),
+            Row::Seg("Idle cat",
+                     "After this long with no interaction, music or notifications, the pill shrinks to just the sleeping cat. Hover wakes it.",
+                     "idleCatMode",
+                     &[("off", "Off"), ("1", "1 min"), ("5", "5 min"), ("15", "15 min")]),
+            Row::Seg("Layer mode",
+                     "Always on top, behind apps so it never covers your work, or click-through while idle (hover the top edge to open).",
+                     "layerMode",
+                     &[("top", "Always on top"), ("behind", "Behind apps"),
+                       ("clickthrough", "Click-through when idle")]),
         ],
         2 => vec![
             Row::Info("Choose which pages appear in the dock. Open any page from the All grid; Settings stays pinned on the right."),
@@ -4778,14 +4811,15 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear shelf", "clearShelf"),
         ],
         13 => vec![
-            Row::Toggle("Volume", "Show a popup when volume changes.", "hudVolume"),
-            Row::Toggle("Brightness", "Show a popup when brightness changes.", "hudBrightness"),
-            Row::Toggle("Caps Lock", "Show a popup when Caps Lock toggles.", "hudCaps"),
-            Row::Toggle("Input language", "Show a popup when the input language changes.", "hudLanguage"),
-            Row::Toggle("Battery", "Toast when charging starts or stops.", "batteryToast"),
-            Row::Toggle("Wi-Fi", "Show a popup when Wi-Fi changes.", "hudWifi"),
-            Row::Toggle("Bluetooth headset", "Toast when a Bluetooth headset connects.", "hudBluetooth"),
-            Row::Toggle("Other devices", "Toast when a device connects.", "deviceToast"),
+            Row::Toggle("Volume", "Volume level in the pill when it changes.", "hudVolume"),
+            Row::Toggle("Brightness", "Brightness level in the pill when it changes.", "hudBrightness"),
+            Row::Toggle("Caps Lock", "Show Caps Lock on or off in the pill.", "hudCaps"),
+            Row::Toggle("Input language", "Show the keyboard language when it changes.", "hudLanguage"),
+            Row::Toggle("Battery", "Charging and unplugged animation in the pill.", "batteryToast"),
+            Row::Toggle("Wi-Fi", "Popup when Wi-Fi connects or disconnects.", "hudWifi"),
+            Row::Toggle("Bluetooth headset", "Popup when a Bluetooth headset connects or disconnects.", "hudBluetooth"),
+            Row::Toggle("Other devices", "Connected and disconnected animation for USB drives and audio devices.", "deviceToast"),
+            Row::Action("Test HUD (volume)", "testHud"),
             Row::Action("Test charge animation", "testCharge"),
             Row::Action("Test device animation", "testDevice"),
         ],
@@ -4808,7 +4842,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.3. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.4. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -4947,7 +4981,7 @@ impl State {
             // tidak naik menimpa judul/deskripsi/titlebar atau
             // keluar tepi bawah window.
             let content_h: f32 = rows.iter().map(|row| match row {
-                Row::Toggle(..) | Row::Cycle(..) => 72.0,
+                Row::Toggle(..) | Row::Cycle(..) | Row::Seg(..) => 72.0,
                 Row::Action(..) => 52.0,
                 Row::Info(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
             }).sum();
@@ -4987,6 +5021,39 @@ impl State {
                         let shown = if val.is_empty() { options[0] } else { &val };
                         self.btn(&format!("{shown}  ›"), 743.0 - 150.0, ry + 14.0,
                                  150.0, 34.0, (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
+                        ry += 72.0;
+                    }
+                    Row::Seg(label, desc, key, options) => {
+                        self.rrect(263.0, ry, 500.0, 62.0, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        // Segmented preview: bg #2c2c2e r9 pad3,
+                        // tombol 12.5px pad 5x10 r7, aktif #636366.
+                        let cur = self.full.value(key);
+                        let widths: Vec<f32> = options.iter()
+                            .map(|(_, l)| self.measure_text(l, 12.5, false) + 20.0)
+                            .collect();
+                        let seg_w: f32 = widths.iter().sum::<f32>()
+                            + 2.0 * (options.len() - 1) as f32 + 6.0;
+                        let seg_x = 743.0 - seg_w;
+                        let lab_w = (seg_x - 283.0 - 14.0).max(60.0);
+                        self.txt(label, 283.0, ry + 9.0, lab_w, 15.0, true,
+                                 (1.0, 1.0, 1.0), a);
+                        self.text_wrap(desc, 283.0, ry + 31.0, lab_w, 11.5, false,
+                                       color(GREY.0, GREY.1, GREY.2, a));
+                        self.rrect(seg_x, ry + 16.0, seg_w, 30.0, 9.0,
+                                   color(0.17, 0.17, 0.18, a));
+                        let mut bx = seg_x + 3.0;
+                        for (i, (val, lab)) in options.iter().enumerate() {
+                            let bw = widths[i];
+                            if *val == cur {
+                                self.rrect(bx, ry + 19.0, bw, 24.0, 7.0,
+                                           color(0.39, 0.39, 0.40, a));
+                            }
+                            self.txt_c(lab, bx, ry + 24.0, bw, 12.5, false,
+                                       if *val == cur { (1.0, 1.0, 1.0) }
+                                       else { (0.78, 0.78, 0.80) }, a);
+                            bx += bw + 2.0;
+                        }
                         ry += 72.0;
                     }
                     Row::Action(label, _) => {
@@ -5101,6 +5168,25 @@ impl State {
                     }
                     ry += 72.0;
                 }
+                Row::Seg(_, _, key, options) => {
+                    let widths: Vec<f32> = options.iter()
+                        .map(|(_, l)| self.measure_text(l, 12.5, false) + 20.0)
+                        .collect();
+                    let seg_w: f32 = widths.iter().sum::<f32>()
+                        + 2.0 * (options.len() - 1) as f32 + 6.0;
+                    let mut bx = 743.0 - seg_w + 3.0;
+                    for (i, (val, _)) in options.iter().enumerate() {
+                        if hit(cx, cy, bx, ry + 16.0, widths[i], 30.0) {
+                            self.full.val.insert(key.to_string(),
+                                                 val.to_string());
+                            self.full.save();
+                            self.full.needs_draw = true;
+                            return;
+                        }
+                        bx += widths[i] + 2.0;
+                    }
+                    ry += 72.0;
+                }
                 Row::Action(_, action) => {
                     if hit(cx, cy, 263.0, ry, 260.0, 40.0) {
                         self.settings_action(action);
@@ -5131,6 +5217,13 @@ impl State {
             self.charge_pending = None;
             self.charge_queue = None;
         }
+        if on && key == "hudVolume" { self.full.last_vol = -1.0; }
+        if on && key == "hudBrightness" { self.full.last_bright = -1; }
+        if on && key == "hudLanguage" { self.full.last_lang = 0; }
+        if on && key == "hudWifi" { self.full.last_wifi.clear(); }
+        if on && key == "hudCaps" {
+            self.full.caps = unsafe { GetKeyState(0x14) } & 1 != 0;
+        }
         if key == "deviceToast" && on {
             self.known_devices = None;
             self.pending_devices.clear();
@@ -5142,6 +5235,11 @@ impl State {
             // sama seperti event asli (tampil di pill idle,
             // tidak perlu toggle menyala) supaya jalur
             // deteksi vs tampilan bisa dibedakan saat debug.
+            "testHud" => {
+                let v = volume_get().unwrap_or(0.59);
+                self.full.hud = Some((format!("Volume {}%", (v * 100.0) as i32),
+                                      v, now_tick() + 2600));
+            }
             "testCharge" => {
                 self.charge_queue = Some(battery().1);
             }
@@ -5199,12 +5297,10 @@ impl State {
                 match cmd.0 {
                     1 => self.open_settings(),
                     2 => {
-                        self.expanded = true;
-                        self.full.all_open = true;
+                                self.full.all_open = true;
                     }
                     3 => {
-                        self.expanded = true;
-                        self.goto(5);
+                                self.goto(5);
                     }
                     4 => {
                         self.full.settings_menu = 17;

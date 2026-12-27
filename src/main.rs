@@ -1323,11 +1323,12 @@ impl State {
         let base = if self.minimalistic()
             && self.full.value("minimalStyle") == "hidden"
             && self.toast.is_none() && self.charge_toast.is_none()
-            && self.device_toast.is_none()
+            && self.device_toast.is_none() && self.full.hud.is_none()
             && !(self.lyrics_on && self.media.playing && self.full.on("lyricPill")) {
             38.0
         } else if self.minimal_notch() && self.toast.is_none()
-            && self.charge_toast.is_none() && self.device_toast.is_none() {
+            && self.charge_toast.is_none() && self.device_toast.is_none()
+            && self.full.hud.is_none() {
             40.0
         } else { IDLE_H };
         base * self.idle_scale()
@@ -1347,6 +1348,18 @@ impl State {
                 + self.measure_text(&format!("{pct}%"), 17.0, true) + 7.0
                 + self.measure_text(label, 14.0, false);
             return w.max(IDLE_W) * sc;
+        }
+        // HUD preview #mini-hud: pad 26x2 + ikon 24 + gap 10
+        // + bar 130 + gap 10 + label kanan.
+        if self.toast.is_none() && self.charge_toast.is_none()
+            && self.device_toast.is_none() {
+            if let Some((label, _, _)) = self.full.hud.clone() {
+                let right = label.split_once(' ')
+                    .map(|(_, r)| r.to_string()).unwrap_or(label);
+                let w = 52.0 + 24.0 + 10.0 + 130.0 + 10.0
+                    + self.measure_text(&right, 14.0, true);
+                return w.max(IDLE_W) * sc;
+            }
         }
         // Toast device preview: pad 26x2 + ikon 36 + gap 10 +
         // nama 15 bold (maks 460) + gap 7 + label 14.
@@ -2580,6 +2593,36 @@ impl State {
                                   false, color(0.78, 0.78, 0.80, ta),
                                   DWRITE_TEXT_ALIGNMENT_LEADING);
                     }
+                } else if self.full.hud.is_some() {
+                    /* HUD pill idle persis preview #mini-hud:
+                       ikon 17 + bar 130x6 #2c2c2e fill putih
+                       + persen/label kanan, gap 10. */
+                    let sc = self.idle_scale();
+                    let (label, frac, _) = self.full.hud.clone().unwrap();
+                    let icon = if label.starts_with("Brightness") { "☀" }
+                        else if label.starts_with("Caps") { "⇪" }
+                        else if label.starts_with("Wi-Fi") { "≋" }
+                        else if label.starts_with("Input") { "⌨" }
+                        else if frac <= 0.0 { "🔇" } else { "🔊" };
+                    let cy = h / 2.0;
+                    self.text(icon, x + 26.0 * sc, cy - 11.0 * sc, 24.0 * sc,
+                              17.0 * sc, false, color(1.0, 1.0, 1.0, a),
+                              DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let bx = x + (26.0 + 24.0 + 10.0) * sc;
+                    self.rrect(bx, cy - 3.0 * sc, 130.0 * sc, 6.0 * sc,
+                               3.0 * sc, color(0.17, 0.17, 0.18, a));
+                    if frac > 0.0 {
+                        self.rrect(bx, cy - 3.0 * sc,
+                                   (130.0 * frac.clamp(0.0, 1.0)).max(6.0) * sc,
+                                   6.0 * sc, 3.0 * sc,
+                                   color(1.0, 1.0, 1.0, a));
+                    }
+                    let right = label.split_once(' ')
+                        .map(|(_, r)| r.to_string()).unwrap_or(label);
+                    self.text(&right, bx + 140.0 * sc, cy - 10.0 * sc,
+                              (w - (bx - x) - 140.0 * sc).max(30.0),
+                              14.0 * sc, true, color(1.0, 1.0, 1.0, a),
+                              DWRITE_TEXT_ALIGNMENT_LEADING);
                 } else if self.lyrics_on && self.media.playing
                     && self.full.on("lyricPill")
                     && self.lyric_active().is_some()
@@ -3305,6 +3348,7 @@ impl State {
                 > idle_cat_mins * 60_000;
         let minimal = !self.expanded && self.toast.is_none()
             && self.charge_toast.is_none() && self.device_toast.is_none()
+            && self.full.hud.is_none()
             && (self.minimalistic() || idle_cat)
             && !(self.lyrics_on && self.media.playing && self.full.on("lyricPill"));
         let (tw, th) = if self.expanded {
@@ -3323,6 +3367,7 @@ impl State {
            bukan menyentak. Expand/collapse panel tetap cepat. */
         let lyric_pill = !self.expanded && self.toast.is_none()
             && self.charge_toast.is_none() && self.device_toast.is_none()
+            && self.full.hud.is_none()
             && self.lyrics_on && self.media.playing;
         let (k, c) = if self.full.on("reducedMotion") {
             (140.0f32, 30.0f32) // damping tinggi, tanpa overshoot
@@ -3425,7 +3470,7 @@ impl State {
         }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0
             || (self.notif_scroll_target - self.notif_scroll).abs() > 0.05;
-        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.charge_toast.is_some() || self.device_toast.is_some() || self.undo.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
+        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.charge_toast.is_some() || self.device_toast.is_some() || self.undo.is_some() || self.full.hud.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
             self.second = sec;
             self.draw(hwnd);
         }
