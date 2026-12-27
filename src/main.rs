@@ -42,7 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
-pub const VERSION: &str = "0.5.11"; // versi terlihat di About + tray
+pub const VERSION: &str = "0.5.12"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -1202,23 +1202,31 @@ impl State {
     fn draw_gradient_layer(&self, x: f32, top_y: f32, w: f32, h: f32,
                            radius: f32, rgb: (f32, f32, f32), opacity: f32) {
         if opacity <= 0.003 { return; }
-        let f = 0.85f32;
-        let (r, g, b) = (rgb.0 * f / 255.0, rgb.1 * f / 255.0, rgb.2 * f / 255.0);
+        // v0.5.12: Aru bilang masih samar-samar. Warna album
+        // dinormalisasi (channel maks diangkat ke >=210, saturasi
+        // dinaikkan) supaya album gelap/muted tetap kelihatan,
+        // alpha dipertebal jelas dari bawah, teks putih tetap
+        // terbaca karena pusat gradasi di bawah panel.
+        let mx = rgb.0.max(rgb.1).max(rgb.2).max(1.0);
+        let lift = (200.0 / mx).clamp(1.0, 2.6);
+        let avg = (rgb.0 + rgb.1 + rgb.2) / 3.0;
+        let sat = |v: f32| ((avg + (v - avg) * 1.30) * lift).clamp(0.0, 255.0);
+        let (r, g, b) = (sat(rgb.0) / 255.0, sat(rgb.1) / 255.0, sat(rgb.2) / 255.0);
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: color(r, g, b, 0.34 * opacity) },
-            D2D1_GRADIENT_STOP { position: 0.38, color: color(r, g, b, 0.16 * opacity) },
-            D2D1_GRADIENT_STOP { position: 0.62, color: color(r, g, b, 0.05 * opacity) },
-            D2D1_GRADIENT_STOP { position: 0.82, color: color(r, g, b, 0.0) },
+            D2D1_GRADIENT_STOP { position: 0.0, color: color(r, g, b, 0.52 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.34, color: color(r, g, b, 0.32 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.58, color: color(r, g, b, 0.13 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.80, color: color(r, g, b, 0.0) },
         ];
         unsafe {
             let rt = self.rt.cast::<ID2D1RenderTarget>().unwrap();
             if let Ok(coll) = rt.CreateGradientStopCollection(
                 &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
                 let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: Vector2 { X: x + w / 2.0, Y: top_y + (h - top_y) * 1.12 },
+                    center: Vector2 { X: x + w / 2.0, Y: top_y + (h - top_y) * 1.04 },
                     gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
-                    radiusX: w * 1.12,
-                    radiusY: h * 1.45,
+                    radiusX: w * 1.05,
+                    radiusY: h * 1.28,
                 };
                 if let Ok(brush) = rt.CreateRadialGradientBrush(&props, None, &coll) {
                     self.rt.FillRoundedRectangle(
