@@ -42,7 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
-pub const VERSION: &str = "0.5.3"; // versi terlihat di About + tray
+pub const VERSION: &str = "0.5.8"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -79,6 +79,8 @@ const PAGE_COLORS: [(f32, f32, f32); 17] = [
    membulat sudah dimask di piksel supaya DrawBitmap langsung rapi. */
 struct Art {
     px: Vec<u8>,
+    // Warna album untuk gradasi (sampleAlbumColor WebView).
+    color: Option<(u8, u8, u8)>,
 }
 const ART_SIZE: u32 = 124;
 
@@ -190,6 +192,11 @@ struct State {
     last_interact: u64,
     fs_hidden: bool,
     art_bmp: Option<(usize, ID2D1Bitmap)>,
+    // Gradasi album crossfade .85s (grad-layer WebView).
+    grad_key: String,
+    grad_from: Option<(f32, f32, f32)>,
+    grad_to: Option<(f32, f32, f32)>,
+    grad_start: u64,
     full: full::Full,
     main_hwnd: isize,
 }
@@ -415,7 +422,38 @@ fn decode_art(bytes: &[u8]) -> Option<Arc<Art>> {
                 }
             }
         }
-        Some(Arc::new(Art { px }))
+        /* Warna album persis sampleAlbumColor WebView: grid
+           24x24 di area crop, rata-rata piksel jenuh
+           (max-min>40, max>50); kalau tidak ada, semua piksel. */
+        let color = {
+            let (mut r, mut g, mut b, mut n) = (0f32, 0f32, 0f32, 0f32);
+            let (mut r2, mut g2, mut b2, mut n2) = (0f32, 0f32, 0f32, 0f32);
+            for gy in 0..24 {
+                for gx in 0..24 {
+                    let sx = (ox + (gx as f32 + 0.5) / 24.0 * side) as usize;
+                    let sy = (oy + (gy as f32 + 0.5) / 24.0 * side) as usize;
+                    let i = (sy.min((h - 1) as usize) * w as usize
+                             + sx.min((w - 1) as usize)) * 4;
+                    let (bb, gg, rr, aa) =
+                        (src[i] as f32, src[i + 1] as f32, src[i + 2] as f32, src[i + 3] as f32);
+                    if aa < 8.0 { continue; }
+                    // BGRA premultiplied -> unpremultiply.
+                    let (rr, gg, bb) = (rr * 255.0 / aa, gg * 255.0 / aa, bb * 255.0 / aa);
+                    r2 += rr; g2 += gg; b2 += bb; n2 += 1.0;
+                    let mx = rr.max(gg).max(bb);
+                    let mn = rr.min(gg).min(bb);
+                    if mx - mn > 40.0 && mx > 50.0 {
+                        r += rr; g += gg; b += bb; n += 1.0;
+                    }
+                }
+            }
+            if n > 0.0 {
+                Some(((r / n).round() as u8, (g / n).round() as u8, (b / n).round() as u8))
+            } else if n2 > 0.0 {
+                Some(((r2 / n2).round() as u8, (g2 / n2).round() as u8, (b2 / n2).round() as u8))
+            } else { None }
+        };
+        Some(Arc::new(Art { px, color }))
     }
 }
 
@@ -1110,6 +1148,98 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 impl State {
+    /* Gradasi album persis applyAlbumGradient WebView (mockup
+       ACC Aru 2026-12-27): radial-gradient(112% 190% at 50%
+       134%, rgba(warna*.62,.19) 0%, .085 38%, .025 62%,
+       transparan 82%), dominan hitam, aksen tipis dari bawah.
+       Crossfade .85s antar lagu (dua grad-layer), expanded
+       tidak masuk key supaya hover tidak berkedip. */
+    fn grad_target(&self) -> Option<(f32, f32, f32)> {
+        if !self.media.available { return None; }
+        self.media.art.as_ref().and_then(|a| a.color)
+            .map(|(r, g, b)| (r as f32, g as f32, b as f32))
+    }
+    fn grad_update(&mut self, now: u64) {
+        let target = self.grad_target();
+        let key = match target {
+            Some((r, g, b)) => format!("{}|{}|{}|{r:.0},{g:.0},{b:.0}",
+                self.media.title, self.media.artist, self.media.album),
+            None => String::new(),
+        };
+        if key != self.grad_key {
+            // Layer lama = warna tampil sekarang (hasil blend).
+            self.grad_from = self.grad_blended(now);
+            self.grad_to = target;
+            self.grad_start = now;
+            self.grad_key = key;
+        }
+    }
+    fn grad_t(&self, now: u64) -> f32 {
+        let t = ((now.saturating_sub(self.grad_start)) as f32 / 850.0).clamp(0.0, 1.0);
+        // cubic-bezier(.4,0,.2,1) aproksimasi smoothstep.
+        t * t * (3.0 - 2.0 * t)
+    }
+    fn grad_blended(&self, now: u64) -> Option<(f32, f32, f32)> {
+        let t = self.grad_t(now);
+        match (self.grad_from, self.grad_to) {
+            (Some(f), Some(to)) => Some((
+                f.0 + (to.0 - f.0) * t,
+                f.1 + (to.1 - f.1) * t,
+                f.2 + (to.2 - f.2) * t)),
+            (Some(f), None) => if t >= 1.0 { None } else { Some(f) },
+            (None, to) => to,
+        }
+    }
+    fn draw_gradient_layer(&self, x: f32, top_y: f32, w: f32, h: f32,
+                           radius: f32, rgb: (f32, f32, f32), opacity: f32) {
+        if opacity <= 0.003 { return; }
+        let f = 0.62f32;
+        let (r, g, b) = (rgb.0 * f / 255.0, rgb.1 * f / 255.0, rgb.2 * f / 255.0);
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: color(r, g, b, 0.19 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.38, color: color(r, g, b, 0.085 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.62, color: color(r, g, b, 0.025 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.82, color: color(r, g, b, 0.0) },
+        ];
+        unsafe {
+            let rt = self.rt.cast::<ID2D1RenderTarget>().unwrap();
+            if let Ok(coll) = rt.CreateGradientStopCollection(
+                &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: Vector2 { X: x + w / 2.0, Y: h * 1.34 },
+                    gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                    radiusX: w * 1.12,
+                    radiusY: h * 1.90,
+                };
+                if let Ok(brush) = rt.CreateRadialGradientBrush(&props, None, &coll) {
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(x, top_y, w, h - top_y),
+                            radiusX: radius, radiusY: radius },
+                        &brush);
+                }
+            }
+        }
+    }
+    /* Teks lirik adaptif WebView: luminansi efektif bg blend
+       (warna x .62 x .19/.21) > .30 -> teks gelap #161616,
+       dim rgba(22,22,22,.55); selain itu putih / krem .42. */
+    fn album_bright(&self) -> bool {
+        let Some((r, g, b)) = self.grad_target() else { return false };
+        let lin = |v: f32| {
+            let v = (v * 0.62 * 0.19 / 0.21).min(255.0) / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) > 0.30
+    }
+    fn lyric_fg(&self, a: f32) -> D2D1_COLOR_F {
+        if self.album_bright() { color(0.086, 0.086, 0.086, a) }
+        else { color(1.0, 1.0, 1.0, a) }
+    }
+    fn lyric_dim(&self, a: f32) -> D2D1_COLOR_F {
+        if self.album_bright() { color(0.086, 0.086, 0.086, a * 0.55) }
+        else { color(0.914, 0.894, 0.847, a * 0.42) }
+    }
     fn brush(&self, c: D2D1_COLOR_F) -> ID2D1SolidColorBrush {
         unsafe { self.rt.cast::<ID2D1RenderTarget>().unwrap().CreateSolidColorBrush(&c, None).unwrap() }
     }
@@ -2098,7 +2228,7 @@ impl State {
         };
         if let Some(text) = status {
             self.text(text, lx, (top + bottom) / 2.0 - 11.0, lw, 16.0, true,
-                      color(0.914, 0.894, 0.847, a * 0.42),
+                      self.lyric_dim(a),
                       DWRITE_TEXT_ALIGNMENT_CENTER);
             return;
         }
@@ -2151,11 +2281,7 @@ impl State {
             } else if hover {
                 self.rrect(lx, y, lw, rh, 10.0, color(1.0, 1.0, 1.0, a * 0.07));
             }
-            let c = if is_active {
-                color(1.0, 1.0, 1.0, a)
-            } else {
-                color(0.914, 0.894, 0.847, a * 0.42) // rgba(233,228,216,.42)
-            };
+            let c = if is_active { self.lyric_fg(a) } else { self.lyric_dim(a) };
             self.text_wrap(self.lyric_lines[i].1.trim(), lx + 11.0, y + 7.0,
                            lw - 22.0, 16.5, true, c);
         }
@@ -2457,6 +2583,18 @@ impl State {
                 &D2D1_ROUNDED_RECT { rect: rect(x, top_y, w, h - top_y), radiusX: radius, radiusY: radius },
                 &self.brush(bg),
             );
+            // Gradasi album di atas bg, di bawah semua konten.
+            {
+                let now_g = windows::Win32::System::SystemInformation::GetTickCount64();
+                self.grad_update(now_g);
+                let t = self.grad_t(now_g);
+                if let Some(f) = self.grad_from {
+                    self.draw_gradient_layer(x, top_y, w, h, radius, f, 1.0 - t);
+                }
+                if let Some(to) = self.grad_to {
+                    self.draw_gradient_layer(x, top_y, w, h, radius, to, t);
+                }
+            }
             if floating || self.full.on("glass") {
                 self.rt.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT { rect: rect(x, top_y, w, h - top_y), radiusX: radius, radiusY: radius },
@@ -2675,13 +2813,13 @@ impl State {
                         self.text(&self.lyric_pill_prev.clone(), x + 64.0 * sc,
                                   h / 2.0 - 11.0 * sc - e * 8.0 * sc,
                                   (w - LYRIC_PILL_PAD * sc).max(0.0),
-                                  16.0 * sc, true, color(1.0, 1.0, 1.0, a * (1.0 - e)),
+                                  16.0 * sc, true, self.lyric_fg(a * (1.0 - e)),
                                   DWRITE_TEXT_ALIGNMENT_LEADING);
                     }
                     self.text(&shown, x + 64.0 * sc,
                               h / 2.0 - 11.0 * sc + (1.0 - e) * 8.0 * sc,
                               (w - LYRIC_PILL_PAD * sc).max(0.0), 16.0 * sc, true,
-                              color(1.0, 1.0, 1.0, a * e),
+                              self.lyric_fg(a * e),
                               DWRITE_TEXT_ALIGNMENT_LEADING);
                     if self.full.on("equalizer") {
                         self.eq(x + w - 51.0 * sc, h / 2.0, a, sc);
@@ -4410,6 +4548,10 @@ fn run() -> std::result::Result<(), String> {
                 last_interact: 0,
                 fs_hidden: false,
                 art_bmp: None,
+                grad_key: String::new(),
+                grad_from: None,
+                grad_to: None,
+                grad_start: 0,
                 full: full::Full::load(),
                 main_hwnd: hwnd.0 as isize,
             });

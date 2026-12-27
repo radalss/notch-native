@@ -262,3 +262,11 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   antre dibuang: toast device menang, tidak dobel.
 - Gradasi Music panel: mockup dulu, belum dibuild,
   menunggu ACC Aru.
+
+## v0.5.8 (2026-12-27, compile-verified, belum tes PC)
+- Gradasi warna album (ACC mockup Aru 2026-12-27) persis
+  WebView applyAlbumGradient: sample warna grid 24x24
+  piksel jenuh, radial 112% 190% at 50% 134%, warna
+  x0,62, alpha .19/.085/.025/0, crossfade .85 dtk antar
+  lagu, expanded tidak masuk key. Teks lirik adaptif:
+  luminansi efektif > .30 -> gelap #161616.
