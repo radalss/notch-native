@@ -206,3 +206,26 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   factors .55/1/.72/.88, decay .72). Peak gagal -> fallback
   gerak WebView + retry 5 dtk. Header eq kini hormati toggle
   equalizer juga (dulu selalu tampil saat play).
+
+## v0.5.3 (2026-12-27, compile-verified, belum tes PC)
+- Minimal notch toggle kini fungsi (dulu tidak dibaca):
+  pill idle h40 pad18 jam18 maskot .82 persis WebView;
+  Display mode Minimalistic cat 64x55 / almost hidden
+  132x38. Font Settings persis preview: label 15,
+  deskripsi 12.5, nilai cycle 13, menu 14, judul 24.
+- Audit 84 key Settings: 44 cuma tersimpan -> diterapkan
+  semua: datetime, batteryPct, sounds, fullscreen hide,
+  idleCat, layerMode, ring water/todo, today/notifications
+  page hide (dock/All/swipe), pageIcons, notchStyle
+  floating, glass, softBg, accent, cat fur/eyes/accessory/
+  size, openMode click, motionBlur (alpha+slide, bukan
+  blur asli), animSpeed/reducedMotion spring, showLyrics,
+  lyricOffset, lyricPill, albumArtPill, windowsToast,
+  bellBadge, notifPreview pill+history, aiKeepHistory,
+  todo reminder 08/18+snooze, weekStart, todoDefaultView,
+  todoShowDone, todoConfirmDelete, pomo durasi fase,
+  prayerBefore10 (dulu mismatch prayerEarly), prayerSound,
+  prayerPauseMedia, prayerCity invalidate, prayerLocation
+  GPS Geolocator fallback kota, shelfClick/startEmpty/
+  remember, hudBrightness dxva2, hudLanguage, hudWifi
+  Wlan, hudBluetooth gate, restore todos+settings.

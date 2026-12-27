@@ -89,6 +89,11 @@ pub struct Full {
     pub todo_week: bool, // Week/Month toggle
     pub todo_adding: bool, // baris input inline Add
     pub todo_edit: Option<usize>, // indeks global tugas diedit inline
+    pub todo_confirm: Option<usize>, // konfirmasi hapus inline
+    pub todo_remind_at: u64,
+    pub last_bright: i32,
+    pub last_lang: u32,
+    pub last_wifi: String,
     pub todo_sel: Option<usize>, // tugas terpilih (tombol Edit Task)
     // Settings: toggle bool + nilai string, default extras off
     pub set: HashMap<String, bool>,
@@ -169,7 +174,7 @@ impl Full {
             ocr_status: "On-device OCR with Windows. The image stays on this PC.".into(),
             todo_input: String::new(), todo_selected: 0, todo_cal_ym: (0, 0),
             todo_cal_min: false, todo_week: false, todo_adding: false,
-            todo_edit: None, todo_sel: None,
+            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, last_lang: 0, last_wifi: String::new(), todo_sel: None,
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
             settings_drag: None, settings_mouse: (-1.0, -1.0),
@@ -187,6 +192,10 @@ impl Full {
             ("lyricPill", true), ("albumArtPill", true),
             ("todoShowDone", true), ("aiKeepHistory", true),
             ("shelfRemember", true), ("notificationsPage", true),
+            // Gate baru untuk perilaku yang sudah jalan: default
+            // on supaya pilihan tersimpan tidak berubah diam-diam.
+            ("windowsToast", true), ("notifPreview", true),
+            ("fullscreen", true),
         ] {
             f.set.insert(k.into(), v);
         }
@@ -197,6 +206,15 @@ impl Full {
             ("countdownLabel", "Ramadan"), ("countdownDate", "2026-02-18"),
             ("displayMode", "standard"), ("appearance", "classic"),
             ("notchSize", "auto"), ("ringMode", "auto"),
+            ("layerMode", "clickthrough"), ("openMode", "hover"),
+            ("notchStyle", "classic"), ("animSpeed", "normal"),
+            ("accent", "pink"), ("catFur", "black"),
+            ("catEyes", "white"), ("catAccessory", "none"),
+            ("catSize", "100"), ("lyricOffset", "0.3"),
+            ("idleCatMode", "off"), ("minimalStyle", "cat"),
+            ("todoSnooze", "5"), ("weekStart", "monday"),
+            ("todoDefaultView", "month"),
+            ("prayerLocation", "indonesia"), ("shelfClick", "open"),
         ] {
             f.val.insert(k.into(), v.into());
         }
@@ -244,6 +262,10 @@ impl Full {
             }
         }
         f.todo_cal_min = f.on("todoCalMin");
+        f.todo_week = f.value("todoDefaultView") == "week";
+        if f.on("shelfStartEmpty") || !f.on("shelfRemember") {
+            f.shelf.clear();
+        }
         f.shelf.truncate(30);
         f
     }
@@ -254,8 +276,10 @@ impl Full {
             let _ = std::fs::create_dir_all(dir);
         }
         let mut out = String::new();
-        for p in &self.shelf {
-            out += &format!("shelf={}\n", esc_field(p));
+        if self.on("shelfRemember") {
+            for p in &self.shelf {
+                out += &format!("shelf={}\n", esc_field(p));
+            }
         }
         for (p, t) in self.clip.iter().take(60) {
             out += &format!("clip={}\n", esc_field(&format!("{}|{}", if *p { 1 } else { 0 }, t)));
@@ -438,6 +462,66 @@ pub fn now_tick() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
+/* Brightness monitor fisik (dxva2) untuk HUD. None bila
+   monitor tidak mendukung DDC/CI (banyak laptop panel). */
+pub fn brightness_pct() -> Option<i32> {
+    use windows::Win32::Devices::Display::*;
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 },
+                                   MONITOR_DEFAULTTOPRIMARY);
+        let mut count = 0u32;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(mon, &mut count).is_err()
+            || count == 0 { return None; }
+        let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
+        if GetPhysicalMonitorsFromHMONITOR(mon, &mut mons).is_err() {
+            return None;
+        }
+        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+        let ok = GetMonitorBrightness(mons[0].hPhysicalMonitor,
+                                      &mut min, &mut cur, &mut max);
+        let _ = DestroyPhysicalMonitors(&mons);
+        if ok.is_err() || max <= min { return None; }
+        Some(((cur - min) * 100 / (max - min)) as i32)
+    }
+}
+/* SSID Wi-Fi terhubung (Wlan API), "" bila tidak terhubung. */
+pub fn wifi_ssid() -> String {
+    use windows::Win32::NetworkManagement::WiFi::*;
+    unsafe {
+        let mut handle = HANDLE::default();
+        let mut ver = 0u32;
+        if WlanOpenHandle(2, None, &mut ver, &mut handle).is_err() {
+            return String::new();
+        }
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        let mut out = String::new();
+        if WlanEnumInterfaces(handle, None, &mut list).is_ok()
+            && !list.is_null() {
+            let n = (*list).dwNumberOfItems as usize;
+            for i in 0..n {
+                let info = &(*list).InterfaceInfo[i];
+                if info.isState != wlan_interface_state_connected { continue; }
+                let mut size = 0u32;
+                let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+                if WlanQueryInterface(handle, &info.InterfaceGuid,
+                        wlan_intf_opcode_current_connection, None,
+                        &mut size, &mut data, None).is_ok()
+                    && !data.is_null() {
+                    let conn = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+                    let ssid = &conn.wlanAssociationAttributes.dot11Ssid;
+                    let len = (ssid.uSSIDLength as usize).min(32);
+                    out = String::from_utf8_lossy(&ssid.ucSSID[..len])
+                        .into_owned();
+                    WlanFreeMemory(data);
+                    break;
+                }
+            }
+            WlanFreeMemory(list as *mut std::ffi::c_void);
+        }
+        let _ = WlanCloseHandle(handle, None);
+        out
+    }
+}
 pub fn beep() {
     unsafe {
         let _ = windows::Win32::System::Diagnostics::Debug::Beep(880, 180);
@@ -507,6 +591,13 @@ impl State {
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
         }
+    }
+    pub fn visible_pages(&self) -> Vec<usize> {
+        (0..16usize).filter(|&i| match i {
+            14 => self.full.on("todayPage"),
+            15 => self.full.on("notificationsPage"),
+            _ => true,
+        }).collect()
     }
     pub fn goto(&mut self, page: usize) {
         if page == 16 {
@@ -600,15 +691,16 @@ impl State {
         let view_x = dx + 98.0;
         let view_w = dock_w - 227.0;
         let slot = 62.0f32;
-        let total = 16.0 * slot;
+        let pages = self.visible_pages();
+        let total = pages.len() as f32 * slot;
         let max_scroll = (total - view_w).max(0.0);
         self.full.dock_scroll = self.full.dock_scroll.clamp(0.0, max_scroll);
         unsafe {
             self.rt.PushAxisAlignedClip(
                 &rect(view_x, dy, view_w, 58.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        for i in 0..16usize {
-            let cx = view_x + i as f32 * slot + slot / 2.0 - self.full.dock_scroll;
+        for (slot_i, &i) in pages.iter().enumerate() {
+            let cx = view_x + slot_i as f32 * slot + slot / 2.0 - self.full.dock_scroll;
             if cx < view_x - slot || cx > view_x + view_w + slot {
                 continue;
             }
@@ -632,8 +724,10 @@ impl State {
             let was_prev = transitioning && self.prev_page == Some(i);
             let iy = if hov || active || was_prev { dy + 15.0 }
                      else { dy + 20.0 };
-            self.dock_icon(i, cx, iy, c);
-            if hov || active || was_prev {
+            if self.full.on("pageIcons") {
+                self.dock_icon(i, cx, iy, c);
+            }
+            if !self.full.on("pageIcons") || hov || active || was_prev {
                 // Label terpusat persis di bawah ikon (cx).
                 // Clamp hanya selebar teks aslinya supaya tidak
                 // kepotong clip di tepi area scroll — clamp kotak
@@ -700,7 +794,10 @@ impl State {
         let tile_h = 76.0;
         let row = i / cols;
         let col = i % cols;
-        let row_items = if row == 2 { 5 } else { 6 };
+        let total_tiles = self.visible_pages().len() + 1;
+        let row_items = if row == total_tiles / 6 && total_tiles % 6 != 0 {
+            total_tiles % 6
+        } else { 6 };
         let row_w = row_items as f32 * tile_w + (row_items - 1) as f32 * gap;
         let start_x = x + (w - row_w) / 2.0;
         (start_x + col as f32 * (tile_w + gap),
@@ -711,8 +808,10 @@ impl State {
         self.circle(x + w - 37.0, 29.0, 15.0, color(1.0, 1.0, 1.0, a * 0.09), true);
         self.txt_c("×", x + w - 52.0, 18.0, 30.0, 18.0, false, (0.82, 0.82, 0.84), a);
         let (mx, my) = self.full.mouse;
-        for i in 0..17usize {
-            let (tx, ty, tile_w, tile_h) = self.all_tile_xy(x, w, i);
+        let mut tiles = self.visible_pages();
+        tiles.push(16);
+        for (pos, &i) in tiles.iter().enumerate() {
+            let (tx, ty, tile_w, tile_h) = self.all_tile_xy(x, w, pos);
             let active = i == self.page;
             let pc = PAGE_COLORS[i];
             let hov = mx >= tx && mx <= tx + tile_w && my >= ty && my <= ty + tile_h;
@@ -726,9 +825,11 @@ impl State {
                 self.rrect(tx, ty, tile_w, tile_h, 16.0,
                            color(1.0, 1.0, 1.0, a * if hov { 0.13 } else { 0.055 }));
             }
-            self.rrect(tx + tile_w / 2.0 - 15.0, ty + 14.0, 30.0, 30.0, 11.0,
-                       color(pc.0, pc.1, pc.2, a * 0.16));
-            self.dock_icon(i, tx + tile_w / 2.0, ty + 29.0, page_color(i, a));
+            if self.full.on("pageIcons") {
+                self.rrect(tx + tile_w / 2.0 - 15.0, ty + 14.0, 30.0, 30.0, 11.0,
+                           color(pc.0, pc.1, pc.2, a * 0.16));
+                self.dock_icon(i, tx + tile_w / 2.0, ty + 29.0, page_color(i, a));
+            }
             self.txt_c(PAGES[i], tx, ty + 49.0, tile_w, 11.0, true,
                        (0.91, 0.91, 0.93), a);
         }
@@ -742,8 +843,10 @@ impl State {
         if cy > self.h - 64.0 {
             return self.dock_click(cx, cy);
         }
-        for i in 0..17usize {
-            let (tx, ty, tile_w, tile_h) = self.all_tile_xy(x, self.w, i);
+        let mut tiles = self.visible_pages();
+        tiles.push(16);
+        for (pos, &i) in tiles.iter().enumerate() {
+            let (tx, ty, tile_w, tile_h) = self.all_tile_xy(x, self.w, pos);
             if cx >= tx && cx <= tx + tile_w && cy >= ty && cy <= ty + tile_h {
                 self.full.all_open = false;
                 self.goto(i);
@@ -1259,11 +1362,14 @@ impl State {
             self.todo_geom(x + slide, w);
         let sel = self.full.todo_selected;
         let today = today_days();
-        let day: Vec<usize> = self.todos.iter().enumerate()
+        let all_day: Vec<usize> = self.todos.iter().enumerate()
             .filter(|(_, t)| t.2 == sel).map(|(i, _)| i).collect();
-        let done = day.iter().filter(|&&i| self.todos[i].0).count();
+        let done = all_day.iter().filter(|&&i| self.todos[i].0).count();
+        let day: Vec<usize> = all_day.iter().cloned()
+            .filter(|&i| self.full.on("todoShowDone") || !self.todos[i].0)
+            .collect();
         // Kiri: count 44px done/total tanggal terpilih.
-        self.txt(&format!("{}/{}", done, day.len()), lx, top, lw - 44.0,
+        self.txt(&format!("{}/{}", done, all_day.len()), lx, top, lw - 44.0,
                  44.0, true, (1.0, 1.0, 1.0), a);
         // Tombol kalender lingkaran 34 + titik biru.
         let bc = (lx + lw - 17.0, top + 22.0);
@@ -1432,16 +1538,21 @@ impl State {
                            28.0, 19.0, false, (0.78, 0.78, 0.80), a);
             }
             let cell = cal_w / 7.0;
-            for (i, d) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                .iter().enumerate() {
+            let labels: [&str; 7] = if self.full.value("weekStart") == "sunday" {
+                ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+            } else {
+                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            };
+            for (i, d) in labels.iter().enumerate() {
                 self.txt_c(d, cal_x + i as f32 * cell, top + 28.0, cell,
                            11.0, false, GREY, a);
             }
             let first = days_from_civil(cy_y, cy_m, 1);
+            let wk_off = if self.full.value("weekStart") == "sunday" { 4 } else { 3 };
             let grid_start = if self.full.todo_week {
-                sel - (sel + 3).rem_euclid(7)
+                sel - (sel + wk_off).rem_euclid(7)
             } else {
-                first - (first + 3).rem_euclid(7)
+                first - (first + wk_off).rem_euclid(7)
             };
             let rows = if self.full.todo_week { 1 } else { 6 };
             let row_h = if self.full.todo_week { 34.0 } else { 25.0 };
@@ -2488,12 +2599,15 @@ impl State {
             let dir: i32 = if self.full.swipe_acc > 0.0 { 1 } else { -1 };
             self.full.swipe_acc = 0.0;
             self.full.swipe_until = now + 450;
-            let next = (self.page as i32 + dir).clamp(0, 15) as usize;
+            let pages = self.visible_pages();
+            let cur = pages.iter().position(|&p| p == self.page).unwrap_or(0);
+            let next_i = (cur as i32 + dir).clamp(0, pages.len() as i32 - 1) as usize;
+            let next = pages[next_i];
             if next != self.page {
                 self.goto(next);
                 // Dock mengikuti halaman aktif supaya labelnya kelihatan.
                 let view_w = dock_w - 227.0;
-                let slot_x = next as f32 * 62.0;
+                let slot_x = next_i as f32 * 62.0;
                 if slot_x < self.full.dock_scroll {
                     self.full.dock_scroll = slot_x;
                 } else if slot_x + 62.0 > self.full.dock_scroll + view_w {
@@ -2536,8 +2650,9 @@ impl State {
             let view_w = dock_w - 227.0;
             if cx >= view_x && cx <= view_x + view_w && cy >= dy && cy <= dy + 58.0 {
                 let idx = ((cx - view_x + self.full.dock_scroll) / 62.0) as usize;
-                if idx < 16 {
-                    self.goto(idx);
+                let pages = self.visible_pages();
+                if idx < pages.len() {
+                    self.goto(pages[idx]);
                 }
             }
         }
@@ -2645,6 +2760,10 @@ impl State {
                         let path = self.full.shelf[i].clone();
                         clip_set(&path);
                         self.toast("Path copied", &truncate(&path, 48));
+                    } else if self.full.value("shelfClick") == "copy" {
+                        let path = self.full.shelf[i].clone();
+                        clip_set(&path);
+                        self.toast("Path copied", &truncate(&path, 48));
                     } else {
                         open_path(&self.full.shelf[i].clone());
                     }
@@ -2735,11 +2854,12 @@ impl State {
                         let row = ((cy - top - 52.0) / row_h) as i64;
                         let (cy_y, cy_m) = self.full.todo_cal_ym;
                         let first = days_from_civil(cy_y, cy_m, 1);
+                        let wk_off = if self.full.value("weekStart") == "sunday" { 4 } else { 3 };
                         let grid_start = if self.full.todo_week {
                             let sel = self.full.todo_selected;
-                            sel - (sel + 3).rem_euclid(7)
+                            sel - (sel + wk_off).rem_euclid(7)
                         } else {
-                            first - (first + 3).rem_euclid(7)
+                            first - (first + wk_off).rem_euclid(7)
                         };
                         let date = grid_start + row * 7 + col;
                         self.full.todo_selected = date;
@@ -2754,7 +2874,9 @@ impl State {
                 if cx >= mx0 && cx <= mx0 + mw && cy >= top && cy <= bottom {
                     let sel = self.full.todo_selected;
                     let day: Vec<usize> = self.todos.iter().enumerate()
-                        .filter(|(_, t)| t.2 == sel).map(|(i, _)| i).collect();
+                        .filter(|(_, t)| t.2 == sel
+                            && (self.full.on("todoShowDone") || !t.0))
+                        .map(|(i, _)| i).collect();
                     let font = if self.full.todo_cal_min { 16.5 } else { 14.5 };
                     let mut ry = top + 10.0 - self.full.page_scroll;
                     if self.full.todo_adding {
@@ -2779,9 +2901,17 @@ impl State {
                             let rx = mx0 + 12.0;
                             let rw = mw - 24.0;
                             if cx >= rx + rw - 40.0 {
-                                self.todos.remove(i);
-                                self.full.todo_sel = None;
-                                save_state(self.water_ml, &self.todos);
+                                if self.full.on("todoConfirmDelete")
+                                    && self.full.todo_confirm != Some(i) {
+                                    self.full.todo_confirm = Some(i);
+                                    self.toast("Delete task?",
+                                        "Click × again to confirm.");
+                                } else {
+                                    self.todos.remove(i);
+                                    self.full.todo_sel = None;
+                                    self.full.todo_confirm = None;
+                                    save_state(self.water_ml, &self.todos);
+                                }
                             } else if cx <= rx + 44.0 {
                                 self.todos[i].0 = !self.todos[i].0;
                                 self.full.todo_sel = Some(i);
@@ -3559,6 +3689,7 @@ impl State {
             self.full.prayer_at = now;
             let tx = self.full.prayer_tx.clone();
             let (y, m, d, _, _) = today_ymd();
+            let gps = self.full.value("prayerLocation") == "gps";
             let (lat, lon) = match self.full.value("prayerCity").as_str() {
                 "Bandar Lampung" => (-5.45, 105.27),
                 "Jakarta" => (-6.21, 106.85),
@@ -3568,6 +3699,19 @@ impl State {
                 _ => (-5.36, 104.97),
             };
             std::thread::spawn(move || {
+                let (lat, lon) = if gps {
+                    // Windows Geolocator; gagal/izin ditolak ->
+                    // fallback koordinat kota terpilih.
+                    let pos = (|| -> Option<(f64, f64)> {
+                        use windows::Devices::Geolocation::Geolocator;
+                        let loc = Geolocator::new().ok()?;
+                        let p = loc.GetGeopositionAsync().ok()?.get().ok()?;
+                        let c = p.Coordinate().ok()?;
+                        let pt = c.Point().ok()?.Position().ok()?;
+                        Some((pt.Latitude, pt.Longitude))
+                    })();
+                    pos.unwrap_or((lat, lon))
+                } else { (lat, lon) };
                 let path = format!(
                     "/v1/timings/{d:02}-{m:02}-{y}?latitude={lat}&longitude={lon}&method=20");
                 let json = https_get("api.aladhan.com", &path);
@@ -3614,8 +3758,9 @@ impl State {
             return;
         }
         self.full.ai_busy = true;
+        let keep = if self.full.on("aiKeepHistory") { 12 } else { 1 };
         let history: Vec<(bool, String)> = self.full.ai_msgs.iter()
-            .rev().take(12).rev().cloned().collect();
+            .rev().take(keep).rev().cloned().collect();
         let tx = self.full.ai_tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(ai_request(provider, &model, &key, &history));
@@ -3777,7 +3922,7 @@ impl State {
             if self.full.timer_left <= 0.0 {
                 self.full.timer_left = 0.0;
                 self.full.timer_running = false;
-                beep();
+                if self.full.on("sounds") { beep(); }
                 let mins = (self.full.timer_total / 60.0) as u32;
                 self.toast("Timer done",
                            &format!("{}:{:02} countdown finished.",
@@ -3931,6 +4076,70 @@ impl State {
                 self.full.needs_draw = true;
             }
         }
+        // HUD brightness / input language / Wi-Fi (default off)
+        if self.full.on("hudBrightness") {
+            if let Some(b) = brightness_pct() {
+                if self.full.last_bright >= 0 && b != self.full.last_bright {
+                    self.full.hud = Some((format!("Brightness {b}%"),
+                                          b as f32 / 100.0, now + 1600));
+                    self.expanded = true;
+                    self.full.needs_draw = true;
+                }
+                self.full.last_bright = b;
+            }
+        }
+        if self.full.on("hudLanguage") {
+            unsafe {
+                let fg = GetForegroundWindow();
+                let tid = GetWindowThreadProcessId(fg, None);
+                let lang = GetKeyboardLayout(tid).0 as usize as u32 & 0xFFFF;
+                if self.full.last_lang != 0 && lang != self.full.last_lang {
+                    self.full.hud = Some((
+                        format!("Input language {lang:04X}"),
+                        1.0, now + 1600));
+                    self.expanded = true;
+                    self.full.needs_draw = true;
+                }
+                self.full.last_lang = lang;
+            }
+        }
+        if self.full.on("hudWifi") && now % 5000 < 50 {
+            let ssid = wifi_ssid();
+            if !self.full.last_wifi.is_empty() && ssid != self.full.last_wifi {
+                self.full.hud = Some((
+                    if ssid.is_empty() { "Wi-Fi disconnected".into() }
+                    else { format!("Wi-Fi {ssid}") },
+                    if ssid.is_empty() { 0.0 } else { 1.0 }, now + 1600));
+                self.expanded = true;
+                self.full.needs_draw = true;
+            }
+            if !ssid.is_empty() || self.full.last_wifi.is_empty() {
+                self.full.last_wifi = ssid;
+            }
+        }
+        // Reminder Todo: tugas hari ini belum selesai, 08.00
+        // (start) / 18.00 (end), diulang tiap Snooze menit.
+        if self.full.on("todoReminderStart")
+            || self.full.on("todoReminderEnd") {
+            let (_, _, _, hh, mm) = today_ymd();
+            let due = (self.full.on("todoReminderStart") && hh == 8)
+                || (self.full.on("todoReminderEnd") && hh == 18);
+            let snooze_ms: u64 = self.full.value("todoSnooze")
+                .parse::<u64>().unwrap_or(5) * 60_000;
+            if due && mm < 59
+                && now.saturating_sub(self.full.todo_remind_at) >= snooze_ms {
+                let today = today_days();
+                let left = self.todos.iter()
+                    .filter(|t| t.2 == today && !t.0).count();
+                if left > 0 {
+                    self.full.todo_remind_at = now;
+                    self.toast("To-do reminder",
+                               &format!("{left} task(s) left today."));
+                    if self.full.on("sounds") { beep(); }
+                    self.expanded = true;
+                }
+            }
+        }
         // Backup harian (default on): JSON kecil ke Documents
         if self.full.on("dailyBackup") {
             let (y, m, d, _, _) = today_ymd();
@@ -3944,8 +4153,8 @@ impl State {
         // Pomodoro fase berganti -> toast bila toggle on
         if self.pomo_focus != self.full.prev_pomo_focus {
             self.full.prev_pomo_focus = self.pomo_focus;
-            if self.full.on("pomoNotify") || self.full.on("catReminders") {
-                beep();
+            if self.full.on("pomoNotify") {
+                if self.full.on("sounds") { beep(); }
                 self.toast(if self.pomo_focus { "Break done" } else { "Focus done" },
                            if self.pomo_focus { "Back to focus." }
                            else { "Take a break." });
@@ -3964,14 +4173,20 @@ impl State {
                     self.expanded = true;
                 }
             }
-            if self.full.on("prayerReminder") || self.full.on("prayerEarly") {
+            if self.full.on("prayerReminder") || self.full.on("prayerBefore10") {
                 let now_min = hh as i32 * 60 + mm as i32;
                 for (name, time) in self.full.prayer.clone() {
                     if let Some(t) = parse_hhmm(&time) {
                         if (self.full.on("prayerReminder") && t == now_min)
-                            || (self.full.on("prayerEarly") && t - 10 == now_min) {
+                            || (self.full.on("prayerBefore10") && t - 10 == now_min) {
                             self.toast(&format!("{name} {time}"),
                                        "Prayer time in Pringsewu.");
+                            if self.full.on("prayerSound")
+                                && self.full.on("sounds") { beep(); }
+                            if self.full.on("prayerPauseMedia")
+                                && t == now_min {
+                                media_control("pause");
+                            }
                             self.expanded = true;
                         }
                     }
@@ -4026,7 +4241,19 @@ impl State {
             if i > 0 { out += ", "; }
             out += &format!("\"{}\"", json_escape(n));
         }
-        out += &format!("],\n\"notifications\": {}\n}}\n", self.history.len());
+        out += "],\n\"settings\": {";
+        let mut first = true;
+        for (k, v) in &self.full.set {
+            if !first { out += ", "; }
+            first = false;
+            out += &format!("\"set_{k}\": {}", if *v { 1 } else { 0 });
+        }
+        for (k, v) in &self.full.val {
+            if !first { out += ", "; }
+            first = false;
+            out += &format!("\"val_{k}\": \"{}\"", json_escape(v));
+        }
+        out += &format!("}},\n\"notifications\": {}\n}}\n", self.history.len());
         let _ = std::fs::write(path, out);
         // Simpan 7 terakhir
         if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -4445,14 +4672,14 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
         0 => vec![
             Row::Toggle("Start with Windows", "Open Notch Island when you sign in.", "autostart"),
             Row::Cycle("Notch size", "notchSize", &["auto", "100", "115", "130", "150"]),
-            Row::Toggle("Minimal notch", "Cat only, or almost hidden at the top edge.", "minimal"),
+            Row::Toggle("Minimal notch", "A smaller pill when nothing is playing.", "minimal"),
             Row::Toggle("Mascot", "Show the cat in the idle pill.", "mascot"),
             Row::Toggle("Date & time", "Show the full date and clock in the header.", "datetime"),
             Row::Toggle("Reminder sounds", "Play a sound with reminders.", "sounds"),
             Row::Toggle("Hide in full screen", "Hide the notch while a full-screen app or game runs.", "fullscreen"),
         ],
         1 => vec![
-            Row::Toggle("Minimal notch", "Cat only, or almost hidden at the top edge.", "minimal"),
+            Row::Toggle("Minimal notch", "A smaller pill when nothing is playing.", "minimal"),
             Row::Toggle("Mascot", "Show the cat in the idle pill.", "mascot"),
             Row::Toggle("Date & time", "Show the full date and clock in the header.", "datetime"),
             Row::Toggle("Battery percentage", "Show the battery percent next to the ring.", "batteryPct"),
@@ -4581,7 +4808,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.1. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.3. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -4739,9 +4966,9 @@ impl State {
                         // tidak kepotong di scaling 125% (v0.4.2).
                         self.rrect(263.0, ry, 500.0, 62.0, 16.0,
                                    color(1.0, 1.0, 1.0, 0.05));
-                        self.txt(label, 283.0, ry + 10.0, 380.0, 14.5, true,
+                        self.txt(label, 283.0, ry + 9.0, 380.0, 15.0, true,
                                  (1.0, 1.0, 1.0), a);
-                        self.txt(desc, 283.0, ry + 32.0, 400.0, 12.0, false, GREY, a);
+                        self.txt(desc, 283.0, ry + 33.0, 400.0, 12.5, false, GREY, a);
                         let on = self.full.on(key);
                         // Switch
                         self.rrect(743.0 - 52.0, ry + 16.0, 52.0, 30.0, 15.0,
@@ -4754,7 +4981,7 @@ impl State {
                     Row::Cycle(label, key, options) => {
                         self.rrect(263.0, ry, 500.0, 62.0, 16.0,
                                    color(1.0, 1.0, 1.0, 0.05));
-                        self.txt(label, 283.0, ry + 20.0, 300.0, 14.5, true,
+                        self.txt(label, 283.0, ry + 19.0, 300.0, 15.0, true,
                                  (1.0, 1.0, 1.0), a);
                         let val = self.full.value(key);
                         let shown = if val.is_empty() { options[0] } else { &val };
@@ -4862,6 +5089,13 @@ impl State {
                         let idx = options.iter().position(|o| *o == cur).unwrap_or(0);
                         let next = options[(idx + 1) % options.len()];
                         self.full.val.insert(key.to_string(), next.to_string());
+                        if key == "prayerCity" || key == "prayerLocation" {
+                            self.full.prayer.clear();
+                            self.full.prayer_at = 0;
+                        }
+                        if key == "todoDefaultView" {
+                            self.full.todo_week = next == "week";
+                        }
                         self.full.save();
                         return;
                     }
@@ -5240,9 +5474,46 @@ impl State {
                 self.full.note_idx = 0;
             }
         }
+        // Todos dari backup: {"done": bool, "task": "...", "date": "Y-M-D"}
+        if let Some(start) = text.find("\"todos\": [") {
+            let rest = &text[start..];
+            let mut todos = Vec::new();
+            for chunk in rest.split("{\"done\":").skip(1) {
+                let done = chunk.trim_start().starts_with("true");
+                let Some(task) = json_string(chunk, "task") else { continue };
+                let Some(date) = json_string(chunk, "date") else { continue };
+                let parts: Vec<i64> = date.split('-')
+                    .filter_map(|p| p.parse().ok()).collect();
+                if parts.len() == 3 {
+                    todos.push((done, task,
+                                days_from_civil(parts[0], parts[1], parts[2])));
+                }
+                if chunk.contains("\"notes\"") { break; }
+            }
+            if !todos.is_empty() { self.todos = todos; }
+        }
+        // Settings dari backup (api key tidak pernah masuk).
+        if let Some(start) = text.find("\"settings\": {") {
+            let rest = &text[start..];
+            for part in rest.split(',') {
+                let part = part.trim().trim_start_matches('{')
+                    .trim_end_matches('}');
+                if let Some((k, v)) = part.split_once(':') {
+                    let k = k.trim().trim_matches('"');
+                    let v = v.trim().trim_matches('"');
+                    if let Some(k2) = k.strip_prefix("set_") {
+                        self.full.set.insert(k2.into(), v == "1");
+                    } else if let Some(k2) = k.strip_prefix("val_") {
+                        self.full.val.insert(k2.into(), v.into());
+                    }
+                }
+                if part.contains("notifications") { break; }
+            }
+        }
         save_state(self.water_ml, &self.todos);
         self.full.save();
-        self.toast("Backup restored", "Water and notes restored. API key untouched.");
+        self.toast("Backup restored",
+                   "Water, notes, tasks and settings restored. API key untouched.");
     }
 }
 
