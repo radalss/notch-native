@@ -94,6 +94,7 @@ pub struct Full {
     pub last_bright: i32,
     pub last_bright_ddc: i32,
     pub last_bright_lcd: i32,
+    pub last_bright_wmi: i32,
     pub bright_poll_at: u64,
     pub vol_hud_suppress_until: u64, // device connect: HUD volume efek samping endpoint switch ditahan
     pub last_lang: u32,
@@ -179,7 +180,7 @@ impl Full {
             ocr_status: "On-device OCR with Windows. The image stays on this PC.".into(),
             todo_input: String::new(), todo_selected: 0, todo_cal_ym: (0, 0),
             todo_cal_min: false, todo_week: false, todo_adding: false,
-            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, last_bright_ddc: -1, last_bright_lcd: -1, bright_poll_at: 0, vol_hud_suppress_until: 0, last_lang: 0, last_wifi: String::new(), todo_sel: None,
+            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, last_bright_ddc: -1, last_bright_lcd: -1, last_bright_wmi: -1, bright_poll_at: 0, vol_hud_suppress_until: 0, last_lang: 0, last_wifi: String::new(), todo_sel: None,
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
             settings_drag: None, settings_mouse: (-1.0, -1.0),
@@ -475,6 +476,7 @@ pub fn now_tick() -> u64 {
    dibaca konstan dan HUD tidak pernah terpicu; yang benar
    IOCTL_VIDEO_GET_DISPLAY_BRIGHTNESS 0x0023049C. Cabang
    awal dxva2 juga dulu return None tanpa fallback LCD. */
+#[allow(dead_code)]
 pub fn brightness_pct() -> Option<i32> {
     brightness_ddc().or_else(brightness_lcd)
 }
@@ -539,6 +541,128 @@ pub fn brightness_lcd() -> Option<i32> {
         Some((v as i32).clamp(0, 100))
     }
 }
+
+/* Brightness panel internal via WMI WmiMonitorBrightness
+   (root\WMI, CurrentBrightness) — sumber yang sama dengan
+   slider brightness Windows. DDC (GetMonitorBrightness) di
+   panel internal bisa sukses tapi konstan, dan IOCTL
+   \\.\LCD di sebagian laptop modern gagal/konstan; dua
+   sumber itu sudah dibaca sejak v0.5.8 dan HUD tetap tidak
+   terpicu di PC Aru, jadi WMI jadi sumber ketiga.
+   Koneksi IWbemServices dibuka sekali per thread poll dan
+   dipakai ulang (buka-tutup tiap poll bikin WmiPrvSE churn). */
+pub struct BrightWmi {
+    svc: windows::Win32::System::Wmi::IWbemServices,
+}
+impl BrightWmi {
+    pub fn connect() -> Option<Self> {
+        use windows::core::BSTR;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoSetProxyBlanket,
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+            EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+        };
+        use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
+        use windows::Win32::System::Wmi::{CLSID_WbemLocator, IWbemLocator};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let loc: IWbemLocator =
+                CoCreateInstance(&CLSID_WbemLocator, None,
+                                 CLSCTX_INPROC_SERVER).ok()?;
+            let svc = loc.ConnectServer(
+                &BSTR::from("ROOT\\WMI"), &BSTR::new(), &BSTR::new(),
+                &BSTR::new(), 0, &BSTR::new(), None).ok()?;
+            let _ = CoSetProxyBlanket(
+                &svc, RPC_C_AUTHN_WINNT, 0, None,
+                RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+                None, EOAC_NONE);
+            Some(Self { svc })
+        }
+    }
+    pub fn read(&self) -> Option<i32> {
+        use windows::core::{BSTR, PCWSTR};
+        use windows::Win32::System::Variant::{VariantClear, VARIANT};
+        use windows::Win32::System::Wmi::{
+            WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
+        };
+        unsafe {
+            let en = self.svc.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from("SELECT CurrentBrightness FROM \
+                             WmiMonitorBrightness WHERE Active = TRUE"),
+                WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
+                None).ok()?;
+            let mut objs: [Option<windows::Win32::System::Wmi::IWbemClassObject>; 1] =
+                [None];
+            let mut returned = 0u32;
+            let hr = en.Next(2000, &mut objs, &mut returned);
+            if hr.is_err() || returned == 0 { return None; }
+            let obj = objs[0].take()?;
+            let name: Vec<u16> = "CurrentBrightness".encode_utf16()
+                .chain([0]).collect();
+            let mut val = VARIANT::default();
+            let got = obj.Get(PCWSTR(name.as_ptr()), 0, &mut val,
+                              std::ptr::null_mut(), std::ptr::null_mut());
+            let out = if got.is_ok() {
+                // CurrentBrightness VT_UI1 (BYTE 0..100)
+                let v = val.Anonymous.Anonymous.Anonymous.bVal;
+                Some((v as i32).clamp(0, 100))
+            } else { None };
+            let _ = VariantClear(&mut val);
+            out
+        }
+    }
+}
+/* Poll brightness di thread latar: GetMonitorBrightness
+   (DDC/CI) bisa memblokir ratusan ms di panel internal dan
+   query WMI juga tidak murah — dua-duanya tidak boleh di
+   thread UI. Hasil disimpan atomic; full_step tinggal baca.
+   Thread hanya membaca bila toggle hudBrightness on
+   (BRIGHT_WATCH), selain itu tidur. */
+pub static BRIGHT_WATCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub static BRIGHT_DDC: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+pub static BRIGHT_LCD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+pub static BRIGHT_WMI: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+pub static BRIGHT_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub fn ensure_bright_thread() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) { return; }
+    std::thread::spawn(|| {
+        let mut wmi: Option<BrightWmi> = None;
+        let mut wmi_retry_at = 0u64;
+        loop {
+            if !BRIGHT_WATCH.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                continue;
+            }
+            if wmi.is_none() && now_tick() >= wmi_retry_at {
+                wmi = BrightWmi::connect();
+                if wmi.is_none() { wmi_retry_at = now_tick() + 10_000; }
+            }
+            let w = wmi.as_ref().and_then(|x| x.read());
+            if w.is_none() && wmi.is_some() {
+                // Koneksi basi (WmiPrvSE restart dsb): sambung ulang.
+                wmi = None;
+                wmi_retry_at = now_tick() + 2_000;
+            }
+            BRIGHT_WMI.store(w.unwrap_or(-1), Ordering::Relaxed);
+            BRIGHT_LCD.store(brightness_lcd().unwrap_or(-1),
+                             Ordering::Relaxed);
+            BRIGHT_DDC.store(brightness_ddc().unwrap_or(-1),
+                             Ordering::Relaxed);
+            BRIGHT_SEQ.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+}
+
 /* SSID Wi-Fi terhubung (Wlan API), "" bila tidak terhubung. */
 pub fn wifi_ssid() -> String {
     use windows::Win32::NetworkManagement::WiFi::*;
@@ -4154,23 +4278,41 @@ impl State {
                     if caps { 1.0 } else { 0.0 });
             }
         }
-        // HUD brightness / input language / Wi-Fi (default off)
-        if self.full.on("hudBrightness")
-            && now.saturating_sub(self.full.bright_poll_at) >= 250 {
-            self.full.bright_poll_at = now;
-            let (ddc, lcd) = brightness_diag();
-            let changed = (ddc.is_some() && self.full.last_bright_ddc >= 0
-                           && ddc != Some(self.full.last_bright_ddc))
-                || (lcd.is_some() && self.full.last_bright_lcd >= 0
-                    && lcd != Some(self.full.last_bright_lcd));
-            if let Some(b) = lcd.or(ddc) {
-                if changed {
-                    self.queue_hud(format!("Brightness {b}%"), b as f32 / 100.0);
+        // HUD brightness (default off): nilai dibaca thread
+        // latar dari tiga sumber (WMI/LCD/DDC), full_step
+        // hanya membandingkan atomic. HUD terpicu bila sumber
+        // mana pun berubah; nilai tampil dari sumber yang
+        // berubah, prioritas WMI > LCD > DDC.
+        {
+            use std::sync::atomic::Ordering;
+            let watch = self.full.on("hudBrightness");
+            BRIGHT_WATCH.store(watch, Ordering::Relaxed);
+            if watch {
+                ensure_bright_thread();
+                if now.saturating_sub(self.full.bright_poll_at) >= 100 {
+                    self.full.bright_poll_at = now;
+                    let wmi = BRIGHT_WMI.load(Ordering::Relaxed);
+                    let lcd = BRIGHT_LCD.load(Ordering::Relaxed);
+                    let ddc = BRIGHT_DDC.load(Ordering::Relaxed);
+                    let ch_wmi = wmi >= 0 && self.full.last_bright_wmi >= 0
+                        && wmi != self.full.last_bright_wmi;
+                    let ch_lcd = lcd >= 0 && self.full.last_bright_lcd >= 0
+                        && lcd != self.full.last_bright_lcd;
+                    let ch_ddc = ddc >= 0 && self.full.last_bright_ddc >= 0
+                        && ddc != self.full.last_bright_ddc;
+                    let shown = if ch_wmi { Some(wmi) }
+                        else if ch_lcd { Some(lcd) }
+                        else if ch_ddc { Some(ddc) } else { None };
+                    if let Some(b) = shown {
+                        self.queue_hud(format!("Brightness {b}%"),
+                                       b as f32 / 100.0);
+                        self.full.last_bright = b;
+                    }
+                    if wmi >= 0 { self.full.last_bright_wmi = wmi; }
+                    if lcd >= 0 { self.full.last_bright_lcd = lcd; }
+                    if ddc >= 0 { self.full.last_bright_ddc = ddc; }
                 }
-                self.full.last_bright = b;
             }
-            if let Some(v) = ddc { self.full.last_bright_ddc = v; }
-            if let Some(v) = lcd { self.full.last_bright_lcd = v; }
         }
         if self.full.on("hudLanguage") {
             unsafe {
@@ -4901,7 +5043,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.8. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.9. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -5277,7 +5419,7 @@ impl State {
             self.charge_queue = None;
         }
         if on && key == "hudVolume" { self.full.last_vol = -1.0; }
-        if on && key == "hudBrightness" { self.full.last_bright = -1; self.full.last_bright_ddc = -1; self.full.last_bright_lcd = -1; self.full.bright_poll_at = 0; }
+        if on && key == "hudBrightness" { self.full.last_bright = -1; self.full.last_bright_ddc = -1; self.full.last_bright_lcd = -1; self.full.last_bright_wmi = -1; self.full.bright_poll_at = 0; }
         if on && key == "hudLanguage" { self.full.last_lang = 0; }
         if on && key == "hudWifi" { self.full.last_wifi.clear(); }
         if on && key == "hudCaps" {
@@ -5299,16 +5441,22 @@ impl State {
                 self.queue_hud(format!("Volume {}%", (v * 100.0) as i32), v);
             }
             "testBrightness" => {
-                // Bukti di PC: nilai terbaca DDC vs LCD +
-                // HUD pill dengan nilai tampil (LCD didahulukan).
+                // Bukti di PC: nilai terbaca tiga sumber +
+                // HUD pill dengan nilai tampil (WMI didahulukan).
+                // Baca langsung (bukan atomic thread) supaya tes
+                // jalan walau toggle off.
+                use std::sync::atomic::Ordering;
+                BRIGHT_WATCH.store(true, Ordering::Relaxed);
+                ensure_bright_thread();
                 let (ddc, lcd) = brightness_diag();
+                let wmi = BrightWmi::connect().and_then(|x| x.read());
                 let fmt = |v: Option<i32>| v.map(|x| format!("{x}%"))
                     .unwrap_or_else(|| "not readable".into());
                 self.toast("Brightness read",
-                    &format!("DDC {} · LCD {} · toggle {}",
-                        fmt(ddc), fmt(lcd),
+                    &format!("WMI {} \u{b7} LCD {} \u{b7} DDC {} \u{b7} toggle {}",
+                        fmt(wmi), fmt(lcd), fmt(ddc),
                         if self.full.on("hudBrightness") { "on" } else { "off" }));
-                if let Some(b) = lcd.or(ddc) {
+                if let Some(b) = wmi.or(lcd).or(ddc) {
                     self.queue_hud(format!("Brightness {b}%"), b as f32 / 100.0);
                 }
             }

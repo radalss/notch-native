@@ -277,3 +277,15 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   nilai tampil LCD didahulukan. Tombol Test brightness
   di Settings > HUD & popups menampilkan nilai terbaca
   DDC/LCD + toggle untuk bukti macet di mana.
+
+## v0.5.9 (2026-12-27, compile-verified, belum tes PC)
+- Brightness v0.5.8 masih sama belum bisa di PC Aru:
+  DDC+LCD dua-duanya tidak berubah/tidak terbaca di
+  laptopnya (toggle/poll/queue_hud sehat, volume+Caps
+  jalan). Sumber ketiga WMI WmiMonitorBrightness
+  (root\WMI CurrentBrightness, sumber slider Windows),
+  koneksi IWbemServices dipakai ulang. Poll tiga sumber
+  pindah ke thread latar (DDC bisa blokir UI), hasil
+  atomic, HUD bila sumber mana pun berubah, nilai
+  tampil prioritas WMI > LCD > DDC. Test brightness
+  menampilkan WMI/LCD/DDC + toggle.
