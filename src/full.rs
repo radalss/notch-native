@@ -4,7 +4,7 @@
 //! hanya di file itu, tidak pernah masuk backup/log.
 
 use super::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyState, SetFocus};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -470,17 +470,17 @@ pub fn brightness_pct() -> Option<i32> {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 },
                                    MONITOR_DEFAULTTOPRIMARY);
         let mut count = 0u32;
-        if GetNumberOfPhysicalMonitorsFromHMONITOR(mon, &mut count).is_err()
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(mon, &mut count) == 0
             || count == 0 { return None; }
         let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
-        if GetPhysicalMonitorsFromHMONITOR(mon, &mut mons).is_err() {
+        if GetPhysicalMonitorsFromHMONITOR(mon, &mut mons) == 0 {
             return None;
         }
         let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
         let ok = GetMonitorBrightness(mons[0].hPhysicalMonitor,
                                       &mut min, &mut cur, &mut max);
         let _ = DestroyPhysicalMonitors(&mons);
-        if ok.is_err() || max <= min { return None; }
+        if ok == 0 || max <= min { return None; }
         Some(((cur - min) * 100 / (max - min)) as i32)
     }
 }
@@ -490,12 +490,12 @@ pub fn wifi_ssid() -> String {
     unsafe {
         let mut handle = HANDLE::default();
         let mut ver = 0u32;
-        if WlanOpenHandle(2, None, &mut ver, &mut handle).is_err() {
+        if WlanOpenHandle(2, None, &mut ver, &mut handle) != 0 {
             return String::new();
         }
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         let mut out = String::new();
-        if WlanEnumInterfaces(handle, None, &mut list).is_ok()
+        if WlanEnumInterfaces(handle, None, &mut list) == 0
             && !list.is_null() {
             let n = (*list).dwNumberOfItems as usize;
             for i in 0..n {
@@ -505,7 +505,7 @@ pub fn wifi_ssid() -> String {
                 let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
                 if WlanQueryInterface(handle, &info.InterfaceGuid,
                         wlan_intf_opcode_current_connection, None,
-                        &mut size, &mut data, None).is_ok()
+                        &mut size, &mut data, None) == 0
                     && !data.is_null() {
                     let conn = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
                     let ssid = &conn.wlanAssociationAttributes.dot11Ssid;
@@ -5089,11 +5089,11 @@ impl State {
                         let idx = options.iter().position(|o| *o == cur).unwrap_or(0);
                         let next = options[(idx + 1) % options.len()];
                         self.full.val.insert(key.to_string(), next.to_string());
-                        if key == "prayerCity" || key == "prayerLocation" {
+                        if *key == "prayerCity" || *key == "prayerLocation" {
                             self.full.prayer.clear();
                             self.full.prayer_at = 0;
                         }
-                        if key == "todoDefaultView" {
+                        if *key == "todoDefaultView" {
                             self.full.todo_week = next == "week";
                         }
                         self.full.save();
