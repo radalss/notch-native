@@ -142,6 +142,15 @@ fn data_path() -> std::path::PathBuf {
     std::path::Path::new(&base).join("NotchNative").join("data.txt")
 }
 
+// Folder backup: custom pilihan user, default Documents\Notch Island Backups.
+pub fn backup_dir_path(custom: &str) -> std::path::PathBuf {
+    if !custom.trim().is_empty() {
+        return std::path::PathBuf::from(custom.trim());
+    }
+    let docs = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&docs).join("Documents").join("Notch Island Backups")
+}
+
 impl Full {
     pub fn load() -> Full {
         let (cal_tx, cal_rx) = channel();
@@ -222,6 +231,7 @@ impl Full {
             ("todoSnooze", "5"), ("weekStart", "monday"),
             ("todoDefaultView", "month"),
             ("prayerLocation", "indonesia"), ("shelfClick", "open"),
+            ("backupDir", ""),
         ] {
             f.val.insert(k.into(), v.into());
         }
@@ -4447,9 +4457,7 @@ impl State {
     }
 
     pub fn write_backup(&self) {
-        let docs = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
-        let dir = std::path::Path::new(&docs)
-            .join("Documents").join("Notch Island Backups");
+        let dir = backup_dir_path(&self.full.value("backupDir"));
         let _ = std::fs::create_dir_all(&dir);
         let (y, m, d, _, _) = today_ymd();
         let path = dir.join(format!("notch-native-{y}-{m:02}-{d:02}.json"));
@@ -4894,6 +4902,7 @@ pub enum Row {
         &'static [(&'static str, &'static str)]),
     Action(&'static str, &'static str),
     Info(&'static str),
+    InfoDyn(String),
 }
 
 
@@ -4945,7 +4954,7 @@ pub fn swatch_color(key: &str, val: &str) -> Option<(f32,f32,f32)> {
     }
 }
 
-pub fn settings_rows(menu: usize) -> Vec<Row> {
+pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
     // Baris per menu sama preview notch-preview__5.html
     // (label + key settings WebView), Tools menu ekstra native.
     match menu {
@@ -5086,7 +5095,10 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Test device animation", "testDevice"),
         ],
         14 => vec![
-            Row::Toggle("Daily backup", "Back up once a day to Documents\\Notch Island Backups (keep 7).", "dailyBackup"),
+            Row::Toggle("Daily backup", "Back up once a day to the backup folder below (keep 7).", "dailyBackup"),
+            Row::InfoDyn(format!("Backup folder: {backup_dir}")),
+            Row::Action("Choose backup folder…", "chooseBackupDir"),
+            Row::Action("Use default folder", "defaultBackupDir"),
             Row::Action("Back up now", "backupNow"),
             Row::Action("Restore latest backup", "restoreBackup"),
             Row::Info("Backups never contain your API key."),
@@ -5104,7 +5116,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.13. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.14. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -5263,7 +5275,7 @@ impl State {
                      (1.0, 1.0, 1.0), a);
             self.txt(SETTINGS_MENUS[menu].3, 263.0, 84.0, 500.0, 13.0,
                      false, GREY, a);
-            let rows = settings_rows(menu);
+            let rows = settings_rows(menu, &backup_dir_path(&self.full.value("backupDir")).to_string_lossy());
             // Scroll tidak boleh offside: clamp ke tinggi konten
             // menu ini (menu pendek tidak bisa scroll sampai
             // kosong), dan baris di-clip ke area konten supaya
@@ -5274,6 +5286,7 @@ impl State {
                 Row::Toggle(..) | Row::Seg(..) => 72.0,
                 Row::Action(..) => 52.0,
                 Row::Info(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
+                Row::InfoDyn(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
             }).sum();
             let max_scroll = (118.0 + content_h - 712.0).max(0.0);
             self.full.settings_scroll =
@@ -5381,6 +5394,14 @@ impl State {
                                  (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
                         ry += 52.0;
                     }
+                    Row::InfoDyn(text) => {
+                        let h = self.wrap_height(text, 460.0, 13.0, false) + 28.0;
+                        self.rrect(263.0, ry, 500.0, h, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.text_wrap(text, 283.0, ry + 14.0, 460.0, 13.0, false,
+                                       color(0.85, 0.85, 0.87, a));
+                        ry += h + 10.0;
+                    }
                     Row::Info(text) => {
                         let h = self.wrap_height(text, 460.0, 13.0, false) + 28.0;
                         self.rrect(263.0, ry, 500.0, h, 16.0,
@@ -5456,7 +5477,7 @@ impl State {
         if cx < 263.0 || cx > 763.0 || cy < 108.0 || cy > 712.0 {
             return;
         }
-        let rows = settings_rows(self.full.settings_menu);
+        let rows = settings_rows(self.full.settings_menu, &backup_dir_path(&self.full.value("backupDir")).to_string_lossy());
         let mut ry = 118.0 - self.full.settings_scroll;
         for row in &rows {
             match row {
@@ -5517,6 +5538,9 @@ impl State {
                     ry += 52.0;
                 }
                 Row::Info(text) => {
+                    ry += self.wrap_height(text, 460.0, 13.0, false) + 38.0;
+                }
+                Row::InfoDyn(text) => {
                     ry += self.wrap_height(text, 460.0, 13.0, false) + 38.0;
                 }
             }
@@ -5605,10 +5629,24 @@ impl State {
                 self.full.clip.clear();
                 self.full.save();
             }
+            "chooseBackupDir" => {
+                if let Some(dir) = pick_folder() {
+                    self.full.val.insert("backupDir".into(), dir.clone());
+                    self.full.save();
+                    self.toast("Backup folder set", &dir);
+                }
+            }
+            "defaultBackupDir" => {
+                self.full.val.insert("backupDir".into(), String::new());
+                self.full.save();
+                self.toast("Backup folder reset",
+                           "Documents\\Notch Island Backups.");
+            }
             "backupNow" => {
                 self.write_backup();
+                let dir = backup_dir_path(&self.full.value("backupDir"));
                 self.toast("Backup done",
-                           "Saved to Documents\\Notch Island Backups.");
+                           &format!("Saved to {}.", dir.to_string_lossy()));
             }
             "restoreBackup" => self.restore_backup(),
             "exit" => unsafe {
@@ -5862,9 +5900,7 @@ impl State {
     }
 
     pub fn restore_backup(&mut self) {
-        let docs = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
-        let dir = std::path::Path::new(&docs)
-            .join("Documents").join("Notch Island Backups");
+        let dir = backup_dir_path(&self.full.value("backupDir"));
         let mut files: Vec<_> = std::fs::read_dir(&dir)
             .map(|e| e.flatten().map(|x| x.path())
                 .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
@@ -5975,6 +6011,35 @@ pub fn pick_file(filter: &str) -> Option<String> {
         } else {
             None
         }
+    }
+}
+
+/* Dialog pilih folder native (folder backup custom). */
+pub fn pick_folder() -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE,
+        BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    };
+    unsafe {
+        let title: Vec<u16> = "Choose backup folder".encode_utf16().chain([0]).collect();
+        let mut bi = BROWSEINFOW {
+            lpszTitle: PCWSTR(title.as_ptr()),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&mut bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
+        CoTaskMemFree(Some(pidl as *const std::ffi::c_void));
+        if !ok {
+            return None;
+        }
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        if len == 0 { None } else { Some(String::from_utf16_lossy(&buf[..len])) }
     }
 }
 
