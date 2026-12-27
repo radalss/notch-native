@@ -841,31 +841,38 @@ fn merge_devices(mut out: Vec<DeviceInfo>, bt: Vec<DeviceInfo>) -> Vec<DeviceInf
     out
 }
 
-/* Poll device 4 detik di thread sendiri (FindAll BT bisa lambat),
+/* Poll device 1 detik (BT 4 detik) di thread sendiri (FindAll BT bisa lambat),
    hanya jalan bila toggle deviceToast on (AtomicBool dari tick). */
 fn spawn_device_poll(on: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Receiver<Vec<DeviceInfo>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut last_bt: Vec<DeviceInfo> = Vec::new();
+        let mut poll_n: u64 = 0;
         loop {
             if on.load(std::sync::atomic::Ordering::Relaxed) {
+                poll_n += 1;
                 // BT di thread sendiri, timeout 2,5 dtk: bila
                 // enumerasi BT macet, pakai daftar BT terakhir
                 // dan audio/USB tetap terkirim tiap 4 dtk.
-                let (btx, brx) = channel();
-                std::thread::spawn(move || unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    let _ = btx.send(list_bluetooth());
-                });
-                if let Ok(bt) = brx.recv_timeout(
-                    std::time::Duration::from_millis(2500)) {
-                    last_bt = bt;
+                // BT enumerasi berat: refresh tiap 4 poll
+                // (4 dtk, sama WebView), audio/USB tiap 1 dtk
+                // supaya toast headset tidak telat 8 dtk.
+                if poll_n % 4 == 1 {
+                    let (btx, brx) = channel();
+                    std::thread::spawn(move || unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let _ = btx.send(list_bluetooth());
+                    });
+                    if let Ok(bt) = brx.recv_timeout(
+                        std::time::Duration::from_millis(2500)) {
+                        last_bt = bt;
+                    }
                 }
                 let list = merge_devices(list_audio_usb(), last_bt.clone());
                 if tx.send(list).is_err() { return; }
             }
-            std::thread::sleep(std::time::Duration::from_secs(4));
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
     });
     rx
@@ -3251,6 +3258,18 @@ impl State {
             for d in &known {
                 if !list.iter().any(|k| k.id == d.id) { diffs.push((d.clone(), false)); }
             }
+            if !diffs.is_empty() {
+                // Device berubah: tahan HUD volume 4 dtk dan
+                // buang HUD volume yang sudah tampil/antre,
+                // toast device yang menang (tidak dobel).
+                self.full.vol_hud_suppress_until = now + 4000;
+                if self.full.hud.as_ref()
+                    .map(|(l, _, _)| l.starts_with("Volume"))
+                    .unwrap_or(false) { self.full.hud = None; }
+                if self.full.hud_pending.as_ref()
+                    .map(|(l, _, _)| l.starts_with("Volume"))
+                    .unwrap_or(false) { self.full.hud_pending = None; }
+            }
             let mut seen: Vec<String> = Vec::new();
             for (dev, connected) in diffs {
                 let key = format!("{}|{}", dev.id, connected);
@@ -3304,6 +3323,13 @@ impl State {
             } else if !self.device_queue.is_empty() {
                 let (name, kind, connected) = self.device_queue.remove(0);
                 self.device_toast = Some((name, kind, connected, now, now + 3500));
+                self.full.vol_hud_suppress_until = now + 4000;
+                if self.full.hud.as_ref()
+                    .map(|(l, _, _)| l.starts_with("Volume"))
+                    .unwrap_or(false) { self.full.hud = None; }
+                if self.full.hud_pending.as_ref()
+                    .map(|(l, _, _)| l.starts_with("Volume"))
+                    .unwrap_or(false) { self.full.hud_pending = None; }
             }
         }
         if self.undo.is_some() {

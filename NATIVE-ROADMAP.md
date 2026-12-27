@@ -252,3 +252,13 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
 - HUD Caps Lock ikon Aa gede-kecil + teks on/off tanpa
   slider (pilihan Aru 2026-12-27; preview showHudText
   slider 100%, beda dari preview dicatat).
+
+## v0.5.7 (2026-12-27, compile-verified, belum tes PC)
+- Headset colok/cabut: HUD volume down muncul dulu baru
+  device connected (poll 4 dtk x2 anti-flap = telat s.d.
+  8 dtk, volume endpoint berubah seketika). Poll
+  audio/USB 1 dtk (BT tetap 4 dtk), HUD volume ditahan
+  4 dtk sejak diff device pertama + HUD volume tampil/
+  antre dibuang: toast device menang, tidak dobel.
+- Gradasi Music panel: mockup dulu, belum dibuild,
+  menunggu ACC Aru.

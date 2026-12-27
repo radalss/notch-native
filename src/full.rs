@@ -93,6 +93,7 @@ pub struct Full {
     pub todo_remind_at: u64,
     pub last_bright: i32,
     pub bright_poll_at: u64,
+    pub vol_hud_suppress_until: u64, // device connect: HUD volume efek samping endpoint switch ditahan
     pub last_lang: u32,
     pub last_wifi: String,
     pub todo_sel: Option<usize>, // tugas terpilih (tombol Edit Task)
@@ -176,7 +177,7 @@ impl Full {
             ocr_status: "On-device OCR with Windows. The image stays on this PC.".into(),
             todo_input: String::new(), todo_selected: 0, todo_cal_ym: (0, 0),
             todo_cal_min: false, todo_week: false, todo_adding: false,
-            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, bright_poll_at: 0, last_lang: 0, last_wifi: String::new(), todo_sel: None,
+            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, bright_poll_at: 0, vol_hud_suppress_until: 0, last_lang: 0, last_wifi: String::new(), todo_sel: None,
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
             settings_drag: None, settings_mouse: (-1.0, -1.0),
@@ -954,6 +955,10 @@ impl State {
        (maks umur antre 6 dtk di tick, supaya tidak basi). */
     pub fn queue_hud(&mut self, label: String, frac: f32) {
         let now = now_tick();
+        // Headset colok/cabut: volume endpoint ikut berubah,
+        // HUD volume jangan mendahului/menimpa toast device.
+        if label.starts_with("Volume")
+            && now < self.full.vol_hud_suppress_until { return; }
         if self.expanded || self.toast.is_some()
             || self.charge_toast.is_some() || self.device_toast.is_some() {
             self.full.hud_pending = Some((label, frac, now));
@@ -4877,7 +4882,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.6. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.7. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
