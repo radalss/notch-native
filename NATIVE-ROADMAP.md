@@ -240,3 +240,15 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   Volume/brightness/Caps/language/Wi-Fi + Test HUD semua
   lewat queue_hud. Teks kanan pill: persen untuk volume/
   brightness, teks penuh Caps/language/Wi-Fi; ikon preview.
+
+## v0.5.6 (2026-12-27, compile-verified, belum tes PC)
+- Brightness HUD belum bisa di v0.5.5: kode IOCTL salah
+  (0x00230494 QUERY_SUPPORTED_BRIGHTNESS, nilai konstan,
+  HUD tidak pernah terpicu) -> port persis WebView
+  brightness_ddc().or_else(brightness_panel),
+  IOCTL_VIDEO_GET_DISPLAY_BRIGHTNESS 0x0023049C,
+  GENERIC_READ|WRITE, policy 1=DC selain itu AC, fallback
+  LCD di semua cabang dxva2 gagal, poll throttle 250 ms.
+- HUD Caps Lock ikon Aa gede-kecil + teks on/off tanpa
+  slider (pilihan Aru 2026-12-27; preview showHudText
+  slider 100%, beda dari preview dicatat).

@@ -92,6 +92,7 @@ pub struct Full {
     pub todo_confirm: Option<usize>, // konfirmasi hapus inline
     pub todo_remind_at: u64,
     pub last_bright: i32,
+    pub bright_poll_at: u64,
     pub last_lang: u32,
     pub last_wifi: String,
     pub todo_sel: Option<usize>, // tugas terpilih (tombol Edit Task)
@@ -175,7 +176,7 @@ impl Full {
             ocr_status: "On-device OCR with Windows. The image stays on this PC.".into(),
             todo_input: String::new(), todo_selected: 0, todo_cal_ym: (0, 0),
             todo_cal_min: false, todo_week: false, todo_adding: false,
-            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, last_lang: 0, last_wifi: String::new(), todo_sel: None,
+            todo_edit: None, todo_confirm: None, todo_remind_at: 0, last_bright: -1, bright_poll_at: 0, last_lang: 0, last_wifi: String::new(), todo_sel: None,
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
             settings_drag: None, settings_mouse: (-1.0, -1.0),
@@ -463,9 +464,18 @@ pub fn now_tick() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
-/* Brightness monitor fisik (dxva2) untuk HUD. None bila
-   monitor tidak mendukung DDC/CI (banyak laptop panel). */
+/* Brightness persis WebView (lib.rs brightness_ddc +
+   brightness_panel): DDC/CI monitor eksternal, fallback
+   IOCTL panel laptop \\.\LCD. Bug v0.5.5: kode IOCTL
+   0x00230494 itu QUERY_SUPPORTED_BRIGHTNESS (daftar level
+   yang didukung, bukan nilai sekarang) jadi nilai yang
+   dibaca konstan dan HUD tidak pernah terpicu; yang benar
+   IOCTL_VIDEO_GET_DISPLAY_BRIGHTNESS 0x0023049C. Cabang
+   awal dxva2 juga dulu return None tanpa fallback LCD. */
 pub fn brightness_pct() -> Option<i32> {
+    brightness_ddc().or_else(brightness_lcd)
+}
+fn brightness_ddc() -> Option<i32> {
     use windows::Win32::Devices::Display::*;
     unsafe {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 },
@@ -477,38 +487,44 @@ pub fn brightness_pct() -> Option<i32> {
         if GetPhysicalMonitorsFromHMONITOR(mon, &mut mons).is_err() {
             return None;
         }
-        let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-        let ok = GetMonitorBrightness(mons[0].hPhysicalMonitor,
-                                      &mut min, &mut cur, &mut max);
+        let mut result = None;
+        for m in &mons {
+            let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+            if GetMonitorBrightness(m.hPhysicalMonitor,
+                                    &mut min, &mut cur, &mut max) != 0
+                && max > min {
+                result = Some((((cur - min) as f32 / (max - min) as f32)
+                               * 100.0).round() as i32);
+                break;
+            }
+        }
         let _ = DestroyPhysicalMonitors(&mons);
-        if ok == 0 || max <= min { return brightness_lcd(); }
-        Some(((cur - min) * 100 / (max - min)) as i32)
+        result
     }
 }
-/* Brightness panel laptop internal: IOCTL_VIDEO_QUERY_
-   DISPLAY_BRIGHTNESS ke \\.\LCD (dxva2/DDC-CI gagal di
-   panel internal, itu sebab HUD brightness ga pernah
-   muncul di laptop). DISPLAY_BRIGHTNESS: policy, AC, DC. */
+/* Panel laptop internal via IOCTL_VIDEO_GET_DISPLAY_
+   BRIGHTNESS ke \\.\LCD, persis WebView: akses
+   GENERIC_READ|GENERIC_WRITE, DISPLAY_BRIGHTNESS
+   { policy, ac, dc }, policy 1 = DC selain itu AC. */
 pub fn brightness_lcd() -> Option<i32> {
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::core::w;
     unsafe {
-        let h = CreateFileW(w!("\\\\.\\LCD"), 0x80000000u32, // GENERIC_READ
+        let h = CreateFileW(w!("\\\\.\\LCD"),
+            0x80000000u32 | 0x40000000u32, // GENERIC_READ|WRITE
             FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL, None).ok()?;
         let mut buf = [0u8; 3];
         let mut ret = 0u32;
-        // IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS
-        let ok = DeviceIoControl(h, 0x00230494, None, 0,
+        // IOCTL_VIDEO_GET_DISPLAY_BRIGHTNESS
+        let ok = DeviceIoControl(h, 0x0023049C, None, 0,
             Some(buf.as_mut_ptr() as *mut std::ffi::c_void), 3,
             Some(&mut ret), None);
         let _ = CloseHandle(h);
         if ok.is_err() || ret < 3 { return None; }
-        // policy 1=AC, 2=DC; ambil sesuai policy, fallback max
-        let v = match buf[0] { 1 => buf[1], 2 => buf[2],
-                               _ => buf[1].max(buf[2]) };
-        Some(v as i32)
+        let v = if buf[0] == 1 { buf[2] } else { buf[1] };
+        Some((v as i32).clamp(0, 100))
     }
 }
 /* SSID Wi-Fi terhubung (Wlan API), "" bila tidak terhubung. */
@@ -4123,7 +4139,9 @@ impl State {
             }
         }
         // HUD brightness / input language / Wi-Fi (default off)
-        if self.full.on("hudBrightness") {
+        if self.full.on("hudBrightness")
+            && now.saturating_sub(self.full.bright_poll_at) >= 250 {
+            self.full.bright_poll_at = now;
             if let Some(b) = brightness_pct() {
                 if self.full.last_bright >= 0 && b != self.full.last_bright {
                     self.queue_hud(format!("Brightness {b}%"), b as f32 / 100.0);
@@ -4859,7 +4877,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.5. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.6. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -5235,7 +5253,7 @@ impl State {
             self.charge_queue = None;
         }
         if on && key == "hudVolume" { self.full.last_vol = -1.0; }
-        if on && key == "hudBrightness" { self.full.last_bright = -1; }
+        if on && key == "hudBrightness" { self.full.last_bright = -1; self.full.bright_poll_at = 0; }
         if on && key == "hudLanguage" { self.full.last_lang = 0; }
         if on && key == "hudWifi" { self.full.last_wifi.clear(); }
         if on && key == "hudCaps" {

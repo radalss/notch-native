@@ -1364,7 +1364,9 @@ impl State {
             && self.device_toast.is_none() {
             if let Some((label, _, _)) = self.full.hud.clone() {
                 let right = Self::hud_right(&label);
-                let w = 52.0 + 24.0 + 10.0 + 130.0 + 10.0
+                let bar = if label.starts_with("Caps") { 0.0 }
+                          else { 130.0 + 10.0 };
+                let w = 52.0 + 24.0 + 10.0 + bar
                     + self.measure_text(&right, 14.0, true);
                 return w.max(IDLE_W) * sc;
             }
@@ -2608,7 +2610,7 @@ impl State {
                     let sc = self.idle_scale();
                     let (label, frac, _) = self.full.hud.clone().unwrap();
                     let icon = if label.starts_with("Brightness") { "☀️" }
-                        else if label.starts_with("Caps") { "⇪" }
+                        else if label.starts_with("Caps") { "Aa" }
                         else if label.starts_with("Wi-Fi") { "📶" }
                         else if label.starts_with("Input") { "文A" }
                         else if frac <= 0.0 { "🔇" }
@@ -2618,16 +2620,22 @@ impl State {
                               17.0 * sc, false, color(1.0, 1.0, 1.0, a),
                               DWRITE_TEXT_ALIGNMENT_CENTER);
                     let bx = x + (26.0 + 24.0 + 10.0) * sc;
-                    self.rrect(bx, cy - 3.0 * sc, 130.0 * sc, 6.0 * sc,
-                               3.0 * sc, color(0.17, 0.17, 0.18, a));
-                    if frac > 0.0 {
-                        self.rrect(bx, cy - 3.0 * sc,
-                                   (130.0 * frac.clamp(0.0, 1.0)).max(6.0) * sc,
-                                   6.0 * sc, 3.0 * sc,
-                                   color(1.0, 1.0, 1.0, a));
+                    // Caps on/off: ikon Aa + teks, tanpa slider
+                    // (pilihan Aru; preview slider 100%).
+                    let caps = label.starts_with("Caps");
+                    if !caps {
+                        self.rrect(bx, cy - 3.0 * sc, 130.0 * sc, 6.0 * sc,
+                                   3.0 * sc, color(0.17, 0.17, 0.18, a));
+                        if frac > 0.0 {
+                            self.rrect(bx, cy - 3.0 * sc,
+                                       (130.0 * frac.clamp(0.0, 1.0)).max(6.0) * sc,
+                                       6.0 * sc, 3.0 * sc,
+                                       color(1.0, 1.0, 1.0, a));
+                        }
                     }
                     let right = Self::hud_right(&label);
-                    self.text(&right, bx + 140.0 * sc, cy - 10.0 * sc,
+                    let tx = if caps { bx } else { bx + 140.0 * sc };
+                    self.text(&right, tx, cy - 10.0 * sc,
                               (w - (bx - x) - 140.0 * sc).max(30.0),
                               14.0 * sc, true, color(1.0, 1.0, 1.0, a),
                               DWRITE_TEXT_ALIGNMENT_LEADING);
