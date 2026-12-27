@@ -680,42 +680,36 @@ pub fn ensure_bright_thread() {
     });
 }
 
-/* SSID Wi-Fi terhubung (Wlan API), "" bila tidak terhubung. */
-pub fn wifi_ssid() -> String {
-    use windows::Win32::NetworkManagement::WiFi::*;
+/* Wi-Fi terhubung? Cek status adapter 802.11 saja, TANPA
+   Wlan API/SSID: di Windows 11 query SSID dihitung akses
+   lokasi dan polling-nya menyalakan indikator tray terus. */
+pub fn wifi_connected() -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     unsafe {
-        let mut handle = HANDLE::default();
-        let mut ver = 0u32;
-        if WlanOpenHandle(2, None, &mut ver, &mut handle) != 0 {
-            return String::new();
+        let mut size = 16_384u32;
+        let mut buf = vec![0u8; size as usize];
+        let mut rc = GetAdaptersAddresses(0, GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size);
+        if rc == 111 && size > 0 { // ERROR_BUFFER_OVERFLOW
+            buf = vec![0u8; size as usize];
+            rc = GetAdaptersAddresses(0, GAA_FLAG_SKIP_ANYCAST
+                | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size);
         }
-        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        let mut out = String::new();
-        if WlanEnumInterfaces(handle, None, &mut list) == 0
-            && !list.is_null() {
-            let n = (*list).dwNumberOfItems as usize;
-            for i in 0..n {
-                let info = &(*list).InterfaceInfo[i];
-                if info.isState != wlan_interface_state_connected { continue; }
-                let mut size = 0u32;
-                let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-                if WlanQueryInterface(handle, &info.InterfaceGuid,
-                        wlan_intf_opcode_current_connection, None,
-                        &mut size, &mut data, None) == 0
-                    && !data.is_null() {
-                    let conn = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-                    let ssid = &conn.wlanAssociationAttributes.dot11Ssid;
-                    let len = (ssid.uSSIDLength as usize).min(32);
-                    out = String::from_utf8_lossy(&ssid.ucSSID[..len])
-                        .into_owned();
-                    WlanFreeMemory(data);
-                    break;
-                }
+        if rc != 0 { return false; }
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            // IfType 71 = IEEE 802.11 (Wi-Fi)
+            if (*cur).IfType == 71 && (*cur).OperStatus == IfOperStatusUp {
+                return true;
             }
-            WlanFreeMemory(list as *mut std::ffi::c_void);
+            cur = (*cur).Next;
         }
-        let _ = WlanCloseHandle(handle, None);
-        out
+        false
     }
 }
 pub fn beep() {
@@ -3978,7 +3972,6 @@ impl State {
             self.full.prayer_at = now;
             let tx = self.full.prayer_tx.clone();
             let (y, m, d, _, _) = today_ymd();
-            let gps = self.full.value("prayerLocation") == "gps";
             let (lat, lon) = match self.full.value("prayerCity").as_str() {
                 "Bandar Lampung" => (-5.45, 105.27),
                 "Jakarta" => (-6.21, 106.85),
@@ -3987,20 +3980,9 @@ impl State {
                 "Makassar" => (-5.15, 119.43),
                 _ => (-5.36, 104.97),
             };
+            // Koordinat kota terpilih saja; app tidak pernah
+            // mengakses lokasi Windows (tidak memicu indikator tray).
             std::thread::spawn(move || {
-                let (lat, lon) = if gps {
-                    // Windows Geolocator; gagal/izin ditolak ->
-                    // fallback koordinat kota terpilih.
-                    let pos = (|| -> Option<(f64, f64)> {
-                        use windows::Devices::Geolocation::Geolocator;
-                        let loc = Geolocator::new().ok()?;
-                        let p = loc.GetGeopositionAsync().ok()?.get().ok()?;
-                        let c = p.Coordinate().ok()?;
-                        let pt = c.Point().ok()?.Position().ok()?;
-                        Some((pt.Latitude, pt.Longitude))
-                    })();
-                    pos.unwrap_or((lat, lon))
-                } else { (lat, lon) };
                 let path = format!(
                     "/v1/timings/{d:02}-{m:02}-{y}?latitude={lat}&longitude={lon}&method=20");
                 let json = https_get("api.aladhan.com", &path);
@@ -4431,16 +4413,14 @@ impl State {
             }
         }
         if self.full.on("hudWifi") && now % 5000 < 50 {
-            let ssid = wifi_ssid();
-            if !self.full.last_wifi.is_empty() && ssid != self.full.last_wifi {
+            let state = if wifi_connected() { "1" } else { "0" };
+            if !self.full.last_wifi.is_empty() && state != self.full.last_wifi {
                 self.queue_hud(
-                    if ssid.is_empty() { "Wi-Fi disconnected".into() }
-                    else { format!("Wi-Fi {ssid}") },
-                    if ssid.is_empty() { 0.0 } else { 1.0 });
+                    if state == "1" { "Wi-Fi connected".into() }
+                    else { "Wi-Fi disconnected".into() },
+                    if state == "1" { 1.0 } else { 0.0 });
             }
-            if !ssid.is_empty() || self.full.last_wifi.is_empty() {
-                self.full.last_wifi = ssid;
-            }
+            self.full.last_wifi = state.into();
         }
         // Reminder Todo: tugas hari ini belum selesai, 08.00
         // (start) / 18.00 (end), diulang tiap Snooze menit.
@@ -5009,7 +4989,6 @@ pub fn chooser_label(key: &str, val: &str) -> String {
         ("waterGoal", "2500") => "2.5 L".into(),
         ("waterGoal", "3000") => "3 L".into(),
         ("prayerLocation", "indonesia") => "Indonesia".into(),
-        ("prayerLocation", "gps") => "GPS".into(),
         ("widgetLeft"|"widgetRight", "week") => "This week".into(),
         ("widgetLeft"|"widgetRight", "world") => "World clock".into(),
         (_, v) => {
@@ -5152,7 +5131,6 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
             Row::Action("Reset today's water", "resetWater"),
         ],
         11 => vec![
-            Row::Cycle("Location", "prayerLocation", &["indonesia", "gps"]),
             Row::Cycle("City", "prayerCity", &["Pringsewu", "Bandar Lampung", "Jakarta", "Surabaya", "Medan", "Makassar"]),
             Row::Toggle("Reminder at prayer time", "Cat reminder at prayer time.", "prayerReminder"),
             Row::Toggle("Reminder 10 minutes before", "Also remind 10 minutes early.", "prayerBefore10"),
@@ -5204,7 +5182,7 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.17. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.18. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
