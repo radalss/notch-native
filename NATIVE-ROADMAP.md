@@ -196,3 +196,13 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   animation di Settings > HUD & popups, versi terlihat
   About/tray (toggle ada sejak v0.4.7, toast baru v0.5.0;
   exe lama yang masih jalan gejalanya persis ini).
+
+## v0.5.2 (2026-12-27, compile-verified, belum tes PC)
+- Equalizer idle/header/lirik: dulu simulasi sinus murni
+  (main.rs eq, h=4+16*(0.5+0.5*sin(t*6+i*1.7))). Sekarang
+  peak audio asli WASAPI IAudioMeterInformation.GetPeakValue
+  endpoint render default, port persis WebView (audio_peak +
+  smoothing main.js: poll 125ms, level min(1,peak*1.6),
+  factors .55/1/.72/.88, decay .72). Peak gagal -> fallback
+  gerak WebView + retry 5 dtk. Header eq kini hormati toggle
+  equalizer juga (dulu selalu tampil saat play).

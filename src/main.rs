@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -42,7 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
-pub const VERSION: &str = "0.5.1"; // versi terlihat di About + tray
+pub const VERSION: &str = "0.5.2"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -130,6 +130,10 @@ struct State {
     media_rx: Receiver<MediaInfo>,
     media_at: u64,
     volume: f32,
+    eq_smooth: [f32; 4], // level bar EQ hasil smoothing peak WASAPI
+    eq_tick: u64,
+    eq_at: u64, // poll peak terakhir (125ms, sama WebView)
+    eq_retry_at: u64, // bila peak gagal, coba lagi setelah ini
     drag: Drag,
     pomo_focus: bool,
     pomo_left: f32,
@@ -289,6 +293,31 @@ fn volume_set(level: f32) {
             }
         }
     }
+}
+
+/* ---- peak audio asli (WASAPI IAudioMeterInformation),
+   port persis WebView lib.rs audio_peak: meter endpoint render
+   default di-cache thread-local, error -> cache dibuang. ---- */
+fn audio_peak() -> Option<f32> {
+    thread_local! {
+        static METER: RefCell<Option<IAudioMeterInformation>> = const { RefCell::new(None) };
+    }
+    METER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            unsafe {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+                *slot = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
+            }
+        }
+        let meter = slot.as_ref()?;
+        match unsafe { meter.GetPeakValue() } {
+            Ok(v) => Some(v.clamp(0.0, 1.0)),
+            Err(_) => { *slot = None; None }
+        }
+    })
 }
 
 /* ---- media session Windows (GSMTC), poll di thread sendiri
@@ -1536,14 +1565,48 @@ impl State {
                       color(0.19, 0.82, 0.35, a), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
-    fn eq(&self, x: f32, cy: f32, t: f32, a: f32, s: f32) {
+    fn eq(&self, x: f32, cy: f32, a: f32, s: f32) {
         // Preview: 4 bar lebar 4, gap 3 (total 25), tinggi maks 20,
         // align-items flex-end: dasar bar rata di cy+10, bukan
         // tengah (bar pendek dulu melayang seperti titik pause).
+        // Tinggi bar dari eq_smooth: peak WASAPI asli yang
+        // di-smoothing persis WebView (bukan sinus simulasi).
         for i in 0..4 {
-            let h = (4.0 + 16.0 * (0.5 + 0.5 * (t * 6.0 + i as f32 * 1.7).sin())) * s;
+            let h = (3.0 + self.eq_smooth[i].clamp(0.0, 1.0) * 17.0) * s;
             self.rrect(x + i as f32 * 7.0 * s, cy + 10.0 * s - h, 4.0 * s, h,
                        2.0 * s, color(1.0, 1.0, 1.0, 0.9 * a));
+        }
+    }
+    /* Poll peak 125ms + smoothing persis WebView main.js:
+       factors [0.55,1,0.72,0.88], target level*f*(0.85+0.3*
+       sin(tick/3+i*1.7)), smooth=max(target, smooth*0.72),
+       level=min(1, peak*1.6). Peak gagal -> fallback gerak
+       WebView, dicoba lagi tiap 5 dtk (WebView berhenti total;
+       retry supaya ganti device output tidak mematikan EQ). */
+    fn eq_step(&mut self, now: u64) {
+        if now.saturating_sub(self.eq_at) < 125 { return; }
+        self.eq_at = now;
+        self.eq_tick += 1;
+        let tick = self.eq_tick as f32;
+        let level = if !self.media.playing || !self.full.on("equalizer") {
+            0.0
+        } else if now >= self.eq_retry_at {
+            match audio_peak() {
+                Some(peak) => (peak * 1.6).min(1.0),
+                None => {
+                    self.eq_retry_at = now + 5000;
+                    0.45 + 0.35 * (tick / 2.3).sin().abs()
+                }
+            }
+        } else {
+            0.45 + 0.35 * (tick / 2.3).sin().abs()
+        };
+        const FACTORS: [f32; 4] = [0.55, 1.0, 0.72, 0.88];
+        for i in 0..4 {
+            let target = (level * FACTORS[i]
+                * (0.85 + 0.3 * (tick / 3.0 + i as f32 * 1.7).sin()))
+                .clamp(0.0, 1.0);
+            self.eq_smooth[i] = target.max(self.eq_smooth[i] * 0.72);
         }
     }
     /* Slider: track + fill + thumb. Rect sama dipakai hit-test. */
@@ -2448,7 +2511,7 @@ impl State {
                               color(1.0, 1.0, 1.0, a * e),
                               DWRITE_TEXT_ALIGNMENT_LEADING);
                     if self.full.on("equalizer") {
-                        self.eq(x + w - 51.0 * sc, h / 2.0, t, a, sc);
+                        self.eq(x + w - 51.0 * sc, h / 2.0, a, sc);
                     }
                 } else if w < 100.0 {
                     self.cat(x + w / 2.0, h / 2.0, 1.0, a);
@@ -2489,7 +2552,7 @@ impl State {
                           DWRITE_TEXT_ALIGNMENT_LEADING);
                 cx += clock_w;
                 if self.media.playing && self.full.on("equalizer") {
-                    self.eq(cx + 8.0 * sc, h / 2.0, t, a, sc);
+                    self.eq(cx + 8.0 * sc, h / 2.0, a, sc);
                 }
                 }
             }
@@ -2578,7 +2641,7 @@ impl State {
                 }
                 // Kontrol kanan: expand di x+w-26 (r14), eq tepat di
                 // kirinya bila musik play.
-                let head_right = if self.media.playing { x + w - 78.0 } else { x + w - 48.0 };
+                let head_right = if self.media.playing && self.full.on("equalizer") { x + w - 78.0 } else { x + w - 48.0 };
                 let head = format!("{}{}  {}", batt, full_date(), clock);
                 let avail = (head_right - head_left).max(40.0);
                 let mut head_size = 9.5f32;
@@ -2591,8 +2654,8 @@ impl State {
                 self.text(&head, head_left, 14.0 + (14.5 - head_size) * 0.5,
                           avail, head_size, true,
                           color(1.0, 1.0, 1.0, ha), DWRITE_TEXT_ALIGNMENT_CENTER);
-                if self.media.playing {
-                    self.eq(x + w - 68.0, 24.0, t, ha, 1.0);
+                if self.media.playing && self.full.on("equalizer") {
+                    self.eq(x + w - 68.0, 24.0, ha, 1.0);
                 }
                 if self.page != 5 {
                     // Tombol expand/collapse kanan atas semua halaman
@@ -3047,6 +3110,7 @@ impl State {
             self.frame_ms = if self.frame_ms == 0.0 { ms } else { self.frame_ms * 0.9 + ms * 0.1 };
         }
         self.last_tick = now;
+        self.eq_step(now);
         if self.pomo_running {
             self.pomo_left -= dt;
             if self.pomo_left <= 0.0 {
@@ -3971,6 +4035,10 @@ fn run() -> std::result::Result<(), String> {
                 media_rx: spawn_media_poll(),
                 media_at: 0,
                 volume: volume_get().unwrap_or(0.59),
+                eq_smooth: [0.0; 4],
+                eq_tick: 0,
+                eq_at: 0,
+                eq_retry_at: 0,
                 drag: Drag::None,
                 pomo_focus: true,
                 pomo_left: 25.0 * 60.0,
