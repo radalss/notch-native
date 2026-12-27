@@ -4896,6 +4896,55 @@ pub enum Row {
     Info(&'static str),
 }
 
+
+// Chooser: semua pilihan kelihatan (segmented/swatch),
+// bukan cycle satu-satu. Label tampil per key.
+pub fn chooser_label(key: &str, val: &str) -> String {
+    match (key, val) {
+        ("notchSize", "auto") => "Auto".into(),
+        ("notchSize", v) => format!("{v}%"),
+        ("catSize", v) => format!("{v}%"),
+        ("lyricOffset", "0") => "Off".into(),
+        ("lyricOffset", v) => format!("{v}s"),
+        ("tempUnit", "c") => "\u{b0}C".into(),
+        ("tempUnit", "f") => "\u{b0}F".into(),
+        ("todoSnooze", v) => format!("{v} min"),
+        ("waterGoal", "1500") => "1.5 L".into(),
+        ("waterGoal", "2000") => "2 L".into(),
+        ("waterGoal", "2500") => "2.5 L".into(),
+        ("waterGoal", "3000") => "3 L".into(),
+        ("prayerLocation", "indonesia") => "Indonesia".into(),
+        ("prayerLocation", "gps") => "GPS".into(),
+        ("widgetLeft"|"widgetRight", "week") => "This week".into(),
+        ("widgetLeft"|"widgetRight", "world") => "World clock".into(),
+        (_, v) => {
+            let mut c = v.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+pub fn swatch_color(key: &str, val: &str) -> Option<(f32,f32,f32)> {
+    match (key, val) {
+        ("accent","pink") => Some((0.984,0.310,0.420)),
+        ("accent","gold") => Some((1.000,0.761,0.200)),
+        ("accent","blue") => Some((0.039,0.518,1.000)),
+        ("accent","green") => Some((0.188,0.820,0.345)),
+        ("accent","purple") => Some((0.749,0.353,0.949)),
+        ("catFur","black") => Some((0.149,0.149,0.169)),
+        ("catFur","white") => Some((0.961,0.961,0.969)),
+        ("catFur","orange") => Some((1.000,0.624,0.039)),
+        ("catFur","grey") => Some((0.557,0.557,0.576)),
+        ("catEyes","white") => Some((0.961,0.961,0.969)),
+        ("catEyes","green") => Some((0.188,0.820,0.345)),
+        ("catEyes","blue") => Some((0.039,0.518,1.000)),
+        ("catEyes","amber") => Some((1.000,0.749,0.000)),
+        _ => None,
+    }
+}
+
 pub fn settings_rows(menu: usize) -> Vec<Row> {
     // Baris per menu sama preview notch-preview__5.html
     // (label + key settings WebView), Tools menu ekstra native.
@@ -5055,7 +5104,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.10. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.11. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -5120,6 +5169,33 @@ impl State {
                 self.raise_settings(hwnd);
             }
         }
+    }
+
+
+    // Layout chooser: pill/swatch wrap dalam lebar 460
+    // (283..743). Return (x, y, w) relatif area pilihan.
+    pub fn chooser_layout(&self, key: &str, options: &[&str]) -> Vec<(f32,f32,f32)> {
+        let swatch = swatch_color(key, options[0]).is_some();
+        let mut out = Vec::new();
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        let line_h = if swatch { 54.0 } else { 38.0 };
+        for val in options {
+            let w = if swatch {
+                (self.measure_text(&chooser_label(key, val), 11.0, false) + 12.0).max(52.0)
+            } else {
+                self.measure_text(&chooser_label(key, val), 12.5, false) + 24.0
+            };
+            if x > 0.0 && x + w > 460.0 { x = 0.0; y += line_h; }
+            out.push((x, y, w));
+            x += w + 8.0;
+        }
+        out
+    }
+    pub fn chooser_height(&self, key: &str, options: &[&str]) -> f32 {
+        let layout = self.chooser_layout(key, options);
+        let swatch = swatch_color(key, options[0]).is_some();
+        let last_y = layout.iter().map(|(_, y, _)| *y).fold(0.0f32, f32::max);
+        34.0 + last_y + if swatch { 54.0 } else { 38.0 } + 10.0
     }
 
     pub fn draw_settings(&mut self, hwnd: HWND) {
@@ -5194,7 +5270,8 @@ impl State {
             // tidak naik menimpa judul/deskripsi/titlebar atau
             // keluar tepi bawah window.
             let content_h: f32 = rows.iter().map(|row| match row {
-                Row::Toggle(..) | Row::Cycle(..) | Row::Seg(..) => 72.0,
+                Row::Cycle(_, key, options) => self.chooser_height(key, options),
+                Row::Toggle(..) | Row::Seg(..) => 72.0,
                 Row::Action(..) => 52.0,
                 Row::Info(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
             }).sum();
@@ -5226,15 +5303,45 @@ impl State {
                         ry += 72.0;
                     }
                     Row::Cycle(label, key, options) => {
-                        self.rrect(263.0, ry, 500.0, 62.0, 16.0,
+                        // Chooser: label di atas, semua pilihan
+                        // kelihatan di bawah (segmented pill wrap,
+                        // warna jadi swatch ring+centang+nama).
+                        let h = self.chooser_height(key, options) - 10.0;
+                        self.rrect(263.0, ry, 500.0, h, 16.0,
                                    color(1.0, 1.0, 1.0, 0.05));
-                        self.txt(label, 283.0, ry + 19.0, 300.0, 15.0, true,
+                        self.txt(label, 283.0, ry + 9.0, 460.0, 15.0, true,
                                  (1.0, 1.0, 1.0), a);
-                        let val = self.full.value(key);
-                        let shown = if val.is_empty() { options[0] } else { &val };
-                        self.btn(&format!("{shown}  ›"), 743.0 - 150.0, ry + 14.0,
-                                 150.0, 34.0, (0.20, 0.20, 0.22), (1.0, 1.0, 1.0), a);
-                        ry += 72.0;
+                        let cur = self.full.value(key);
+                        let cur = if cur.is_empty() { options[0].to_string() } else { cur };
+                        for (i, (ox, oy, ow)) in self.chooser_layout(key, options).iter().enumerate() {
+                            let val = options[i];
+                            let lab = chooser_label(key, val);
+                            let x = 283.0 + ox;
+                            let y = ry + 34.0 + oy;
+                            if let Some(c) = swatch_color(key, val) {
+                                let cx = x + ow / 2.0;
+                                if val == cur {
+                                    self.circle(cx, y + 15.0, 17.0,
+                                                color(1.0,1.0,1.0,a), false);
+                                }
+                                self.circle(cx, y + 15.0, 14.0,
+                                            color(c.0,c.1,c.2,a), true);
+                                if val == cur {
+                                    self.txt_c("\u{2713}", cx - 10.0, y + 7.0, 20.0, 13.0,
+                                               true, (0.0,0.0,0.0), a);
+                                }
+                                self.txt_c(&lab, x, y + 34.0, ow, 11.0, val == cur,
+                                           if val == cur { (1.0,1.0,1.0) } else { GREY }, a);
+                            } else {
+                                self.rrect(x, y, *ow, 30.0, 9.0,
+                                           if val == cur { color(0.39,0.39,0.40,a) }
+                                           else { color(0.17,0.17,0.18,a) });
+                                self.txt_c(&lab, x, y + 8.0, *ow, 12.5, val == cur,
+                                           if val == cur { (1.0,1.0,1.0) }
+                                           else { (0.78,0.78,0.80) }, a);
+                            }
+                        }
+                        ry += h + 10.0;
                     }
                     Row::Seg(label, desc, key, options) => {
                         self.rrect(263.0, ry, 500.0, 62.0, 16.0,
@@ -5364,22 +5471,24 @@ impl State {
                     ry += 72.0;
                 }
                 Row::Cycle(_, key, options) => {
-                    if hit(cx, cy, 263.0, ry, 500.0, 62.0) {
-                        let cur = self.full.value(key);
-                        let idx = options.iter().position(|o| *o == cur).unwrap_or(0);
-                        let next = options[(idx + 1) % options.len()];
-                        self.full.val.insert(key.to_string(), next.to_string());
-                        if *key == "prayerCity" || *key == "prayerLocation" {
-                            self.full.prayer.clear();
-                            self.full.prayer_at = 0;
+                    for (i, (ox, oy, ow)) in self.chooser_layout(key, options).iter().enumerate() {
+                        let hh = if swatch_color(key, options[i]).is_some() { 50.0 } else { 30.0 };
+                        if hit(cx, cy, 283.0 + ox, ry + 34.0 + oy, *ow, hh) {
+                            let next = options[i];
+                            self.full.val.insert(key.to_string(), next.to_string());
+                            if *key == "prayerCity" || *key == "prayerLocation" {
+                                self.full.prayer.clear();
+                                self.full.prayer_at = 0;
+                            }
+                            if *key == "todoDefaultView" {
+                                self.full.todo_week = next == "week";
+                            }
+                            self.full.save();
+                            self.full.needs_draw = true;
+                            return;
                         }
-                        if *key == "todoDefaultView" {
-                            self.full.todo_week = next == "week";
-                        }
-                        self.full.save();
-                        return;
                     }
-                    ry += 72.0;
+                    ry += self.chooser_height(key, options);
                 }
                 Row::Seg(_, _, key, options) => {
                     let widths: Vec<f32> = options.iter()
