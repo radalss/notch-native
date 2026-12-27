@@ -564,11 +564,11 @@ impl BrightWmi {
             RPC_C_IMP_LEVEL_IMPERSONATE,
         };
         use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
-        use windows::Win32::System::Wmi::{CLSID_WbemLocator, IWbemLocator};
+        use windows::Win32::System::Wmi::{IWbemLocator, WbemLocator};
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let loc: IWbemLocator =
-                CoCreateInstance(&CLSID_WbemLocator, None,
+                CoCreateInstance(&WbemLocator, None,
                                  CLSCTX_INPROC_SERVER).ok()?;
             let svc = loc.ConnectServer(
                 &BSTR::from("ROOT\\WMI"), &BSTR::new(), &BSTR::new(),
@@ -591,7 +591,7 @@ impl BrightWmi {
                 &BSTR::from("WQL"),
                 &BSTR::from("SELECT CurrentBrightness FROM \
                              WmiMonitorBrightness WHERE Active = TRUE"),
-                WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
                 None).ok()?;
             let mut objs: [Option<windows::Win32::System::Wmi::IWbemClassObject>; 1] =
                 [None];
@@ -603,7 +603,7 @@ impl BrightWmi {
                 .chain([0]).collect();
             let mut val = VARIANT::default();
             let got = obj.Get(PCWSTR(name.as_ptr()), 0, &mut val,
-                              std::ptr::null_mut(), std::ptr::null_mut());
+                              None, None);
             let out = if got.is_ok() {
                 // CurrentBrightness VT_UI1 (BYTE 0..100)
                 let v = val.Anonymous.Anonymous.Anonymous.bVal;
