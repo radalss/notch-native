@@ -3035,20 +3035,55 @@ impl State {
                 // Kontrol kanan: expand di x+w-26 (r14), eq tepat di
                 // kirinya bila musik play.
                 let head_right = if self.media.playing && self.full.on("equalizer") { x + w - 78.0 } else { x + w - 48.0 };
-                let head = if self.full.on("datetime") {
-                    format!("{}{}  {}", batt, full_date(), clock)
-                } else { batt.clone() };
+                // Warna header persis mockup: ring + persen
+                // baterai hijau #7ee2a8, tanggal #e9e4d8,
+                // jam bold #e9e4d8 (bukan putih semua).
+                let date = if self.full.on("datetime") { full_date() }
+                           else { String::new() };
+                let clock_s = if self.full.on("datetime") { clock.clone() }
+                              else { String::new() };
                 let avail = (head_right - head_left).max(40.0);
                 let mut head_size = 9.5f32;
                 for cand in [14.5f32, 13.5, 12.5, 11.5, 10.5] {
-                    if self.measure_text(&head, cand, true) <= avail {
+                    let tw = 30.0 + self.measure_text(&batt, cand, true)
+                        + self.measure_text(&date, cand, false)
+                        + self.measure_text(&clock_s, cand, true) + 18.0;
+                    if tw <= avail {
                         head_size = cand;
                         break;
                     }
                 }
-                self.text(&head, head_left, 14.0 + (14.5 - head_size) * 0.5,
-                          avail, head_size, true,
-                          color(1.0, 1.0, 1.0, ha), DWRITE_TEXT_ALIGNMENT_CENTER);
+                let bw = self.measure_text(&batt, head_size, true);
+                let dw = self.measure_text(&date, head_size, false);
+                let cw = self.measure_text(&clock_s, head_size, true);
+                let ring_w = if batt.is_empty() { 0.0 } else { 30.0 };
+                let total = ring_w + bw + dw + cw
+                    + if date.is_empty() { 0.0 } else { 18.0 };
+                let mut hx = head_left + (avail - total).max(0.0) / 2.0;
+                let hy = 14.0 + (14.5 - head_size) * 0.5;
+                if !batt.is_empty() {
+                    self.circle(hx + 11.0, 24.0, 10.0,
+                                color(0.49, 0.89, 0.66, ha * 0.35), false);
+                    self.circle(hx + 11.0, 24.0, 10.0,
+                                color(0.49, 0.89, 0.66, ha), false);
+                    self.text("⚡", hx + 3.0, 17.0, 16.0, 11.0, false,
+                              color(0.49, 0.89, 0.66, ha),
+                              DWRITE_TEXT_ALIGNMENT_CENTER);
+                    hx += ring_w;
+                    self.text(&batt, hx, hy, bw + 4.0, head_size, true,
+                              color(0.49, 0.89, 0.66, ha),
+                              DWRITE_TEXT_ALIGNMENT_LEADING);
+                    hx += bw;
+                }
+                if !date.is_empty() {
+                    self.text(&date, hx, hy, dw + 4.0, head_size, false,
+                              color(0.91, 0.89, 0.85, ha),
+                              DWRITE_TEXT_ALIGNMENT_LEADING);
+                    hx += dw + 18.0;
+                    self.text(&clock_s, hx, hy, cw + 4.0, head_size, true,
+                              color(0.91, 0.89, 0.85, ha),
+                              DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
                 if self.media.playing && self.full.on("equalizer") {
                     self.eq(x + w - 68.0, 24.0, ha, 1.0);
                 }
