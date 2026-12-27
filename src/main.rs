@@ -42,7 +42,7 @@ const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
-pub const VERSION: &str = "0.5.16"; // versi terlihat di About + tray
+pub const VERSION: &str = "0.5.17"; // versi terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
 const OPEN_W: f32 = 494.0;
 const LYRICS_W: f32 = 650.0;
@@ -2976,10 +2976,10 @@ impl State {
                 // ukuran DirectWrite. Tanggal tidak pernah disingkat
                 // dan tidak pernah menimpa judul di lebar panel mana
                 // pun (494/560/620/650/680/720/840).
-                let (pct, charging) = battery();
+                let (pct, _charging) = battery();
+                // Persis mockup: petir hanya di ring, persen polos.
                 let batt = if self.full.on("batteryPct") {
-                    pct.map(|p| format!("{}{}%  ",
-                        if charging { "⚡" } else { "" }, p))
+                    pct.map(|p| format!("{}%  ", p))
                         .unwrap_or_default()
                 } else { String::new() };
                 let mut head_left = x + 46.0;
