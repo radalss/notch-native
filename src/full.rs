@@ -5330,7 +5330,7 @@ impl State {
                                     self.txt_c("\u{2713}", cx - 10.0, y + 7.0, 20.0, 13.0,
                                                true, (0.0,0.0,0.0), a);
                                 }
-                                self.txt_c(&lab, x, y + 34.0, ow, 11.0, val == cur,
+                                self.txt_c(&lab, x, y + 34.0, *ow, 11.0, val == cur,
                                            if val == cur { (1.0,1.0,1.0) } else { GREY }, a);
                             } else {
                                 self.rrect(x, y, *ow, 30.0, 9.0,
