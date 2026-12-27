@@ -229,3 +229,14 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   GPS Geolocator fallback kota, shelfClick/startEmpty/
   remember, hudBrightness dxva2, hudLanguage, hudWifi
   Wlan, hudBluetooth gate, restore todos+settings.
+
+## v0.5.5 (2026-12-27, compile-verified, belum tes PC)
+- HUD tidak lagi overlapping panel terbuka: overlay HUD di
+  draw_overlays (menimpa seek/controls Music, screenshot Aru
+  Caps Lock on) dihapus. Persis preview showHud/showHudText
+  (expanded -> tidak tampil di panel); HUD terbaru antre di
+  hud_pending saat panel terbuka/toast aktif, flush ke pill
+  idle 1800ms setelah panel nutup (antre >6 dtk dibuang).
+  Volume/brightness/Caps/language/Wi-Fi + Test HUD semua
+  lewat queue_hud. Teks kanan pill: persen untuk volume/
+  brightness, teks penuh Caps/language/Wi-Fi; ikon preview.

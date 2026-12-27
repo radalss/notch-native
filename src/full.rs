@@ -106,6 +106,7 @@ pub struct Full {
     // Toast generik (cat reminder) + HUD
     pub toast_msg: Option<(String, String, u64)>,
     pub hud: Option<(String, f32, u64)>,
+    pub hud_pending: Option<(String, f32, u64)>, // HUD antre saat panel terbuka/toast aktif (label, frac, queued_at)
     pub last_vol: f32,
     pub caps: bool,
     pub clip_poll_at: u64,
@@ -178,7 +179,7 @@ impl Full {
             set: HashMap::new(), val: HashMap::new(),
             settings_menu: 0, settings_hwnd: 0, settings_scroll: 0.0,
             settings_drag: None, settings_mouse: (-1.0, -1.0),
-            toast_msg: None, hud: None, last_vol: -1.0, caps: false,
+            toast_msg: None, hud: None, hud_pending: None, last_vol: -1.0, caps: false,
             clip_poll_at: 0, backup_done_day: String::new(),
             ocr_pending: false, pupil: (0.0, 0.0), reminder_at: 0, prev_pomo_focus: true,
             shortcut_down: false,
@@ -882,7 +883,7 @@ impl State {
         true
     }
 
-    /* Toast cat reminder + HUD volume/caps di atas dock. */
+    /* Toast cat reminder di atas dock. HUD hanya di pill idle. */
     pub fn draw_overlays(&mut self, x: f32, w: f32, h: f32, a: f32) {
         self.draw_ghosts(a);
         if let Some((title, body, _)) = self.full.toast_msg.clone() {
@@ -895,14 +896,11 @@ impl State {
             self.txt(&truncate(&body, 52), tx + 56.0, ty + 29.0, tw - 70.0, 12.0,
                      false, (0.75, 0.75, 0.78), a);
         }
-        if let Some((label, frac, _)) = self.full.hud.clone() {
-            let tw = 240.0;
-            let tx = x + (w - tw) / 2.0;
-            let ty = h - 128.0;
-            self.rrect(tx, ty, tw, 46.0, 16.0, color(0.14, 0.14, 0.16, a * 0.98));
-            self.txt_c(&label, tx, ty + 6.0, tw, 12.5, true, (1.0, 1.0, 1.0), a);
-            self.slider(tx + 24.0, ty + 34.0, tw - 48.0, frac, a);
-        }
+        /* HUD TIDAK digambar di panel terbuka (preview
+           showHud/showHudText: if (expanded) return) — dulu
+           overlay ini menimpa seek/controls Music. HUD antre
+           di hud_pending dan tampil di pill idle setelah panel
+           nutup (flush di tick). */
     }
     /* Ghost vacuum: kartu lurus menyusut ke tombol clear/trash,
        tanpa muter (sama WebView), stagger dari waktu mulai. */
@@ -932,6 +930,21 @@ impl State {
     }
     pub fn toast(&mut self, title: &str, body: &str) {
         self.full.toast_msg = Some((title.into(), body.into(), now_tick() + 8000));
+        self.full.needs_draw = true;
+    }
+    /* HUD persis preview: hanya pill idle, 1800 ms. Panel
+       terbuka / toast notif-charge-device aktif -> antre
+       yang terbaru saja, tampil di pill setelah nutup
+       (maks umur antre 6 dtk di tick, supaya tidak basi). */
+    pub fn queue_hud(&mut self, label: String, frac: f32) {
+        let now = now_tick();
+        if self.expanded || self.toast.is_some()
+            || self.charge_toast.is_some() || self.device_toast.is_some() {
+            self.full.hud_pending = Some((label, frac, now));
+        } else {
+            self.full.hud = Some((label, frac, now + 1800));
+            self.full.hud_pending = None;
+        }
         self.full.needs_draw = true;
     }
 }
@@ -4076,14 +4089,25 @@ impl State {
                 self.full.needs_draw = true;
             }
         }
+        // Flush HUD antre: panel sudah nutup + tidak ada toast
+        // lain -> tampil di pill idle 1800 ms (preview
+        // flushPendingHud). Antre >6 dtk dibuang (basi).
+        if !self.expanded && self.toast.is_none()
+            && self.charge_toast.is_none() && self.device_toast.is_none()
+            && self.full.hud.is_none() {
+            if let Some((label, frac, queued)) = self.full.hud_pending.take() {
+                if now.saturating_sub(queued) <= 6000 {
+                    self.full.hud = Some((label, frac, now + 1800));
+                }
+                self.full.needs_draw = true;
+            }
+        }
         // HUD volume (hanya bila toggle on, default off)
         if self.full.on("hudVolume") {
             if let Some(v) = volume_get() {
                 if self.full.last_vol >= 0.0 && (v - self.full.last_vol).abs() > 0.005
                     && self.drag != Drag::Volume {
-                    self.full.hud = Some((format!("Volume {}%", (v * 100.0) as i32),
-                                          v, now + 1600));
-                        self.full.needs_draw = true;
+                    self.queue_hud(format!("Volume {}%", (v * 100.0) as i32), v);
                 }
                 self.full.last_vol = v;
             }
@@ -4093,19 +4117,16 @@ impl State {
             let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
             if caps != self.full.caps {
                 self.full.caps = caps;
-                self.full.hud = Some((
+                self.queue_hud(
                     if caps { "Caps Lock on".into() } else { "Caps Lock off".into() },
-                    if caps { 1.0 } else { 0.0 }, now + 1600));
-                self.full.needs_draw = true;
+                    if caps { 1.0 } else { 0.0 });
             }
         }
         // HUD brightness / input language / Wi-Fi (default off)
         if self.full.on("hudBrightness") {
             if let Some(b) = brightness_pct() {
                 if self.full.last_bright >= 0 && b != self.full.last_bright {
-                    self.full.hud = Some((format!("Brightness {b}%"),
-                                          b as f32 / 100.0, now + 1600));
-                        self.full.needs_draw = true;
+                    self.queue_hud(format!("Brightness {b}%"), b as f32 / 100.0);
                 }
                 self.full.last_bright = b;
             }
@@ -4116,10 +4137,7 @@ impl State {
                 let tid = GetWindowThreadProcessId(fg, None);
                 let lang = GetKeyboardLayout(tid).0 as usize as u32 & 0xFFFF;
                 if self.full.last_lang != 0 && lang != self.full.last_lang {
-                    self.full.hud = Some((
-                        format!("Input language {lang:04X}"),
-                        1.0, now + 1600));
-                        self.full.needs_draw = true;
+                    self.queue_hud(format!("Input language {lang:04X}"), 1.0);
                 }
                 self.full.last_lang = lang;
             }
@@ -4127,11 +4145,10 @@ impl State {
         if self.full.on("hudWifi") && now % 5000 < 50 {
             let ssid = wifi_ssid();
             if !self.full.last_wifi.is_empty() && ssid != self.full.last_wifi {
-                self.full.hud = Some((
+                self.queue_hud(
                     if ssid.is_empty() { "Wi-Fi disconnected".into() }
                     else { format!("Wi-Fi {ssid}") },
-                    if ssid.is_empty() { 0.0 } else { 1.0 }, now + 1600));
-                self.full.needs_draw = true;
+                    if ssid.is_empty() { 0.0 } else { 1.0 });
             }
             if !ssid.is_empty() || self.full.last_wifi.is_empty() {
                 self.full.last_wifi = ssid;
@@ -4842,7 +4859,7 @@ pub fn settings_rows(menu: usize) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.4. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.5. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -5237,8 +5254,7 @@ impl State {
             // deteksi vs tampilan bisa dibedakan saat debug.
             "testHud" => {
                 let v = volume_get().unwrap_or(0.59);
-                self.full.hud = Some((format!("Volume {}%", (v * 100.0) as i32),
-                                      v, now_tick() + 2600));
+                self.queue_hud(format!("Volume {}%", (v * 100.0) as i32), v);
             }
             "testCharge" => {
                 self.charge_queue = Some(battery().1);

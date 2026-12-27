@@ -1301,6 +1301,15 @@ impl State {
        115/130/150). Diterapkan ke seluruh pill idle (lebar,
        tinggi, padding, maskot, ring, font, eq, pill lirik);
        panel terbuka tetap ukuran terkunci preview. */
+    /* Teks kanan HUD pill idle persis preview: volume/
+       brightness persen saja, Caps/language/Wi-Fi teks penuh
+       (showHudText), bukan potongan sesudah spasi pertama. */
+    fn hud_right(label: &str) -> String {
+        if label.starts_with("Volume ") || label.starts_with("Brightness ") {
+            label.split_once(' ').map(|(_, r)| r.to_string())
+                .unwrap_or_else(|| label.to_string())
+        } else { label.to_string() }
+    }
     fn idle_scale(&self) -> f32 {
         match self.full.value("notchSize").as_str() {
             "115" => 1.15,
@@ -1354,8 +1363,7 @@ impl State {
         if self.toast.is_none() && self.charge_toast.is_none()
             && self.device_toast.is_none() {
             if let Some((label, _, _)) = self.full.hud.clone() {
-                let right = label.split_once(' ')
-                    .map(|(_, r)| r.to_string()).unwrap_or(label);
+                let right = Self::hud_right(&label);
                 let w = 52.0 + 24.0 + 10.0 + 130.0 + 10.0
                     + self.measure_text(&right, 14.0, true);
                 return w.max(IDLE_W) * sc;
@@ -2599,11 +2607,12 @@ impl State {
                        + persen/label kanan, gap 10. */
                     let sc = self.idle_scale();
                     let (label, frac, _) = self.full.hud.clone().unwrap();
-                    let icon = if label.starts_with("Brightness") { "☀" }
+                    let icon = if label.starts_with("Brightness") { "☀️" }
                         else if label.starts_with("Caps") { "⇪" }
-                        else if label.starts_with("Wi-Fi") { "≋" }
-                        else if label.starts_with("Input") { "⌨" }
-                        else if frac <= 0.0 { "🔇" } else { "🔊" };
+                        else if label.starts_with("Wi-Fi") { "📶" }
+                        else if label.starts_with("Input") { "文A" }
+                        else if frac <= 0.0 { "🔇" }
+                        else if frac < 0.5 { "🔉" } else { "🔊" };
                     let cy = h / 2.0;
                     self.text(icon, x + 26.0 * sc, cy - 11.0 * sc, 24.0 * sc,
                               17.0 * sc, false, color(1.0, 1.0, 1.0, a),
@@ -2617,8 +2626,7 @@ impl State {
                                    6.0 * sc, 3.0 * sc,
                                    color(1.0, 1.0, 1.0, a));
                     }
-                    let right = label.split_once(' ')
-                        .map(|(_, r)| r.to_string()).unwrap_or(label);
+                    let right = Self::hud_right(&label);
                     self.text(&right, bx + 140.0 * sc, cy - 10.0 * sc,
                               (w - (bx - x) - 140.0 * sc).max(30.0),
                               14.0 * sc, true, color(1.0, 1.0, 1.0, a),
