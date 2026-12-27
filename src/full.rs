@@ -470,10 +470,10 @@ pub fn brightness_pct() -> Option<i32> {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 },
                                    MONITOR_DEFAULTTOPRIMARY);
         let mut count = 0u32;
-        if GetNumberOfPhysicalMonitorsFromHMONITOR(mon, &mut count) == 0
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(mon, &mut count).is_err()
             || count == 0 { return None; }
         let mut mons = vec![PHYSICAL_MONITOR::default(); count as usize];
-        if GetPhysicalMonitorsFromHMONITOR(mon, &mut mons) == 0 {
+        if GetPhysicalMonitorsFromHMONITOR(mon, &mut mons).is_err() {
             return None;
         }
         let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
