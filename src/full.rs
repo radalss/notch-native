@@ -6016,30 +6016,27 @@ pub fn pick_file(filter: &str) -> Option<String> {
 
 /* Dialog pilih folder native (folder backup custom). */
 pub fn pick_folder() -> Option<String> {
-    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::UI::Shell::{
-        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE,
-        BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
     };
     unsafe {
-        let title: Vec<u16> = "Choose backup folder".encode_utf16().chain([0]).collect();
-        let mut bi = BROWSEINFOW {
-            lpszTitle: PCWSTR(title.as_ptr()),
-            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-            ..Default::default()
-        };
-        let pidl = SHBrowseForFolderW(&mut bi);
-        if pidl.is_null() {
-            return None;
-        }
-        let mut buf = vec![0u16; 1024];
-        let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
-        CoTaskMemFree(Some(pidl as *const std::ffi::c_void));
-        if !ok {
-            return None;
-        }
-        let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
-        if len == 0 { None } else { Some(String::from_utf16_lossy(&buf[..len])) }
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        dlg.SetTitle(w!("Choose backup folder")).ok()?;
+        dlg.Show(None).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let out = path.to_string().ok();
+        CoTaskMemFree(Some(path.as_ptr() as *const std::ffi::c_void));
+        out.filter(|v| !v.is_empty())
     }
 }
 
