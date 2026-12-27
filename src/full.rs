@@ -131,6 +131,12 @@ pub const DEFAULT_MODELS: [&str; 4] = [
     "claude-3-5-haiku-latest",
     "llama3.2",
 ];
+pub const MODELS: [[&str; 3]; 4] = [
+    ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro"],
+    ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
+    ["claude-3-5-haiku-latest", "claude-sonnet-4", "claude-opus-4"],
+    ["llama3.2", "llama3.1", "qwen2.5"],
+];
 pub const LANGS: [(&str, &str); 8] = [
     ("id", "Indonesian"), ("en", "English"), ("ar", "Arabic"),
     ("ja", "Japanese"), ("ko", "Korean"), ("zh", "Chinese"),
@@ -2288,7 +2294,7 @@ impl State {
         // 0 back,1 expand-head,2 translate-head,3 search-head,
         // 4 provider,5 model,6 key-btn,7 clear,8 attach,
         // 9 input,10 translate,11 search,12 expand,13 send
-        let head_a = x + w - pad - 36.0 * 3.0 - 16.0;
+        let head_a = x + w - pad - 36.0 * 3.0 - 16.0; // pin di head_a-44
         let form_icons = x + w - pad - 36.0 * 4.0 - 24.0;
         [
             (x + pad, 16.0, 36.0, 36.0),
@@ -2365,6 +2371,15 @@ impl State {
         self.cat(x + pad + 62.0 + slide, 34.0, 1.05, a);
         self.txt("Ask AI anything", x + pad + 88.0 + slide, 24.0, 200.0,
                  16.0, false, GREY, a);
+        // Tombol pin Ask AI (mockup v2): emas saat pinned.
+        let pin_r = (g[1].0 - 44.0, 16.0, 36.0, 36.0);
+        self.circle(pin_r.0 + 18.0, pin_r.1 + 18.0, 18.0,
+                    color(0.17, 0.17, 0.18, a), true);
+        let pc = if self.pinned { color(1.0, 0.76, 0.20, a) }
+                 else { color(0.78, 0.78, 0.80, a) };
+        self.circle(pin_r.0 + 18.0, pin_r.1 + 13.0, 5.0, pc, true);
+        self.line(pin_r.0 + 13.0, pin_r.1 + 17.0, pin_r.0 + 23.0, pin_r.1 + 17.0, 2.4, pc);
+        self.line(pin_r.0 + 18.0, pin_r.1 + 17.0, pin_r.0 + 18.0, pin_r.1 + 27.0, 2.4, pc);
         self.ai_expand_icon(g[1], a);
         self.ai_icon_btn("文A", g[2], a);
         self.ai_search_icon(g[3], a);
@@ -2382,23 +2397,7 @@ impl State {
         }
         self.input_box_r(&self.full.ai_model.clone(), "Model", "ai_model",
                          g[5].0, g[5].1, g[5].2, g[5].3, 9.0, a);
-        // Baris key tersembunyi + catatan.
-        let mut list_top = 110.0;
-        if self.full.ai_key_open {
-            let key_shown = if self.full.focus == "ai_key" {
-                self.full.ai_key.clone()
-            } else if self.full.ai_key.is_empty() {
-                String::new()
-            } else {
-                "••••••••".into()
-            };
-            self.input_box_r(&key_shown, "Paste your API key", "ai_key",
-                             x + pad + slide, 106.0, 300.0, 32.0, 9.0, a);
-            self.txt("Stored only on this PC. Sent only to the selected provider.",
-                     x + pad + 308.0 + slide, 114.0, w - pad * 2.0 - 308.0,
-                     11.5, false, GREY, a);
-            list_top = 146.0;
-        }
+        let list_top = 110.0;
         // Pesan; empty = kosong (preview).
         let tray_h = if self.full.ai_attach.is_some() { 44.0 } else { 0.0 };
         let list_bottom = self.h - 96.0 - tray_h;
@@ -2516,6 +2515,62 @@ impl State {
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         self.btn("New chat", x + w - pad - 96.0 + slide, foot_y, 96.0, 30.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        // Chooser sheet mockup v2: provider segmented, model
+        // list, API key + Save. Overlay di bawah header.
+        if self.full.ai_key_open {
+            let sx = x + pad + slide;
+            let sw = w - pad * 2.0;
+            self.rrect(x + 14.0 + slide, 56.0, w - 28.0, self.h - 68.0, 18.0,
+                       color(0.055, 0.055, 0.06, a));
+            self.rrect_stroke(x + 14.0 + slide, 56.0, w - 28.0, self.h - 68.0,
+                              18.0, color(1.0, 1.0, 1.0, a * 0.10), 1.0);
+            self.txt_c("×", x + w - pad - 24.0 + slide, 62.0, 24.0, 16.0,
+                       false, (0.78, 0.78, 0.80), a);
+            self.txt("Provider", sx, 68.0, 120.0, 12.5, false, GREY, a);
+            let pw = (sw - 24.0) / 4.0;
+            for (i, name) in PROVIDERS.iter().enumerate() {
+                let px = sx + i as f32 * (pw + 8.0);
+                let sel = i == self.full.ai_provider;
+                self.rrect(px, 86.0, pw, 34.0, 12.0, color(0.14, 0.14, 0.15, a));
+                if sel {
+                    self.rrect_stroke(px, 86.0, pw, 34.0, 12.0,
+                                      color(1.0, 0.76, 0.20, a), 1.8);
+                }
+                self.txt_c(name, px, 95.0, pw, 13.5, sel,
+                           (1.0, 1.0, 1.0), a);
+            }
+            self.txt("Model", sx, 130.0, 80.0, 12.5, false, GREY, a);
+            // Model custom tetap bisa diketik di kanan label.
+            self.input_box_r(&self.full.ai_model.clone(), "Custom model",
+                             "ai_model", sx + sw - 240.0, 124.0, 240.0, 26.0, 9.0, a);
+            for (i, m) in MODELS[self.full.ai_provider].iter().enumerate() {
+                let my = 156.0 + i as f32 * 36.0;
+                let sel = self.full.ai_model == *m;
+                self.rrect(sx, my, sw, 30.0, 11.0,
+                           if sel { color(0.17, 0.17, 0.18, a) }
+                           else { color(0.12, 0.12, 0.13, a) });
+                self.txt(m, sx + 14.0, my + 8.0, sw - 60.0, 13.5, sel,
+                         (1.0, 1.0, 1.0), a);
+                if sel {
+                    self.txt_c("✓", sx + sw - 36.0, my + 7.0, 24.0, 15.0,
+                               true, (1.0, 0.76, 0.20), a);
+                }
+            }
+            self.txt("API key", sx, 268.0, 120.0, 12.5, false, GREY, a);
+            let key_shown = if self.full.focus == "ai_key" {
+                self.full.ai_key.clone()
+            } else if self.full.ai_key.is_empty() {
+                String::new()
+            } else {
+                "••••••••".into()
+            };
+            self.input_box_r(&key_shown, "Paste your API key", "ai_key",
+                             sx, 286.0, sw - 104.0, 36.0, 11.0, a);
+            self.btn("Save", sx + sw - 92.0, 286.0, 92.0, 36.0,
+                     (1.0, 0.76, 0.20), (0.05, 0.05, 0.05), a);
+            self.txt("Stored only on this PC. Also editable in Settings > Ask AI.",
+                     sx, 330.0, sw, 11.5, false, GREY, a);
+        }
     }
 
     fn draw_clip(&mut self, x: f32, w: f32, a: f32, slide: f32) {
@@ -3595,32 +3650,60 @@ impl State {
             self.ai_search_action();
             return true;
         }
-        if hitr(g[4]) {
-            self.full.ai_provider = (self.full.ai_provider + 1) % PROVIDERS.len();
-            self.full.ai_model = DEFAULT_MODELS[self.full.ai_provider].into();
-            self.full.save();
+        if hit(cx, cy, g[1].0 - 44.0, 16.0, 36.0, 36.0) {
+            self.pinned = !self.pinned;
             return true;
         }
-        if hitr(g[5]) {
-            self.focus_field("ai_model");
-            return true;
-        }
-        if hitr(g[6]) {
-            self.full.ai_key_open = !self.full.ai_key_open;
-            if self.full.ai_key_open {
-                self.focus_field("ai_key");
+        if self.full.ai_key_open {
+            let sx = x + 34.0;
+            let sw = w - 68.0;
+            if hit(cx, cy, x + w - 58.0, 60.0, 28.0, 28.0) {
+                self.full.ai_key_open = false;
+                self.full.save();
+                return true;
             }
+            let pw = (sw - 24.0) / 4.0;
+            for i in 0..4 {
+                if hit(cx, cy, sx + i as f32 * (pw + 8.0), 86.0, pw, 34.0) {
+                    if self.full.ai_provider != i {
+                        self.full.ai_provider = i;
+                        self.full.ai_model = DEFAULT_MODELS[i].into();
+                    }
+                    self.full.save();
+                    return true;
+                }
+            }
+            if hit(cx, cy, sx + sw - 240.0, 124.0, 240.0, 26.0) {
+                self.focus_field("ai_model");
+                return true;
+            }
+            for (i, m) in MODELS[self.full.ai_provider].iter().enumerate() {
+                if hit(cx, cy, sx, 156.0 + i as f32 * 36.0, sw, 30.0) {
+                    self.full.ai_model = m.to_string();
+                    self.full.save();
+                    return true;
+                }
+            }
+            if hit(cx, cy, sx, 286.0, sw - 104.0, 36.0) {
+                self.focus_field("ai_key");
+                return true;
+            }
+            if hit(cx, cy, sx + sw - 92.0, 286.0, 92.0, 36.0) {
+                self.full.save();
+                self.full.ai_key_open = false;
+                self.focus_field("ai");
+                return true;
+            }
+            return true; // sheet modal: klik lain ditelan
+        }
+        if hitr(g[4]) || hitr(g[5]) || hitr(g[6]) {
+            self.full.ai_key_open = true;
             return true;
         }
         if hitr(g[7]) {
             // Clear: kosongkan chat, tetap di chat (beda New chat).
             self.full.ai_msgs.clear();
             self.full.page_scroll = 0.0;
-            return true;
-        }
-        if self.full.ai_key_open
-            && hit(cx, cy, x + 34.0, 106.0, 300.0, 32.0) {
-            self.focus_field("ai_key");
             return true;
         }
         // Tray lampiran: X hapus staging.
@@ -4901,6 +4984,9 @@ pub enum Row {
     Seg(&'static str, &'static str, &'static str,
         &'static [(&'static str, &'static str)]),
     Action(&'static str, &'static str),
+    AiProvider,
+    AiModel,
+    AiKey,
     Info(&'static str),
     InfoDyn(String),
 }
@@ -5038,7 +5124,9 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
             Row::Cycle("Temperature", "tempUnit", &["c", "f"]),
         ],
         7 => vec![
-            Row::Info("Provider, model and API key are set on the Ask AI page. The key is stored only on this PC and never enters backups."),
+            Row::AiProvider,
+            Row::AiModel,
+            Row::AiKey,
             Row::Toggle("Keep conversation context", "Send earlier messages with each question.", "aiKeepHistory"),
             Row::Toggle("Ask AI shortcut", "Ctrl+Alt+Space opens Ask AI.", "aiShortcut"),
             Row::Action("Clear AI chat", "clearAi"),
@@ -5116,7 +5204,7 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.14. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.15. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
@@ -5285,6 +5373,9 @@ impl State {
                 Row::Cycle(_, key, options) => self.chooser_height(key, options),
                 Row::Toggle(..) | Row::Seg(..) => 72.0,
                 Row::Action(..) => 52.0,
+                Row::AiProvider => 96.0,
+                Row::AiModel => 176.0,
+                Row::AiKey => 116.0,
                 Row::Info(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
                 Row::InfoDyn(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
             }).sum();
@@ -5388,6 +5479,70 @@ impl State {
                             bx += bw + 2.0;
                         }
                         ry += 72.0;
+                    }
+                    Row::AiProvider => {
+                        self.rrect(263.0, ry, 500.0, 86.0, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.txt("Provider", 283.0, ry + 9.0, 460.0, 15.0, true,
+                                 (1.0, 1.0, 1.0), a);
+                        let pw = (460.0 - 24.0) / 4.0;
+                        for (i, name) in PROVIDERS.iter().enumerate() {
+                            let px = 283.0 + i as f32 * (pw + 8.0);
+                            let sel = i == self.full.ai_provider;
+                            self.rrect(px, ry + 36.0, pw, 36.0, 12.0,
+                                       color(0.14, 0.14, 0.15, a));
+                            if sel {
+                                self.rrect_stroke(px, ry + 36.0, pw, 36.0, 12.0,
+                                                  color(1.0, 0.76, 0.20, a), 1.8);
+                            }
+                            self.txt_c(name, px, ry + 46.0, pw, 13.5, sel,
+                                       (1.0, 1.0, 1.0), a);
+                        }
+                        ry += 96.0;
+                    }
+                    Row::AiModel => {
+                        self.rrect(263.0, ry, 500.0, 166.0, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.txt("Model", 283.0, ry + 9.0, 200.0, 15.0, true,
+                                 (1.0, 1.0, 1.0), a);
+                        self.input_box_r(&self.full.ai_model.clone(),
+                                         "Custom model", "ai_model",
+                                         503.0, ry + 4.0, 240.0, 26.0, 9.0, a);
+                        for (i, m) in MODELS[self.full.ai_provider].iter().enumerate() {
+                            let my = ry + 40.0 + i as f32 * 40.0;
+                            let sel = self.full.ai_model == *m;
+                            self.rrect(283.0, my, 460.0, 34.0, 11.0,
+                                       if sel { color(0.17, 0.17, 0.18, a) }
+                                       else { color(0.12, 0.12, 0.13, a) });
+                            self.txt(m, 297.0, my + 9.0, 400.0, 13.5, sel,
+                                     (1.0, 1.0, 1.0), a);
+                            if sel {
+                                self.txt_c("✓", 707.0, my + 8.0, 24.0, 15.0,
+                                           true, (1.0, 0.76, 0.20), a);
+                            }
+                        }
+                        ry += 176.0;
+                    }
+                    Row::AiKey => {
+                        self.rrect(263.0, ry, 500.0, 106.0, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.txt("API key", 283.0, ry + 9.0, 460.0, 15.0, true,
+                                 (1.0, 1.0, 1.0), a);
+                        let key_shown = if self.full.focus == "ai_key" {
+                            self.full.ai_key.clone()
+                        } else if self.full.ai_key.is_empty() {
+                            String::new()
+                        } else {
+                            "••••••••".into()
+                        };
+                        self.input_box_r(&key_shown, "Paste your API key",
+                                         "ai_key", 283.0, ry + 36.0,
+                                         356.0, 36.0, 11.0, a);
+                        self.btn("Save", 651.0, ry + 36.0, 92.0, 36.0,
+                                 (1.0, 0.76, 0.20), (0.05, 0.05, 0.05), a);
+                        self.txt("Stored only on this PC. Never enters backups.",
+                                 283.0, ry + 82.0, 460.0, 11.5, false, GREY, a);
+                        ry += 116.0;
                     }
                     Row::Action(label, _) => {
                         self.btn(label, 263.0, ry, 260.0, 40.0,
@@ -5529,6 +5684,48 @@ impl State {
                         bx += widths[i] + 2.0;
                     }
                     ry += 72.0;
+                }
+                Row::AiProvider => {
+                    let pw = (460.0 - 24.0) / 4.0;
+                    for i in 0..4 {
+                        if hit(cx, cy, 283.0 + i as f32 * (pw + 8.0),
+                               ry + 36.0, pw, 36.0) {
+                            if self.full.ai_provider != i {
+                                self.full.ai_provider = i;
+                                self.full.ai_model = DEFAULT_MODELS[i].into();
+                            }
+                            self.full.save();
+                            return;
+                        }
+                    }
+                    ry += 96.0;
+                }
+                Row::AiModel => {
+                    if hit(cx, cy, 503.0, ry + 4.0, 240.0, 26.0) {
+                        self.full.focus = "ai_model";
+                        return;
+                    }
+                    for (i, m) in MODELS[self.full.ai_provider].iter().enumerate() {
+                        if hit(cx, cy, 283.0, ry + 40.0 + i as f32 * 40.0,
+                               460.0, 34.0) {
+                            self.full.ai_model = m.to_string();
+                            self.full.save();
+                            return;
+                        }
+                    }
+                    ry += 176.0;
+                }
+                Row::AiKey => {
+                    if hit(cx, cy, 283.0, ry + 36.0, 356.0, 36.0) {
+                        self.full.focus = "ai_key";
+                        return;
+                    }
+                    if hit(cx, cy, 651.0, ry + 36.0, 92.0, 36.0) {
+                        self.full.save();
+                        self.full.focus = "";
+                        return;
+                    }
+                    ry += 116.0;
                 }
                 Row::Action(_, action) => {
                     if hit(cx, cy, 263.0, ry, 260.0, 40.0) {
@@ -5781,6 +5978,21 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             });
             let _ = ReleaseCapture();
+            LRESULT(0)
+        }
+        WM_CHAR | WM_KEYDOWN => {
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                    if msg == WM_CHAR {
+                        st.full_char(wp.0 as u32);
+                    } else {
+                        st.full_key(wp.0);
+                    }
+                    st.draw_settings(hwnd);
+                }
+                }
+            });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
