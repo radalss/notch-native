@@ -180,3 +180,19 @@ preview notch-preview__5.html atas ACC Aru "build semuanya").
   multi-file, Week/Month di kolom kiri (preview di header),
   lirik aktif bold (bukan extrabold 800), error AI dideteksi
   dari awalan teks. Source-only, belum build/tes PC.
+
+## v0.5.1 (2026-12-27, compile-verified, belum tes PC)
+- Label jam arc Prayer: semua ukuran viewBox diskala sc
+  (font efektif 9,6px, teks 25,2px terukur preview 09:13)
+  + halo stroke preview + jaga jarak antar-label; expand
+  sc=inner_w/280. Dulu font 11,5 tidak diskala -> menumpuk.
+- Transisi ganti halaman: crossfade halaman lama keluar
+  -dir*16 + baru masuk +dir*22, .36 dtk, arah posisi dock,
+  judul header + warna ikon/label dock + pin ikut; clip panel.
+- HUD charge/device tidak muncul di PC Aru (toggle nyala):
+  enumerasi Bluetooth thread terpisah timeout 2,5 dtk (audio/
+  USB tidak tertahan), baseline reset saat toggle dinyalakan,
+  ACLineStatus 255 ditangani, tombol Test charge/device
+  animation di Settings > HUD & popups, versi terlihat
+  About/tray (toggle ada sejak v0.4.7, toast baru v0.5.0;
+  exe lama yang masih jalan gejalanya persis ini).
