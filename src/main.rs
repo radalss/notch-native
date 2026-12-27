@@ -1156,8 +1156,17 @@ impl State {
        tidak masuk key supaya hover tidak berkedip. */
     fn grad_target(&self) -> Option<(f32, f32, f32)> {
         if !self.media.available { return None; }
-        self.media.art.as_ref().and_then(|a| a.color)
-            .map(|(r, g, b)| (r as f32, g as f32, b as f32))
+        // Fallback warna accent kalau album art tidak ada,
+        // supaya gradasi tetap kelihatan.
+        let c = self.media.art.as_ref().and_then(|a| a.color)
+            .map(|(r, g, b)| (r as f32, g as f32, b as f32));
+        c.or_else(|| Some(match self.full.value("accent").as_str() {
+            "gold" => (255.0, 194.0, 51.0),
+            "blue" => (10.0, 132.0, 255.0),
+            "green" => (48.0, 209.0, 88.0),
+            "purple" => (191.0, 90.0, 242.0),
+            _ => (251.0, 79.0, 107.0),
+        }))
     }
     fn grad_update(&mut self, now: u64) {
         let target = self.grad_target();
@@ -1193,12 +1202,12 @@ impl State {
     fn draw_gradient_layer(&self, x: f32, top_y: f32, w: f32, h: f32,
                            radius: f32, rgb: (f32, f32, f32), opacity: f32) {
         if opacity <= 0.003 { return; }
-        let f = 0.62f32;
+        let f = 0.85f32;
         let (r, g, b) = (rgb.0 * f / 255.0, rgb.1 * f / 255.0, rgb.2 * f / 255.0);
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: color(r, g, b, 0.19 * opacity) },
-            D2D1_GRADIENT_STOP { position: 0.38, color: color(r, g, b, 0.085 * opacity) },
-            D2D1_GRADIENT_STOP { position: 0.62, color: color(r, g, b, 0.025 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.0, color: color(r, g, b, 0.34 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.38, color: color(r, g, b, 0.16 * opacity) },
+            D2D1_GRADIENT_STOP { position: 0.62, color: color(r, g, b, 0.05 * opacity) },
             D2D1_GRADIENT_STOP { position: 0.82, color: color(r, g, b, 0.0) },
         ];
         unsafe {
@@ -1206,10 +1215,10 @@ impl State {
             if let Ok(coll) = rt.CreateGradientStopCollection(
                 &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
                 let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: Vector2 { X: x + w / 2.0, Y: h * 1.34 },
+                    center: Vector2 { X: x + w / 2.0, Y: top_y + (h - top_y) * 1.12 },
                     gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
                     radiusX: w * 1.12,
-                    radiusY: h * 1.90,
+                    radiusY: h * 1.45,
                 };
                 if let Ok(brush) = rt.CreateRadialGradientBrush(&props, None, &coll) {
                     self.rt.FillRoundedRectangle(
