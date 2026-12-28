@@ -126,13 +126,13 @@ pub struct Full {
 
 pub const PROVIDERS: [&str; 4] = ["Gemini", "OpenAI", "Claude", "Ollama"];
 pub const DEFAULT_MODELS: [&str; 4] = [
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
     "gpt-4o-mini",
     "claude-3-5-haiku-latest",
     "llama3.2",
 ];
 pub const MODELS: [[&str; 3]; 4] = [
-    ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro"],
+    ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"],
     ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
     ["claude-3-5-haiku-latest", "claude-sonnet-4", "claude-opus-4"],
     ["llama3.2", "llama3.1", "qwen2.5"],
@@ -265,7 +265,7 @@ impl Full {
                         }
                     }
                     "ai_provider" => f.ai_provider = v.parse().unwrap_or(0).min(3),
-                    "ai_model" => f.ai_model = v,
+                    "ai_model" => f.ai_model = if v == "gemini-2.0-flash" || v == "gemini-2.5-flash" { DEFAULT_MODELS[0].into() } else { v },
                     "ai_key" => f.ai_key = v,
                     "tr_from" => f.tr_from = v.parse().unwrap_or(0).min(7),
                     "tr_to" => f.tr_to = v.parse().unwrap_or(1).min(7),
@@ -4708,10 +4708,10 @@ pub fn ai_error(json: &str, who: &str) -> String {
         let tag = json_string(json, "status")
             .or_else(|| json_string(json, "type"))
             .map(|s| format!(" [{s}]")).unwrap_or_default();
-        return format!("{who} error{tag}: {}", truncate(&msg, 220));
+        return format!("{who} error{tag}: {}", truncate(&msg, 2000));
     }
     if let Some(msg) = json_string(json, "error") {
-        return format!("{who} error: {}", truncate(&msg, 220));
+        return format!("{who} error: {}", truncate(&msg, 2000));
     }
     // Gemini menolak/menghentikan tanpa teks: tampilkan alasannya.
     if let Some(reason) = json_string(json, "blockReason") {
@@ -4725,7 +4725,7 @@ pub fn ai_error(json: &str, who: &str) -> String {
     // Terakhir: potongan respons asli, bukan tebakan generik.
     let raw: String = json.chars().filter(|c| !c.is_control())
         .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("{who} returned no text. Response: {}", truncate(&raw, 220))
+    format!("{who} returned no text. Response: {}", truncate(&raw, 2000))
 }
 
 /* OCR lokal Windows (Windows.Media.Ocr, mesin yang sama dengan
