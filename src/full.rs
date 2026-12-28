@@ -2744,8 +2744,8 @@ impl State {
                     let start16 = Self::note_utf16(&note, sel_lo);
                     let len16 = Self::note_utf16(&note, sel_hi) - start16;
                     if layout.HitTestTextRange(start16, len16, ex + 14.0, 64.0,
-                                               Some(rects.as_mut_ptr()),
-                                               64, &mut count).is_ok() {
+                                               Some(&mut rects[..]),
+                                               &mut count).is_ok() {
                         for r in &rects[..(count as usize).min(64)] {
                             self.rrect(r.left - 1.0, r.top,
                                        r.width + 2.0, r.height, 3.0,
@@ -3040,8 +3040,8 @@ impl State {
             return note.len();
         };
         unsafe {
-            let mut trailing = BOOL(0);
-            let mut inside = BOOL(0);
+            let mut trailing = windows::core::BOOL(0);
+            let mut inside = windows::core::BOOL(0);
             let mut m = DWRITE_HIT_TEST_METRICS::default();
             if layout.HitTestPoint(cx - ex - 14.0, cy - 64.0,
                                    &mut trailing, &mut inside, &mut m).is_ok() {
