@@ -3650,18 +3650,23 @@ impl State {
             self.ai_go_back();
             return true;
         }
-        if hitr(g[1]) || hitr(g[12]) {
+        // Ikon header saja di sini; ikon form (g[10..12]) dicek
+        // setelah sheet chooser: sheet modal menutupi form, dan
+        // tombol Save sheet (y286) tumpang tindih ikon search/
+        // expand form (form_y=h-88) — klik Save dulu kena expand
+        // sehingga chat collapse ke pill lalu hilang ke atas.
+        if hitr(g[1]) {
             // Expand di chat = collapse ke pill.
             self.full.ai_chat = false;
             self.hover_hold_w = 720.0;
             self.hover_hold_h = FULL_H;
             return true;
         }
-        if hitr(g[2]) || hitr(g[10]) {
+        if hitr(g[2]) {
             self.ai_translate_action();
             return true;
         }
-        if hitr(g[3]) || hitr(g[11]) {
+        if hitr(g[3]) {
             self.ai_search_action();
             return true;
         }
@@ -3675,6 +3680,7 @@ impl State {
             if hit(cx, cy, x + w - 58.0, 60.0, 28.0, 28.0) {
                 self.full.ai_key_open = false;
                 self.full.save();
+                self.focus_field("ai");
                 return true;
             }
             let pw = (sw - 24.0) / 4.0;
@@ -3710,6 +3716,21 @@ impl State {
                 return true;
             }
             return true; // sheet modal: klik lain ditelan
+        }
+        // Ikon form translate/search/expand (setelah sheet).
+        if hitr(g[10]) {
+            self.ai_translate_action();
+            return true;
+        }
+        if hitr(g[11]) {
+            self.ai_search_action();
+            return true;
+        }
+        if hitr(g[12]) {
+            self.full.ai_chat = false;
+            self.hover_hold_w = 720.0;
+            self.hover_hold_h = FULL_H;
+            return true;
         }
         if hitr(g[4]) || hitr(g[5]) || hitr(g[6]) {
             self.full.ai_key_open = true;
