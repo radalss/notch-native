@@ -2225,6 +2225,9 @@ impl State {
                      x + pad + slide, list_top + 22.0, w - pad * 2.0, 12.0, false, GREY, a);
             return;
         }
+        let max_scroll = (events.len() as f32 * 42.0
+            - (bottom - list_top)).max(0.0);
+        self.full.page_scroll = self.full.page_scroll.clamp(0.0, max_scroll);
         unsafe {
             self.rt.PushAxisAlignedClip(
                 &rect(x + pad, list_top, w - pad * 2.0, bottom - list_top),
@@ -2624,6 +2627,9 @@ impl State {
                        true, (1.0, 1.0, 1.0), a);
             return;
         }
+        let max_scroll = (items.len() as f32 * 46.0
+            - (bottom - list_top)).max(0.0);
+        self.full.page_scroll = self.full.page_scroll.clamp(0.0, max_scroll);
         unsafe {
             self.rt.PushAxisAlignedClip(
                 &rect(x + pad, list_top, w - pad * 2.0, bottom - list_top),
@@ -2696,6 +2702,11 @@ impl State {
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         let list_top = 94.0;
         let bottom = self.content_bottom();
+        // Clamp scroll: tanpa ini scroll ke atas bikin daftar
+        // notes hilang ke atas clip (page_scroll tak terbatas).
+        let max_scroll = (self.full.notes.len() as f32 * 42.0
+            - (bottom - list_top)).max(0.0);
+        self.full.page_scroll = self.full.page_scroll.clamp(0.0, max_scroll);
         unsafe {
             self.rt.PushAxisAlignedClip(
                 &rect(x + pad, list_top, side_w, bottom - list_top),
