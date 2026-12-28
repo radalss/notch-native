@@ -2734,7 +2734,8 @@ impl State {
                 if b0 > a0 || (sel_lo <= le && sel_hi > le) {
                     let pre = &line_s[..a0 - ls];
                     let mid = &line_s[a0 - ls..b0 - ls];
-                    let hx = ex + 14.0 + self.measure_text(pre, 14.5, false);
+                    let hx = self.note_line_x(ex, ew, line_s)
+                        + self.measure_text(pre, 14.5, false);
                     let mut hw = self.measure_text(mid, 14.5, false);
                     if sel_hi > le { hw += 8.0; }
                     self.rrect(hx - 1.0, 62.0 + li as f32 * 20.0,
@@ -2745,18 +2746,25 @@ impl State {
             }
         }
         if note.is_empty() {
-            self.txt("Write a quick note… saved automatically on this PC.",
-                     ex + 14.0, 64.0, ew - 28.0, 13.5, false, GREY, a);
+            self.text_wrap_c("Write a quick note… saved automatically on this PC.",
+                             ex + 14.0, 64.0, ew - 28.0, 13.5, false,
+                             color(GREY.0, GREY.1, GREY.2, a));
         } else {
-            self.text_wrap(&note, ex + 14.0, 64.0, ew - 28.0, 14.5, false,
-                           color(1.0, 1.0, 1.0, a));
+            // Rata tengah; baris wrap panjang aproksimasi caret-nya.
+            self.text_wrap_c(&note, ex + 14.0, 64.0, ew - 28.0, 14.5, false,
+                             color(1.0, 1.0, 1.0, a));
         }
-        if self.full.focus == "note" && (now_tick() / 530) % 2 == 0 {
+        // Pause animasi kedip saat block teks: caret solid.
+        if self.full.focus == "note"
+            && ((now_tick() / 530) % 2 == 0 || self.drag == Drag::NoteSelect) {
             let caret = self.note_clamp(self.full.note_caret);
             let before = &note[..caret];
             let lines = before.matches('\n').count() as f32;
             let last = before.rsplit('\n').next().unwrap_or("");
-            let cx = ex + 14.0 + self.measure_text(last, 14.5, false).min(ew - 40.0);
+            let full_line = note[before.len() - last.len()..]
+                .split('\n').next().unwrap_or("");
+            let cx = self.note_line_x(ex, ew, full_line)
+                + self.measure_text(last, 14.5, false).min(ew - 40.0);
             let cyy = 64.0 + lines * 20.0;
             self.line(cx, cyy, cx, cyy + 18.0, 1.6, color(1.0, 1.0, 1.0, a));
         }
@@ -2963,6 +2971,41 @@ impl State {
                 }
             }
         }
+    }
+
+    /* Teks editor rata tengah: x awal baris = tengah editor
+       (baris kepanjangan yang wrap tetap rata kiri). */
+    pub fn note_line_x(&self, ex: f32, ew: f32, line: &str) -> f32 {
+        let lw = self.measure_text(line, 14.5, false);
+        if lw <= ew - 28.0 { ex + (ew - lw) / 2.0 } else { ex + 14.0 }
+    }
+
+    /* Offset byte terdekat dari titik mouse di editor Quick Notes
+       (per baris logis; baris wrap panjang aproksimasi). Dipakai
+       klik kursor + drag block teks; titik di luar editor di-clamp
+       ke baris/karakter terdekat supaya drag keluar tetap mulus. */
+    pub fn note_offset_at(&self, cx: f32, cy: f32) -> usize {
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        let pad = 26.0;
+        let side_w = if self.page_full { 188.0 } else { 148.0 };
+        let ex = x + pad + side_w + 12.0;
+        let note = self.full.notes.get(self.full.note_idx)
+            .cloned().unwrap_or_default();
+        let lines: Vec<&str> = note.split('\n').collect();
+        let li = ((((cy - 64.0) / 20.0).floor() as i32).max(0) as usize)
+            .min(lines.len() - 1);
+        let line_s = lines[li];
+        let off: usize = lines[..li].iter().map(|l| l.len() + 1).sum();
+        let ew = self.w - pad * 2.0 - side_w - 12.0;
+        let tx = cx - self.note_line_x(ex, ew, line_s);
+        let mut best = 0usize;
+        let mut best_d = f32::MAX;
+        for (bi, _) in line_s.char_indices()
+            .chain(std::iter::once((line_s.len(), ' '))) {
+            let d = (self.measure_text(&line_s[..bi], 14.5, false) - tx).abs();
+            if d < best_d { best_d = d; best = bi; }
+        }
+        off + best
     }
 
     pub fn full_click(&mut self, cx: f32, cy: f32) -> bool {
@@ -3475,30 +3518,18 @@ impl State {
                 }
                 if cx >= ex && cy >= 52.0 && cy < by {
                     self.focus_field("note");
-                    // Klik memindah kursor ke posisi terdekat
-                    // (per baris logis; baris wrap panjang aproksimasi).
-                    let note = self.full.notes.get(self.full.note_idx)
-                        .cloned().unwrap_or_default();
-                    let li = (((cy - 64.0) / 20.0).floor() as i32).max(0) as usize;
-                    let mut off = 0usize;
-                    let mut placed = note.len();
-                    for (i, line_s) in note.split('\n').enumerate() {
-                        if i == li {
-                            let tx = cx - ex - 14.0;
-                            let mut best = 0usize;
-                            let mut best_d = f32::MAX;
-                            for (bi, _) in line_s.char_indices()
-                                .chain(std::iter::once((line_s.len(), ' '))) {
-                                let d = (self.measure_text(&line_s[..bi], 14.5, false) - tx).abs();
-                                if d < best_d { best_d = d; best = bi; }
-                            }
-                            placed = off + best;
-                            break;
-                        }
-                        off += line_s.len() + 1;
-                    }
+                    // Klik memindah kursor; tahan+drag = block teks
+                    // (anchor di titik tekan, caret ikut mouse).
+                    // Shift+klik memperluas seleksi dari anchor lama.
+                    let placed = self.note_offset_at(cx, cy);
                     self.full.note_caret = placed;
-                    self.full.note_anchor = placed;
+                    if unsafe { GetAsyncKeyState(0x10) } >= 0 {
+                        self.full.note_anchor = placed;
+                    }
+                    self.drag = Drag::NoteSelect;
+                    // Pause animasi: slide halaman dibekukan supaya
+                    // teks tidak bergerak di bawah mouse saat block.
+                    self.page_t = 1.0;
                     return true;
                 }
                 false

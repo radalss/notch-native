@@ -105,6 +105,7 @@ enum Drag {
     ListScroll,
     DockScroll,
     LyricScroll,
+    NoteSelect, // drag block teks di editor Quick Notes
 }
 
 struct State {
@@ -3943,6 +3944,12 @@ impl State {
                 }
             }
             Drag::ListScroll | Drag::DockScroll => self.full_drag(cx, cy),
+            Drag::NoteSelect => {
+                // Anchor tetap di titik tekan, caret mengikuti mouse
+                // (capture aktif, jadi drag keluar editor tetap jalan).
+                self.full.note_caret = self.note_offset_at(cx, cy);
+                self.full.needs_draw = true;
+            }
             Drag::None => {}
         }
     }
