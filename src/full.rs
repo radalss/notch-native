@@ -747,6 +747,25 @@ impl State {
         self.rrect(x, y, w, h, h / 2.0, color(bg.0, bg.1, bg.2, a));
         self.txt_c(label, x, y + h / 2.0 - 8.0, w, 13.0, true, fg, a);
     }
+    // Pill dengan icon vektor 16px (glyph ⊕/✎ di font terlalu kecil).
+    // kind: 0 = lingkaran+plus, 1 = pensil. text_w perkiraan lebar label 13px bold.
+    pub fn btn_icon(&self, kind: u8, label: &str, text_w: f32, x: f32, y: f32,
+                    w: f32, h: f32, bg: (f32, f32, f32),
+                    fg: (f32, f32, f32), a: f32) {
+        self.rrect(x, y, w, h, h / 2.0, color(bg.0, bg.1, bg.2, a));
+        let total = 16.0 + 6.0 + text_w;
+        let ix = x + (w - total) / 2.0;
+        let cy = y + h / 2.0;
+        let c = color(fg.0, fg.1, fg.2, a);
+        if kind == 0 {
+            self.circle(ix + 8.0, cy, 8.0, c, false);
+            self.rrect(ix + 4.0, cy - 0.9, 8.0, 1.8, 0.9, c);
+            self.rrect(ix + 7.1, cy - 4.0, 1.8, 8.0, 0.9, c);
+        } else {
+            self.txt_c("✎", ix - 2.0, cy - 10.0, 20.0, 17.0, false, fg, a);
+        }
+        self.txt(label, ix + 22.0, cy - 8.0, text_w + 4.0, 13.0, true, fg, a);
+    }
     pub fn input_box(&self, value: &str, placeholder: &str, field: &str,
                      x: f32, y: f32, w: f32, h: f32, a: f32) {
         self.input_box_r(value, placeholder, field, x, y, w, h, 12.0, a);
@@ -1595,11 +1614,13 @@ impl State {
         self.txt(&sub, lx, top + 56.0, lw, 14.0, false, GREY, a);
         // Pill Add Task / Edit Task.
         let add_w = if lw > 180.0 { 108.0 } else { 76.0 };
-        self.btn(if lw > 180.0 { "⊕ Add Task" } else { "⊕ Add" },
+        self.btn_icon(0, if lw > 180.0 { "Add Task" } else { "Add" },
+                 if lw > 180.0 { 58.0 } else { 30.0 },
                  lx, top + 84.0, add_w, 32.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         let edit_on = self.full.todo_sel.is_some() || self.full.todo_edit.is_some();
-        self.btn(if lw > 180.0 { "✎ Edit Task" } else { "✎ Edit" },
+        self.btn_icon(1, if lw > 180.0 { "Edit Task" } else { "Edit" },
+                 if lw > 180.0 { 56.0 } else { 32.0 },
                  lx + add_w + 9.0, top + 84.0, add_w, 32.0,
                  (0.17, 0.17, 0.18),
                  if edit_on { (1.0, 1.0, 1.0) } else { (0.45, 0.45, 0.47) }, a);
@@ -5182,7 +5203,7 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
             Row::Action("Clear clipboard history", "clearClip"),
         ],
         _ => vec![
-            Row::Info("Notch Island — native v0.5.18. Free, made by Aru."),
+            Row::Info("Notch Island — native v0.5.19. Free, made by Aru."),
             Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
             Row::Action("Exit Notch Island", "exit"),
         ],
