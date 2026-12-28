@@ -5406,7 +5406,7 @@ pub enum Row {
 // bukan cycle satu-satu. Label tampil per key.
 pub fn chooser_label(key: &str, val: &str) -> String {
     match (key, val) {
-        ("notchSize", "auto") => "Auto".into(),
+        ("notchSize", "auto") => "Auto (display)".into(),
         ("notchSize", v) => format!("{v}%"),
         ("catSize", v) => format!("{v}%"),
         ("lyricOffset", "0") => "Off".into(),
@@ -5626,7 +5626,8 @@ impl State {
     fn raise_settings(&mut self, hwnd: HWND) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 816, 728,
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0,
+                                 settings_phys_w(), settings_phys_h(),
                                  SWP_NOMOVE | SWP_SHOWWINDOW);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
@@ -5665,11 +5666,13 @@ impl State {
                 ..Default::default()
             };
             let _ = GetMonitorInfoW(monitor, &mut mi);
-            let sx = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - 816) / 2;
-            let sy = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - 728) / 2;
+            // Fisik = logis 816x728 x skala universal, tengah work area.
+            let (sw, sh) = (settings_phys_w(), settings_phys_h());
+            let sx = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - sw) / 2;
+            let sy = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - sh) / 2;
             if let Ok(hwnd) = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST, class, w!("Settings — Notch Island"),
-                WS_POPUP, sx, sy, 816, 728, None, None, Some(hinst), None,
+                WS_POPUP, sx, sy, sw, sh, None, None, Some(hinst), None,
             ) {
                 self.full.settings_hwnd = hwnd.0 as isize;
                 SETTINGS_HWND.with(|c| c.set(self.full.settings_hwnd));
@@ -5707,9 +5710,11 @@ impl State {
 
     pub fn draw_settings(&mut self, hwnd: HWND) {
         unsafe {
-            let rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+            let rc = RECT { left: 0, top: 0, right: self.dib_w, bottom: self.dib_h };
             let _ = self.rt.BindDC(self.mem_dc, &rc);
             self.rt.BeginDraw();
+            // Layout logis 816x728 tetap, presentasi diskalakan universal.
+            self.rt.SetTransform(&scale_matrix(ui_scale()));
             self.rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
             let a = 1.0f32;
             self.rrect(0.0, 0.0, 816.0, 728.0, 18.0,
@@ -5979,10 +5984,10 @@ impl State {
             // Alpha paksa area settings (layered)
             if !self.bits.is_null() {
                 let px = std::slice::from_raw_parts_mut(
-                    self.bits, (WIN_W * WIN_H) as usize);
-                for yy in 0..728usize {
-                    for xx in 0..816usize {
-                        let p = &mut px[yy * WIN_W as usize + xx];
+                    self.bits, (self.dib_w * self.dib_h) as usize);
+                for yy in 0..settings_phys_h().min(self.dib_h) as usize {
+                    for xx in 0..settings_phys_w().min(self.dib_w) as usize {
+                        let p = &mut px[yy * self.dib_w as usize + xx];
                         if *p >> 24 == 0 {
                             *p |= 0xF8 << 24;
                         }
@@ -5992,7 +5997,7 @@ impl State {
             let screen = GetDC(None);
             let mut dst = POINT { x: 0, y: 0 };
             let mut src = POINT { x: 0, y: 0 };
-            let mut size = SIZE { cx: 816, cy: 728 };
+            let mut size = SIZE { cx: settings_phys_w(), cy: settings_phys_h() };
             let mut wr = RECT::default();
             let _ = GetWindowRect(hwnd, &mut wr);
             dst.x = wr.left;
@@ -6316,19 +6321,31 @@ pub fn set_autostart(on: bool) {
 
 pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        // WM_DPICHANGED: scaling berubah (mis. 125%) — ukuran
-        // tetap 816x728 di posisi saran sistem, pane kanan
-        // tidak menyusut/kepotong (v0.4.2).
+        // WM_DPICHANGED: skala universal dihitung ulang dari
+        // monitor/DPI baru (apply_ui_scale me-resize Settings
+        // ini juga); posisi saran sistem dipakai sebagai awal.
         0x02E0 => {
             let suggested = &*(lp.0 as *const RECT);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST),
-                                 suggested.left, suggested.top, 816, 728,
-                                 SWP_NOACTIVATE | SWP_NOZORDER);
+            let (sx, sy) = (suggested.left, suggested.top);
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        let main = HWND(st.main_hwnd as *mut std::ffi::c_void);
+                        st.apply_ui_scale(main);
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST),
+                                             sx, sy, settings_phys_w(),
+                                             settings_phys_h(),
+                                             SWP_NOACTIVATE | SWP_NOZORDER);
+                        st.draw_settings(hwnd);
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let cx = (lp.0 & 0xFFFF) as i16 as f32;
-            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+            // Fisik -> logis 816x728 (skala universal).
+            let cx = (lp.0 & 0xFFFF) as i16 as f32 / ui_scale();
+            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / ui_scale();
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
@@ -6356,8 +6373,8 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
-                    let (mx2, my2) = ((lp.0 & 0xFFFF) as i16 as f32,
-                                      ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+                    let (mx2, my2) = ((lp.0 & 0xFFFF) as i16 as f32 / ui_scale(),
+                                      ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / ui_scale());
                     if st.full.settings_mouse != (mx2, my2) {
                         st.full.settings_mouse = (mx2, my2);
                         if st.full.settings_drag.is_none() {
@@ -6368,8 +6385,8 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
                         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST),
-                            pt.x - ox, pt.y - oy, 816, 728,
-                            SWP_NOACTIVATE);
+                            pt.x - ox, pt.y - oy, settings_phys_w(),
+                            settings_phys_h(), SWP_NOACTIVATE);
                     }
                 }
                 }

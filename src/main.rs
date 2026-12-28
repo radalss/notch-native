@@ -18,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use windows::core::{w, HSTRING, Interface, Result, PCWSTR};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -32,7 +32,7 @@ use windows::Win32::System::Power::GetSystemPowerStatus;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
-use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,6 +40,66 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 // Ukuran logis sama dengan Notch Island (panel 494, dock 252).
 const WIN_W: i32 = 900;
 const WIN_H: i32 = 760;
+/* Ukuran logis Settings (detach), sama preview. */
+pub const SET_W: f32 = 816.0;
+pub const SET_H: f32 = 728.0;
+
+/* Skala universal ikut resolusi + DPI monitor tempat pill
+   berada. Seluruh UI digambar di koordinat logis tetap
+   (900x760, panel 680x364, Settings 816x728 — terkunci
+   mockup), lalu dipresentasikan diskalakan: jendela + DIB
+   fisik = logis x skala, D2D SetTransform(skala), mouse
+   dibagi skala sebelum hit-test. Jadi proporsi di layar
+   sama di semua resolusi dan teks tetap tajam (bukan
+   bitmap di-stretch).
+   Referensi desain 1920x1080 @100%: skala 1 persis seperti
+   dulu. Rumus: skala = (DPI/96) x fit, fit = min(lebar
+   logis/1920, tinggi logis/1080) dibatasi 0,75..1,5 supaya
+   di layar kecil teks tidak kekecilan dan di layar besar
+   pill tidak raksasa. Contoh: 1366x768@100% -> 0,75
+   (pill 210x55 jadi 158x41, dulu kegedean), 1280x720 -> 0,75,
+   1920x1080@125% -> 1,0, 2560x1440@100% -> 1,33,
+   3840x2160@200% -> 2,0. Setting Notch size 115/130/150
+   tetap pengali relatif di atas skala ini (pill idle saja). */
+fn compute_ui_scale(phys_w: i32, phys_h: i32, dpi: u32) -> f32 {
+    if phys_w <= 0 || phys_h <= 0 { return 1.0; }
+    let dpi_f = (dpi.max(48) as f32 / 96.0).clamp(0.5, 3.0);
+    let logical_w = phys_w as f32 / dpi_f;
+    let logical_h = phys_h as f32 / dpi_f;
+    let fit = (logical_w / 1920.0).min(logical_h / 1080.0).clamp(0.75, 1.5);
+    (dpi_f * fit).clamp(0.6, 2.5)
+}
+thread_local! {
+    /* Di Cell terpisah seperti SETTINGS_HWND: wndproc membaca
+       skala untuk membagi koordinat mouse tanpa borrow STATE. */
+    static UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+pub fn ui_scale() -> f32 { UI_SCALE.with(|c| c.get()) }
+fn set_ui_scale(v: f32) { UI_SCALE.with(|c| c.set(v)); }
+/* Ukuran fisik (piksel layar) dari ukuran logis. */
+pub fn scaled(v: f32) -> i32 { (v * ui_scale()).round().max(1.0) as i32 }
+pub fn win_phys_w() -> i32 { scaled(WIN_W as f32) }
+pub fn win_phys_h() -> i32 { scaled(WIN_H as f32) }
+pub fn settings_phys_w() -> i32 { scaled(SET_W) }
+pub fn settings_phys_h() -> i32 { scaled(SET_H) }
+/* Skala untuk monitor tertentu + DPI-nya (0 = tidak tahu). */
+unsafe fn monitor_ui_scale(monitor: HMONITOR, dpi: u32) -> (f32, MONITORINFO) {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let _ = GetMonitorInfoW(monitor, &mut mi);
+    let dpi = if dpi > 0 { dpi } else {
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        dx
+    };
+    (compute_ui_scale(mi.rcMonitor.right - mi.rcMonitor.left,
+                      mi.rcMonitor.bottom - mi.rcMonitor.top, dpi), mi)
+}
+fn scale_matrix(s: f32) -> Matrix3x2 {
+    Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 }
+}
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
 pub const VERSION: &str = env!("CARGO_PKG_VERSION"); // ikut Cargo.toml, terlihat di About + tray
@@ -122,6 +182,9 @@ struct State {
     mem_dc: HDC,
     dib: HBITMAP,
     bits: *mut u32,
+    dib_w: i32, // ukuran fisik DIB = 900 x skala universal
+    dib_h: i32,
+    scale_at: u64, // cek ulang resolusi/DPI terakhir (tick)
     layered_fallback: bool,
     w: f32,
     h: f32,
@@ -2702,9 +2765,11 @@ impl State {
         let idle_h = self.idle_h();
         let open = ((h - idle_h) / (self.open_size().1 - idle_h).max(1.0)).clamp(0.0, 1.0);
         unsafe {
-            let rc = RECT { left: 0, top: 0, right: WIN_W, bottom: WIN_H };
+            let rc = RECT { left: 0, top: 0, right: self.dib_w, bottom: self.dib_h };
             let _ = self.rt.BindDC(self.mem_dc, &rc);
             self.rt.BeginDraw();
+            // Koordinat logis tetap; presentasi diskalakan universal.
+            self.rt.SetTransform(&scale_matrix(ui_scale()));
             self.rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
             let radius = 30.0 * self.idle_scale() + (40.0 - 30.0 * self.idle_scale()) * open; // radius bawah idle 30 preview
             // Appearance: Glass = permukaan tembus cahaya,
@@ -3261,17 +3326,19 @@ impl State {
             let _ = self.rt.EndDraw(None, None);
 
             if !self.bits.is_null() {
-                let px = std::slice::from_raw_parts_mut(self.bits, (WIN_W * WIN_H) as usize);
-                let cx = WIN_W / 2;
-                let cy = (h / 2.0) as i32;
-                let center = px[(cy * WIN_W + cx) as usize];
+                let sc = ui_scale();
+                let (pw, ph) = (self.dib_w, self.dib_h);
+                let px = std::slice::from_raw_parts_mut(self.bits, (pw * ph) as usize);
+                let cx = pw / 2;
+                let cy = ((h * sc / 2.0) as i32).clamp(0, ph - 1);
+                let center = px[(cy * pw + cx) as usize];
                 if center >> 24 == 0 {
-                    let x0 = x.max(0.0) as i32;
-                    let x1 = (x + w).min(WIN_W as f32) as i32;
-                    let y1 = h.min(WIN_H as f32) as i32;
+                    let x0 = (x * sc).max(0.0) as i32;
+                    let x1 = ((x + w) * sc).min(pw as f32) as i32;
+                    let y1 = (h * sc).min(ph as f32) as i32;
                     for yy in 0..y1 {
                         for xx in x0..x1 {
-                            let p = &mut px[(yy * WIN_W + xx) as usize];
+                            let p = &mut px[(yy * pw + xx) as usize];
                             if *p >> 24 == 0 { *p |= 0xF5 << 24; }
                         }
                     }
@@ -3286,7 +3353,7 @@ impl State {
             let screen = GetDC(None);
             let mut dst = POINT { x: 0, y: 0 };
             let mut src = POINT { x: 0, y: 0 };
-            let mut size = SIZE { cx: WIN_W, cy: WIN_H };
+            let mut size = SIZE { cx: self.dib_w, cy: self.dib_h };
             let mut wr = RECT::default();
             let _ = GetWindowRect(hwnd, &mut wr);
             dst.x = wr.left;
@@ -3311,16 +3378,106 @@ impl State {
         }
     }
 
+    /* Rect pill di koordinat layar FISIK (hover/hit-test global):
+       ukuran logis x skala universal. */
     fn pill_rect(&self, hwnd: HWND) -> (f32, f32, f32, f32) {
         let mut wr = RECT::default();
         unsafe {
             let _ = GetWindowRect(hwnd, &mut wr);
         }
-        let x = wr.left as f32 + (WIN_W as f32 - self.w) / 2.0;
-        (x, wr.top as f32, self.w, self.h)
+        let sc = ui_scale();
+        let x = wr.left as f32 + (WIN_W as f32 - self.w) / 2.0 * sc;
+        (x, wr.top as f32, self.w * sc, self.h * sc)
+    }
+
+    /* Terapkan skala universal monitor saat ini bila berubah
+       (resolusi/DPI/monitor berubah): buat ulang DIB fisik,
+       resize + pusatkan jendela di atas monitor itu, resize
+       Settings yang terbuka (posisi dipertahankan, di-clamp
+       ke work area). Return true bila skala berubah. */
+    fn apply_ui_scale(&mut self, hwnd: HWND) -> bool {
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let (new_scale, mi) = monitor_ui_scale(monitor, GetDpiForWindow(hwnd));
+            if (new_scale - ui_scale()).abs() < 0.002 {
+                return false;
+            }
+            let old_scale = ui_scale();
+            set_ui_scale(new_scale);
+            let (pw, ph) = (win_phys_w(), win_phys_h());
+            // DIB baru dulu; gagal = kembali ke skala lama.
+            let mem_dc = CreateCompatibleDC(None);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = pw;
+            bmi.bmiHeader.biHeight = -ph;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            bmi.bmiHeader.biSizeImage = (pw * ph * 4) as u32;
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS,
+                                       &mut bits, None, 0);
+            let dib = match dib {
+                Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+                _ => {
+                    set_ui_scale(old_scale);
+                    let _ = DeleteDC(mem_dc);
+                    return false;
+                }
+            };
+            SelectObject(mem_dc, dib.into());
+            let (old_dc, old_dib) = (self.mem_dc, self.dib);
+            self.mem_dc = mem_dc;
+            self.dib = dib;
+            self.bits = bits as *mut u32;
+            self.dib_w = pw;
+            self.dib_h = ph;
+            // Bitmap D2D lama terikat DC/device lama: buat ulang.
+            self.art_bmp = None;
+            self.icon_bmps.clear();
+            let _ = DeleteDC(old_dc);
+            let _ = DeleteObject(old_dib.into());
+            // Jendela pill: tengah atas monitor yang sama.
+            let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+            let win_x = mi.rcMonitor.left + (mon_w - pw) / 2;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), win_x,
+                                 mi.rcMonitor.top, pw, ph,
+                                 SWP_NOACTIVATE);
+            // Settings terbuka: resize, posisi di-clamp work area.
+            if self.full.settings_hwnd != 0 {
+                let sh = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
+                let (sw, shh) = (settings_phys_w(), settings_phys_h());
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(sh, &mut wr);
+                let sx = wr.left.clamp(mi.rcWork.left,
+                                       (mi.rcWork.right - sw).max(mi.rcWork.left));
+                let sy = wr.top.clamp(mi.rcWork.top,
+                                      (mi.rcWork.bottom - shh).max(mi.rcWork.top));
+                let _ = SetWindowPos(sh, Some(HWND_TOPMOST), sx, sy, sw, shh,
+                                     SWP_NOACTIVATE);
+                self.draw_settings(sh);
+            }
+            self.full.needs_draw = true;
+            true
+        }
     }
 
     fn step(&mut self, hwnd: HWND) {
+        /* Skala universal: cek resolusi/DPI monitor tiap detik
+           (ganti resolusi, scaling Windows, pindah monitor)
+           tanpa restart; WM_DPICHANGED juga memicunya. */
+        {
+            let now = unsafe {
+                windows::Win32::System::SystemInformation::GetTickCount64()
+            };
+            if now.saturating_sub(self.scale_at) >= 1000 {
+                self.scale_at = now;
+                if self.apply_ui_scale(hwnd) {
+                    self.draw(hwnd);
+                }
+            }
+        }
         /* Hover polling kursor global (jendela layered + pill
            WebView2 di atasnya bisa menelan WM_MOUSEMOVE). Pin
            menahan panel tetap terbuka. */
@@ -3329,12 +3486,14 @@ impl State {
             if GetCursorPos(&mut pt).is_ok() {
                 let (px, py, pw, ph) = self.pill_rect(hwnd);
                 let (open_w, open_h) = self.open_size();
+                let sc = ui_scale();
                 let in_rect = |hw: f32, hh: f32| {
+                    let (hw, hh) = (hw * sc, hh * sc);
                     let hx = px + (pw - hw) / 2.0;
                     (pt.x as f32) >= hx && (pt.x as f32) <= hx + hw
                         && (pt.y as f32) >= py && (pt.y as f32) <= py + hh
                 };
-                let inside_pill = in_rect(pw, ph);
+                let inside_pill = in_rect(self.w, self.h);
                 // Rect pill idle tujuan (bisa lebih lebar dari panel
                 // saat lirik panjang): latch baru lepas setelah
                 // kursor benar-benar keluar dari rect ini, jadi
@@ -3399,10 +3558,10 @@ impl State {
                 // terlihat di pill idle + halaman Ask AI.
                 if self.full.on("mascot") && !self.full.on("reducedMotion")
                     && (!self.expanded || self.page == 5) {
-                    let cat_cx = px + 47.0 * self.idle_scale();
-                    let cat_cy = py + self.idle_h() / 2.0;
-                    let tx = ((pt.x as f32 - cat_cx) / 260.0).clamp(-1.0, 1.0) * 1.7;
-                    let ty = ((pt.y as f32 - cat_cy) / 220.0).clamp(-1.0, 1.0) * 1.15;
+                    let cat_cx = px + 47.0 * self.idle_scale() * sc;
+                    let cat_cy = py + self.idle_h() * sc / 2.0;
+                    let tx = ((pt.x as f32 - cat_cx) / (260.0 * sc)).clamp(-1.0, 1.0) * 1.7;
+                    let ty = ((pt.y as f32 - cat_cy) / (220.0 * sc)).clamp(-1.0, 1.0) * 1.15;
                     let (ox, oy) = self.full.pupil;
                     let nx = ox + (tx - ox) * 0.14;
                     let ny = oy + (ty - oy) * 0.14;
@@ -3419,7 +3578,8 @@ impl State {
                 self.last_cursor = (pt.x, pt.y);
                 let mut wr2 = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut wr2);
-                self.full.mouse = ((pt.x - wr2.left) as f32, (pt.y - wr2.top) as f32);
+                self.full.mouse = ((pt.x - wr2.left) as f32 / sc,
+                                   (pt.y - wr2.top) as f32 / sc);
             }
         }
         /* Esc = collapse expand (mockup). Jendela tidak fokus
@@ -3675,10 +3835,11 @@ impl State {
             let mut pt = POINT::default();
             let (px, py, pw, ph) = self.pill_rect(hwnd);
             let hovering = unsafe { GetCursorPos(&mut pt) }.is_ok() && {
-                let ux = px + 40.0;
-                let uy = py + ph - 104.0;
-                (pt.x as f32) >= ux && (pt.x as f32) <= ux + pw - 80.0
-                    && (pt.y as f32) >= uy && (pt.y as f32) <= uy + 36.0
+                let sc = ui_scale();
+                let ux = px + 40.0 * sc;
+                let uy = py + ph - 104.0 * sc;
+                (pt.x as f32) >= ux && (pt.x as f32) <= ux + pw - 80.0 * sc
+                    && (pt.y as f32) >= uy && (pt.y as f32) <= uy + 36.0 * sc
             };
             let mut expired = false;
             if let Some(u) = &mut self.undo {
@@ -4242,8 +4403,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LBUTTONDOWN => {
-            let cx = (lp.0 & 0xFFFF) as i16 as f32;
-            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+            // Koordinat fisik jendela -> logis (skala universal).
+            let cx = (lp.0 & 0xFFFF) as i16 as f32 / ui_scale();
+            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / ui_scale();
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
@@ -4259,8 +4421,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let cx = (lp.0 & 0xFFFF) as i16 as f32;
-            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let cx = (lp.0 & 0xFFFF) as i16 as f32 / ui_scale();
+            let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / ui_scale();
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
@@ -4374,6 +4536,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        // Resolusi/DPI berubah: skala universal dihitung ulang
+        // sekarang juga (cek per detik di step jadi cadangan bila
+        // STATE sedang di-borrow saat pesan ini masuk).
+        0x02E0 | 0x007E => {
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        st.scale_at = windows::Win32::System::SystemInformation::GetTickCount64();
+                        if st.apply_ui_scale(hwnd) {
+                            st.draw(hwnd);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -4381,7 +4559,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Ok(g) = s.try_borrow() {
                     if let Some(st) = g.as_ref() {
                     if st.layered_fallback {
-                        let _ = BitBlt(hdc, 0, 0, WIN_W, WIN_H,
+                        let _ = BitBlt(hdc, 0, 0, st.dib_w, st.dib_h,
                                        Some(st.mem_dc), 0, 0, SRCCOPY);
                     }
                 }
@@ -4501,12 +4679,16 @@ fn run() -> std::result::Result<(), String> {
             ..Default::default()
         };
         let _ = GetMonitorInfoW(monitor, &mut mi);
+        // Skala universal sejak start (resolusi + DPI monitor utama).
+        let (init_scale, _) = monitor_ui_scale(monitor, 0);
+        set_ui_scale(init_scale);
+        let (win_pw, win_ph) = (win_phys_w(), win_phys_h());
         let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
         let (win_x, win_y) = if mon_w > 0 {
-            (mi.rcMonitor.left + (mon_w - WIN_W) / 2, mi.rcMonitor.top)
+            (mi.rcMonitor.left + (mon_w - win_pw) / 2, mi.rcMonitor.top)
         } else {
             // GetMonitorInfoW gagal: jangan pakai rect nol (-350,0).
-            ((GetSystemMetrics(SM_CXSCREEN) - WIN_W) / 2, 0)
+            ((GetSystemMetrics(SM_CXSCREEN) - win_pw) / 2, 0)
         };
         /* CreateWindowExW mengembalikan NULL dengan GetLastError 0
            di PC Aru untuk semua ex-style. Di sumber, wndproc sudah
@@ -4528,13 +4710,13 @@ fn run() -> std::result::Result<(), String> {
         for (label, ex, style, x, y, w, h) in [
             ("layered+topmost+toolwindow/popup",
              WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-             WS_POPUP, win_x, win_y, WIN_W, WIN_H),
+             WS_POPUP, win_x, win_y, win_pw, win_ph),
             ("layered+topmost/popup",
              WS_EX_LAYERED | WS_EX_TOPMOST,
-             WS_POPUP, win_x, win_y, WIN_W, WIN_H),
+             WS_POPUP, win_x, win_y, win_pw, win_ph),
             ("polos/popup",
              WINDOW_EX_STYLE(0),
-             WS_POPUP, win_x, win_y, WIN_W, WIN_H),
+             WS_POPUP, win_x, win_y, win_pw, win_ph),
             ("polos/overlapped-default",
              WINDOW_EX_STYLE(0),
              WS_OVERLAPPEDWINDOW,
@@ -4564,7 +4746,7 @@ fn run() -> std::result::Result<(), String> {
             SetLastError(WIN32_ERROR(0));
             match CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("STATIC"), w!("Notch Native"),
-                WS_POPUP, win_x, win_y, WIN_W, WIN_H,
+                WS_POPUP, win_x, win_y, win_pw, win_ph,
                 None, None, Some(hinst), None,
             ) {
                 Ok(created) if !created.is_invalid() => {
@@ -4617,7 +4799,7 @@ fn run() -> std::result::Result<(), String> {
                 (WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW).0 as isize);
             let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
             let _ = SetWindowPos(
-                hwnd, Some(HWND_TOPMOST), win_x, win_y, WIN_W, WIN_H,
+                hwnd, Some(HWND_TOPMOST), win_x, win_y, win_pw, win_ph,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
         }
 
@@ -4642,19 +4824,19 @@ fn run() -> std::result::Result<(), String> {
         let mem_dc = CreateCompatibleDC(None);
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = WIN_W;
-        bmi.bmiHeader.biHeight = -WIN_H;
+        bmi.bmiHeader.biWidth = win_pw;
+        bmi.bmiHeader.biHeight = -win_ph;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
-        bmi.bmiHeader.biSizeImage = (WIN_W * WIN_H * 4) as u32;
+        bmi.bmiHeader.biSizeImage = (win_pw * win_ph * 4) as u32;
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let dib = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(h) if !h.is_invalid() && !bits.is_null() => h,
             first => {
                 /* Coba lagi lewat DC layar + tinggi positif. */
                 let screen = GetDC(None);
-                bmi.bmiHeader.biHeight = WIN_H;
+                bmi.bmiHeader.biHeight = win_ph;
                 bits = std::ptr::null_mut();
                 let retry = CreateDIBSection(
                     Some(screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
@@ -4678,6 +4860,9 @@ fn run() -> std::result::Result<(), String> {
                 mem_dc,
                 dib,
                 bits: bits as *mut u32,
+                dib_w: win_pw,
+                dib_h: win_ph,
+                scale_at: 0,
                 layered_fallback: false,
                 w: IDLE_W,
                 h: IDLE_H,
