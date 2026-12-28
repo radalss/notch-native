@@ -2732,52 +2732,62 @@ impl State {
         let eh = bottom - 52.0 - 44.0;
         self.rrect(ex, 52.0, ew, eh, 14.0, color(0.11, 0.11, 0.12, a));
         let note = self.full.notes.get(self.full.note_idx).cloned().unwrap_or_default();
-        // Highlight seleksi (Ctrl+A / Shift+panah) di belakang teks,
-        // per baris logis; newline terseleksi dilebarkan sedikit.
+        // Satu layout untuk teks + highlight + caret: posisi caret
+        // nempel teks persis, termasuk baris wrap & rata tengah.
+        let layout = self.note_layout(&note, ew);
         let (sel_lo, sel_hi) = self.note_sel_range();
         if sel_hi > sel_lo {
-            let mut off = 0usize;
-            for (li, line_s) in note.split('\n').enumerate() {
-                let ls = off;
-                let le = off + line_s.len();
-                let a0 = sel_lo.max(ls);
-                let b0 = sel_hi.min(le);
-                if b0 > a0 || (sel_lo <= le && sel_hi > le) {
-                    let pre = &line_s[..a0 - ls];
-                    let mid = &line_s[a0 - ls..b0 - ls];
-                    let hx = self.note_line_x(ex, ew, line_s)
-                        + self.measure_text(pre, 14.5, false);
-                    let mut hw = self.measure_text(mid, 14.5, false);
-                    if sel_hi > le { hw += 8.0; }
-                    self.rrect(hx - 1.0, 62.0 + li as f32 * 20.0,
-                               hw + 2.0, 20.0, 3.0,
-                               color(0.25, 0.45, 0.95, a * 0.55));
+            if let Some(layout) = &layout {
+                unsafe {
+                    let mut rects = [DWRITE_HIT_TEST_METRICS::default(); 64];
+                    let mut count = 0u32;
+                    let start16 = Self::note_utf16(&note, sel_lo);
+                    let len16 = Self::note_utf16(&note, sel_hi) - start16;
+                    if layout.HitTestTextRange(start16, len16, ex + 14.0, 64.0,
+                                               Some(rects.as_mut_ptr()),
+                                               64, &mut count).is_ok() {
+                        for r in &rects[..(count as usize).min(64)] {
+                            self.rrect(r.left - 1.0, r.top,
+                                       r.width + 2.0, r.height, 3.0,
+                                       color(0.25, 0.45, 0.95, a * 0.55));
+                        }
+                    }
                 }
-                off = le + 1;
             }
         }
         if note.is_empty() {
             self.text_wrap_c("Write a quick note… saved automatically on this PC.",
                              ex + 14.0, 64.0, ew - 28.0, 13.5, false,
                              color(GREY.0, GREY.1, GREY.2, a));
-        } else {
-            // Rata tengah; baris wrap panjang aproksimasi caret-nya.
-            self.text_wrap_c(&note, ex + 14.0, 64.0, ew - 28.0, 14.5, false,
-                             color(1.0, 1.0, 1.0, a));
+        } else if let Some(layout) = &layout {
+            unsafe {
+                self.rt.DrawTextLayout(
+                    Vector2 { X: ex + 14.0, Y: 64.0 }, layout,
+                    &self.brush(color(1.0, 1.0, 1.0, a)),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
         // Pause animasi kedip saat block teks: caret solid.
         if self.full.focus == "note"
             && ((now_tick() / 530) % 2 == 0 || self.drag == Drag::NoteSelect) {
             let caret = self.note_clamp(self.full.note_caret);
-            let before = &note[..caret];
-            let lines = before.matches('\n').count() as f32;
-            let last = before.rsplit('\n').next().unwrap_or("");
-            let full_line = note[before.len() - last.len()..]
-                .split('\n').next().unwrap_or("");
-            let cx = self.note_line_x(ex, ew, full_line)
-                + self.measure_text(last, 14.5, false).min(ew - 40.0);
-            let cyy = 64.0 + lines * 20.0;
-            self.line(cx, cyy, cx, cyy + 18.0, 1.6, color(1.0, 1.0, 1.0, a));
+            let mut cx = ex + ew / 2.0;
+            let mut cyy = 64.0;
+            let mut ch = 18.0;
+            if let Some(layout) = &layout {
+                unsafe {
+                    let (mut px, mut py) = (0.0f32, 0.0f32);
+                    let mut m = DWRITE_HIT_TEST_METRICS::default();
+                    if layout.HitTestTextPosition(
+                        Self::note_utf16(&note, caret), false,
+                        &mut px, &mut py, &mut m).is_ok() {
+                        cx = ex + 14.0 + px;
+                        cyy = 64.0 + py;
+                        ch = m.height.max(14.0);
+                    }
+                }
+            }
+            self.line(cx, cyy, cx, cyy + ch, 1.6, color(1.0, 1.0, 1.0, a));
         }
         let by = bottom - 38.0;
         // Tombol rata kanan tepi editor (normal ew=282: cluster
@@ -2984,39 +2994,63 @@ impl State {
         }
     }
 
-    /* Teks editor rata tengah: x awal baris = tengah editor
-       (baris kepanjangan yang wrap tetap rata kiri). */
-    pub fn note_line_x(&self, ex: f32, ew: f32, line: &str) -> f32 {
-        let lw = self.measure_text(line, 14.5, false);
-        if lw <= ew - 28.0 { ex + (ew - lw) / 2.0 } else { ex + 14.0 }
+    /* Layout DirectWrite editor Quick Notes (rata tengah, wrap).
+       Teks, highlight, caret, dan hit-test mouse memakai layout
+       yang sama persis, jadi posisi caret selalu nempel teks
+       (termasuk baris wrap panjang). */
+    pub fn note_layout(&self, note: &str, ew: f32) -> Option<IDWriteTextLayout> {
+        unsafe {
+            let fmt = self.dwrite.CreateTextFormat(
+                w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                14.5, w!("en-us")).ok()?;
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let wide: Vec<u16> = note.encode_utf16().collect();
+            self.dwrite.CreateTextLayout(&wide, &fmt, ew - 28.0, 400.0).ok()
+        }
+    }
+    pub fn note_utf16(note: &str, byte: usize) -> u32 {
+        note[..byte.min(note.len())].encode_utf16().count() as u32
+    }
+    pub fn note_byte_from_utf16(note: &str, idx16: usize) -> usize {
+        let mut acc = 0usize;
+        for (bi, ch) in note.char_indices() {
+            if acc >= idx16 { return bi; }
+            acc += ch.len_utf16();
+            if acc > idx16 { return bi + ch.len_utf8(); }
+        }
+        note.len()
     }
 
-    /* Offset byte terdekat dari titik mouse di editor Quick Notes
-       (per baris logis; baris wrap panjang aproksimasi). Dipakai
-       klik kursor + drag block teks; titik di luar editor di-clamp
-       ke baris/karakter terdekat supaya drag keluar tetap mulus. */
+    /* Offset byte terdekat dari titik mouse di editor Quick Notes,
+       hit-test layout yang sama dengan yang digambar. Dipakai klik
+       kursor + drag block teks; titik di luar editor di-clamp ke
+       karakter terdekat supaya drag keluar tetap mulus. */
     pub fn note_offset_at(&self, cx: f32, cy: f32) -> usize {
         let x = (WIN_W as f32 - self.w) / 2.0;
         let pad = 26.0;
         let side_w = if self.page_full { 188.0 } else { 148.0 };
         let ex = x + pad + side_w + 12.0;
+        let ew = self.w - pad * 2.0 - side_w - 12.0;
         let note = self.full.notes.get(self.full.note_idx)
             .cloned().unwrap_or_default();
-        let lines: Vec<&str> = note.split('\n').collect();
-        let li = ((((cy - 64.0) / 20.0).floor() as i32).max(0) as usize)
-            .min(lines.len() - 1);
-        let line_s = lines[li];
-        let off: usize = lines[..li].iter().map(|l| l.len() + 1).sum();
-        let ew = self.w - pad * 2.0 - side_w - 12.0;
-        let tx = cx - self.note_line_x(ex, ew, line_s);
-        let mut best = 0usize;
-        let mut best_d = f32::MAX;
-        for (bi, _) in line_s.char_indices()
-            .chain(std::iter::once((line_s.len(), ' '))) {
-            let d = (self.measure_text(&line_s[..bi], 14.5, false) - tx).abs();
-            if d < best_d { best_d = d; best = bi; }
+        if note.is_empty() { return 0; }
+        let Some(layout) = self.note_layout(&note, ew) else {
+            return note.len();
+        };
+        unsafe {
+            let mut trailing = BOOL(0);
+            let mut inside = BOOL(0);
+            let mut m = DWRITE_HIT_TEST_METRICS::default();
+            if layout.HitTestPoint(cx - ex - 14.0, cy - 64.0,
+                                   &mut trailing, &mut inside, &mut m).is_ok() {
+                let idx16 = m.textPosition as usize
+                    + if trailing.as_bool() { 1 } else { 0 };
+                return Self::note_byte_from_utf16(&note, idx16);
+            }
         }
-        off + best
+        note.len()
     }
 
     pub fn full_click(&mut self, cx: f32, cy: f32) -> bool {
