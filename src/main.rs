@@ -3264,6 +3264,14 @@ impl State {
                         self.hover_hold_w = 0.0;
                         self.hover_hold_h = 0.0;
                     }
+                    // Quick Notes: selesai paste/edit lalu kursor
+                    // keluar panel = blur, supaya auto-hide jalan
+                    // (fokus "note" sebelumnya menahan panel selamanya).
+                    if self.full.focus == "note" && !inside_target
+                        && self.hover_hold_w == 0.0
+                        && self.drag == Drag::None && !self.pinned {
+                        self.full.focus = "";
+                    }
                     self.expanded = inside_target || self.hover_hold_w > 0.0
                         || self.pinned || self.drag != Drag::None
                         || !self.full.focus.is_empty() || self.full.all_open;
