@@ -2994,7 +2994,7 @@ impl State {
         }
     }
 
-    /* Layout DirectWrite editor Quick Notes (rata tengah, wrap).
+    /* Layout DirectWrite editor Quick Notes (rata kiri, wrap).
        Teks, highlight, caret, dan hit-test mouse memakai layout
        yang sama persis, jadi posisi caret selalu nempel teks
        (termasuk baris wrap panjang). */
@@ -3004,7 +3004,7 @@ impl State {
                 w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                 14.5, w!("en-us")).ok()?;
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             let wide: Vec<u16> = note.encode_utf16().collect();
             self.dwrite.CreateTextLayout(&wide, &fmt, ew - 28.0, 400.0).ok()
