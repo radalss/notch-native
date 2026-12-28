@@ -5516,7 +5516,6 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
             Row::Info("Lyrics appear only after you press the quote button. Title, artist and duration are sent to LRCLIB."),
         ],
         5 => vec![
-            Row::Toggle("Show notifications", "Pop new Windows notifications in the pill.", "showNotifs"),
             Row::Toggle("Show message preview", "Show message text in the pill and history.", "notifPreview"),
             Row::Toggle("Today page", "Show the Today summary page.", "todayPage"),
             Row::Toggle("Notifications page", "Show the notification history page.", "notificationsPage"),

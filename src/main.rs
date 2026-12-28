@@ -147,6 +147,7 @@ struct State {
     notif_rx: Receiver<Vec<Notif>>,
     notifs: Vec<Notif>,
     seen_notif: std::collections::HashSet<u32>,
+    notif_init: bool, // poll pertama selesai (seed, tanpa toast)
     toast: Option<(Notif, u32, u64)>, // notif, burst count, until tick
     // Toast charge/device persis preview (#mini-charge/#mini-device):
     // antre setelah notif, durasi 3,5 dtk, animasi masuk spring.
@@ -951,9 +952,18 @@ fn spawn_notif_poll() -> Receiver<Vec<Notif>> {
         // Ikon app asli di-cache per nama app (decode sekali).
         let mut icon_cache: std::collections::HashMap<String, Option<Arc<Art>>> =
             std::collections::HashMap::new();
-        let _ = listener.RequestAccessAsync().and_then(|op| op.get());
-        let _ = UserNotificationListenerAccessStatus::Allowed;
+        let mut poll_n: u64 = 0;
         loop {
+            poll_n += 1;
+            // Izin akses notifikasi: bila belum Allowed (mis.
+            // prompt pertama terlewat/ditolak), minta lagi tiap
+            // ~30 dtk. Tanpa ini GetNotificationsAsync selalu
+            // kosong dan tidak ada notif yang masuk sama sekali.
+            if listener.GetAccessStatus().ok()
+                != Some(UserNotificationListenerAccessStatus::Allowed)
+                && (poll_n == 1 || poll_n % 10 == 0) {
+                let _ = listener.RequestAccessAsync().and_then(|op| op.get());
+            }
             let mut out = Vec::new();
             if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|op| op.get()) {
                 if let Ok(items) = list.First() {
@@ -989,6 +999,25 @@ fn spawn_notif_poll() -> Receiver<Vec<Notif>> {
                             if let Ok(els) = binding.GetTextElements() {
                                 for el in els {
                                     if let Ok(t) = el.Text() { texts.push(t.to_string()); }
+                                }
+                            }
+                        }
+                        // Fallback: sebagian app (termasuk WhatsApp
+                        // versi tertentu) memakai binding lain;
+                        // ambil teks dari binding mana pun yang ada.
+                        if texts.iter().all(|t| t.trim().is_empty()) {
+                            texts.clear();
+                            if let Ok(bindings) = visual.Bindings() {
+                                for binding in bindings {
+                                    if let Ok(els) = binding.GetTextElements() {
+                                        for el in els {
+                                            if let Ok(t) = el.Text() {
+                                                let t = t.to_string();
+                                                if !t.trim().is_empty() { texts.push(t); }
+                                            }
+                                        }
+                                    }
+                                    if !texts.is_empty() { break; }
                                 }
                             }
                         }
@@ -3413,13 +3442,14 @@ impl State {
         let now0 = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
         let fresh: Vec<Notif> = list.iter()
             .filter(|n| !self.seen_notif.contains(&n.id)).cloned().collect();
-        let first = self.seen_notif.is_empty() && self.notifs.is_empty();
+        let first = !self.notif_init;
+        self.notif_init = true;
         for n in &list { self.seen_notif.insert(n.id); }
         if !fresh.is_empty() && !first {
             // Burst merge: satu pill per app, teks terbaru + count.
             let latest = fresh.last().unwrap().clone();
             let count = fresh.iter().filter(|n| n.app == latest.app).count() as u32;
-            if self.full.on("showNotifs") && self.full.on("windowsToast") {
+            if self.full.on("windowsToast") {
                 self.toast = Some((latest, count, now0 + 4500));
             }
         }
@@ -4615,6 +4645,7 @@ fn run() -> std::result::Result<(), String> {
                 notif_rx: spawn_notif_poll(),
                 notifs: Vec::new(),
                 seen_notif: std::collections::HashSet::new(),
+                notif_init: false,
                 toast: None,
                 charge_toast: None,
                 charge_queue: None,
