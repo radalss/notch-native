@@ -632,15 +632,38 @@ fn https_get(host: &str, path: &str) -> Option<String> {
     }
 }
 
-/* Ambil nilai string JSON untuk key tertentu (unescape dasar). */
+/* Ambil nilai string JSON untuk key tertentu (unescape dasar).
+   Toleran spasi pretty JSON ("text": "..." gaya Gemini/Google):
+   dulu pola persis "\"text\":\"" tidak pernah ketemu di respons
+   Gemini sehingga selalu "returned no text" dan pesan error asli
+   ikut gagal parse. Kemunculan yang nilainya bukan string
+   dilewati, cari kemunculan berikutnya. */
 fn json_string(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
-    let start = json.find(&pat)? + pat.len();
+    json_string_from(json, key, 0).map(|(s, _)| s)
+}
+
+/* Sama json_string, mulai dari offset + kembalikan offset akhir
+   nilai (untuk menggabungkan semua part teks Gemini). */
+fn json_string_from(json: &str, key: &str, from0: usize)
+    -> Option<(String, usize)> {
+    let pat = format!("\"{key}\"");
+    let mut from = from0;
+    let start = loop {
+        let pos = from + json[from..].find(&pat)?;
+        let rest = json[pos + pat.len()..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"') {
+                break json.len() - rest.len();
+            }
+        }
+        from = pos + pat.len();
+    };
     let mut out = String::new();
     let mut chars = json[start..].chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => return Some(out),
+            '"' => return Some((out, json.len() - chars.as_str().len())),
             '\\' => match chars.next()? {
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),

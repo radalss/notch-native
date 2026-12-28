@@ -4634,7 +4634,7 @@ pub fn ai_request(provider: usize, model: &str, key: &str,
             let json = https_post("generativelanguage.googleapis.com", &path,
                                   &headers, &body)
                 .ok_or("Could not reach Gemini. Check your connection.")?;
-            json_string(&json, "text")
+            gemini_text(&json)
                 .ok_or_else(|| ai_error(&json, "Gemini"))
         }
         1 => {
@@ -4681,19 +4681,51 @@ pub fn ai_request(provider: usize, model: &str, key: &str,
                                json_escape(model), json_escape(&prompt));
             match http_post_local(11434, "/api/generate", &body) {
                 Some(json) => json_string(&json, "response")
-                    .ok_or_else(|| "Ollama returned no text.".to_string()),
+                    .ok_or_else(|| ai_error(&json, "Ollama")),
                 None => Err("Could not reach Ollama at localhost:11434. Is it running?".into()),
             }
         }
     }
 }
 
-pub fn ai_error(json: &str, who: &str) -> String {
-    if let Some(msg) = json_string(json, "message") {
-        format!("{who} error: {}", truncate(&msg, 140))
-    } else {
-        format!("{who} returned no text. Check the model and API key.")
+/* Gabungkan semua part "text" kandidat Gemini (jawaban bisa
+   terpecah beberapa part; thought summary tidak diminta jadi
+   tidak ikut). None bila tidak ada teks sama sekali. */
+pub fn gemini_text(json: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut from = 0usize;
+    while let Some((s, end)) = json_string_from(json, "text", from) {
+        out += &s;
+        from = end;
     }
+    if out.trim().is_empty() { None } else { Some(out) }
+}
+
+pub fn ai_error(json: &str, who: &str) -> String {
+    // Error asli provider: Gemini/OpenAI/Claude {"error":{...,
+    // "message":...,"status"/"type":...}}, Ollama {"error":"..."}.
+    if let Some(msg) = json_string(json, "message") {
+        let tag = json_string(json, "status")
+            .or_else(|| json_string(json, "type"))
+            .map(|s| format!(" [{s}]")).unwrap_or_default();
+        return format!("{who} error{tag}: {}", truncate(&msg, 220));
+    }
+    if let Some(msg) = json_string(json, "error") {
+        return format!("{who} error: {}", truncate(&msg, 220));
+    }
+    // Gemini menolak/menghentikan tanpa teks: tampilkan alasannya.
+    if let Some(reason) = json_string(json, "blockReason") {
+        return format!("{who} blocked the prompt ({reason}).");
+    }
+    if let Some(reason) = json_string(json, "finishReason") {
+        if reason != "STOP" {
+            return format!("{who} stopped without text ({reason}).");
+        }
+    }
+    // Terakhir: potongan respons asli, bukan tebakan generik.
+    let raw: String = json.chars().filter(|c| !c.is_control())
+        .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{who} returned no text. Response: {}", truncate(&raw, 220))
 }
 
 /* OCR lokal Windows (Windows.Media.Ocr, mesin yang sama dengan
@@ -4823,7 +4855,7 @@ pub fn ai_vision(provider: usize, model: &str, key: &str,
             let json = https_post("generativelanguage.googleapis.com", &path,
                                   &headers, &body)
                 .ok_or("Could not reach Gemini.")?;
-            json_string(&json, "text").ok_or_else(|| ai_error(&json, "Gemini"))
+            gemini_text(&json).ok_or_else(|| ai_error(&json, "Gemini"))
         }
         1 => {
             let body = format!(
@@ -6361,7 +6393,7 @@ pub fn ai_vision_prompt(provider: usize, model: &str, key: &str,
             let json = https_post("generativelanguage.googleapis.com", &path,
                                   &headers, &body)
                 .ok_or("Could not reach Gemini.")?;
-            json_string(&json, "text").ok_or_else(|| ai_error(&json, "Gemini"))
+            gemini_text(&json).ok_or_else(|| ai_error(&json, "Gemini"))
         }
         1 => {
             let body = format!(
