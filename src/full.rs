@@ -1080,8 +1080,10 @@ impl State {
             let ty = h - 128.0;
             self.rrect(tx, ty, tw, 54.0, 18.0, color(0.14, 0.14, 0.16, a * 0.98));
             self.cat(tx + 30.0, ty + 27.0, 0.9, a);
-            self.txt(&title, tx + 56.0, ty + 9.0, tw - 70.0, 14.0, true, (1.0, 1.0, 1.0), a);
-            self.txt(&truncate(&body, 52), tx + 56.0, ty + 29.0, tw - 70.0, 12.0,
+            self.txt(&self.ellipsize(&title, 14.0, true, tw - 70.0),
+                     tx + 56.0, ty + 9.0, tw - 70.0, 14.0, true, (1.0, 1.0, 1.0), a);
+            self.txt(&self.ellipsize(&body, 12.0, false, tw - 70.0),
+                     tx + 56.0, ty + 29.0, tw - 70.0, 12.0,
                      false, (0.75, 0.75, 0.78), a);
         }
         /* HUD TIDAK digambar di panel terbuka (preview

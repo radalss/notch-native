@@ -50,6 +50,13 @@ const LYRICS_W: f32 = 650.0;
    (diukur DirectWrite), dibatasi supaya tetap di dalam jendela. */
 const LYRIC_PILL_MAX_W: f32 = 643.0;
 const LYRIC_PILL_PAD: f32 = 123.0; // pad total preview: 26+30+8 kiri, 8+25+26 kanan
+/* Toast notif pill: ikon 26 di kiri 16 + gap 10, teks mulai
+   52, pad kanan 18 (overhead 70). Lebar mengikuti teks
+   terukur DirectWrite, teks maks 420 -> pill maks 490,
+   selebihnya ellipsis (bukan kepotong di tepi pill). */
+const NOTIF_TOAST_OVERHEAD: f32 = 70.0;
+const NOTIF_TOAST_TEXT_MAX_W: f32 = 420.0;
+const NOTIF_TOAST_MIN_W: f32 = 240.0;
 const OPEN_H: f32 = 252.0;
 /* Notifications sama preview: panel 560x330, expand 840x520. */
 const NOTIF_W: f32 = 560.0;
@@ -1358,6 +1365,50 @@ impl State {
         s.chars().count() as f32 * size * 0.52
     }
 
+    /* Ellipsis berdasarkan lebar piksel asli (bukan jumlah
+       karakter): teks panjang dipotong + "…" tepat di dalam
+       kotak, tidak pernah kepotong keras di tepi pill. */
+    fn ellipsize(&self, s: &str, size: f32, bold: bool, max_w: f32) -> String {
+        let flat: String = s.chars()
+            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .collect();
+        let flat = flat.trim();
+        if max_w <= 8.0 || self.measure_text(flat, size, bold) <= max_w {
+            return flat.to_string();
+        }
+        /* Binary search prefix terpanjang yang muat (body WA
+           bisa ratusan karakter; pop satu-satu tiap frame
+           toast = ratusan layout DirectWrite per frame). */
+        let chars: Vec<char> = flat.chars().collect();
+        let (mut lo, mut hi) = (0usize, chars.len());
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let cand = chars[..mid].iter().collect::<String>()
+                .trim_end().to_string() + "…";
+            if self.measure_text(&cand, size, bold) <= max_w {
+                lo = mid;
+            } else { hi = mid - 1; }
+        }
+        if lo == 0 { return "…".to_string(); }
+        chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+    }
+    /* Label + snippet toast notif, dipakai SAMA oleh pengukur
+       lebar pill dan penggambar supaya tidak beda hitungan. */
+    fn notif_toast_texts(&self, n: &Notif, count: u32) -> (String, String) {
+        let label = if count > 1 {
+            format!("{} · {} new", n.app, count)
+        } else { n.app.clone() };
+        let snippet = if self.full.on("notifPreview") {
+            match (n.title.trim(), n.body.trim()) {
+                ("", "") => "New notification".to_string(),
+                (t, "") => t.to_string(),
+                ("", b) => b.to_string(),
+                (t, b) => format!("{t} {b}"),
+            }
+        } else { "New notification".to_string() };
+        (label, snippet)
+    }
+
     /* Teks membungkus (judul/isi notif di grup terbuka, seperti
        preview white-space normal). Return tinggi terpakai. */
     fn text_wrap(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
@@ -1562,6 +1613,19 @@ impl State {
        thumb 30 + teks 16 + pad total 123, maks 643, min 210. */
     fn idle_width(&mut self) -> f32 {
         let sc = self.idle_scale();
+        /* Toast notif: pill MELEBAR mengikuti label/snippet
+           terukur (dulu jatuh ke lebar idle jam ~210, teks
+           38 karakter kepotong di tepi pill). Teks dibatasi
+           420, sisanya ellipsis saat digambar. */
+        if let Some((n, count, _)) = self.toast.clone() {
+            let (label, snippet) = self.notif_toast_texts(&n, count);
+            let text_w = self.measure_text(&label, 13.0, true)
+                .max(self.measure_text(&snippet, 12.5, false))
+                .min(NOTIF_TOAST_TEXT_MAX_W);
+            return (NOTIF_TOAST_OVERHEAD + text_w)
+                .clamp(NOTIF_TOAST_MIN_W,
+                       NOTIF_TOAST_OVERHEAD + NOTIF_TOAST_TEXT_MAX_W) * sc;
+        }
         // Toast charge preview: pad 26x2 + ring 36 + gap 10 +
         // baterai 34+cap 6 + gap 10 + "82%" 17 + gap 7 + label 14.
         if let Some((plugged, pct, _, _)) = self.charge_toast {
@@ -2693,17 +2757,18 @@ impl State {
             if open < 0.55 {
                 let a = 1.0 - open / 0.55;
                 if let Some((n, count, _)) = self.toast.clone() {
-                    self.draw_notif_icon(&n, x + 13.0, h / 2.0 - 13.0, 26.0, a);
-                    let label = if count > 1 {
-                        format!("{} · {} new", n.app, count)
-                    } else { n.app.clone() };
-                    self.text(&truncate(&label, 30), x + 48.0, h / 2.0 - 17.0, w - 60.0, 13.0, true,
+                    /* Skala notch + ellipsis piksel: selama pill
+                       masih animasi melebar, teks menyesuaikan
+                       lebar saat ini, tidak kepotong di tepi. */
+                    let sc = self.idle_scale();
+                    self.draw_notif_icon(&n, x + 16.0 * sc, h / 2.0 - 13.0 * sc, 26.0 * sc, a);
+                    let (label, snippet) = self.notif_toast_texts(&n, count);
+                    let avail = (w - NOTIF_TOAST_OVERHEAD * sc).max(40.0);
+                    self.text(&self.ellipsize(&label, 13.0 * sc, true, avail),
+                              x + 52.0 * sc, h / 2.0 - 17.0 * sc, avail, 13.0 * sc, true,
                               color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-                    let snippet = if self.full.on("notifPreview") {
-                        format!("{} {}", n.title, n.body)
-                    } else { "New notification".to_string() };
-                    self.text(&truncate(&snippet, 38),
-                              x + 48.0, h / 2.0 + 1.0, w - 60.0, 12.5, false,
+                    self.text(&self.ellipsize(&snippet, 12.5 * sc, false, avail),
+                              x + 52.0 * sc, h / 2.0 + 1.0 * sc, avail, 12.5 * sc, false,
                               color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
                 } else if self.charge_toast.is_some() || self.device_toast.is_some() {
                     /* Toast charge/device persis preview: masuk
@@ -2827,7 +2892,7 @@ impl State {
                         }
                         let tx = x + (26.0 + 36.0 + 10.0) * sc;
                         let name_w = self.measure_text(&name, 15.0, true).min(460.0) * sc;
-                        self.text(&truncate(&name, 48), tx, cy - 11.0 * sc, name_w + 4.0,
+                        self.text(&self.ellipsize(&name, 15.0 * sc, true, 460.0 * sc), tx, cy - 11.0 * sc, name_w + 4.0,
                                   15.0 * sc, true, color(1.0, 1.0, 1.0, ta),
                                   DWRITE_TEXT_ALIGNMENT_LEADING);
                         self.text(if connected { "Connected" } else { "Disconnected" },
