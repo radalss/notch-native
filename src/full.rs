@@ -35,6 +35,11 @@ pub struct Full {
     pub last_clip: String,
     pub notes: Vec<String>,
     pub note_idx: usize,
+    pub note_caret: usize, // byte offset kursor editor Quick Notes
+    pub note_anchor: usize, // byte offset awal seleksi (== caret: tidak ada seleksi)
+    pub note_undo: Vec<(Vec<String>, usize, usize, usize)>,
+    pub note_redo: Vec<(Vec<String>, usize, usize, usize)>,
+    pub note_typing_at: u64, // coalesce undo ketik beruntun
     // Timer
     pub timer_total: f32,
     pub timer_left: f32,
@@ -174,7 +179,8 @@ impl Full {
             swipe_acc: 0.0, swipe_until: 0, ghosts: Vec::new(),
             clip: Vec::new(), clip_search: String::new(),
             last_clip: String::new(),
-            notes: vec![String::new()], note_idx: 0,
+            notes: vec![String::new()], note_idx: 0, note_caret: 0, note_anchor: 0,
+            note_undo: Vec::new(), note_redo: Vec::new(), note_typing_at: 0,
             timer_total: 300.0, timer_left: 300.0, timer_running: false,
             timer_custom: String::new(),
             cal_url: String::new(), cal_events: Vec::new(),
@@ -2715,6 +2721,29 @@ impl State {
         let eh = bottom - 52.0 - 44.0;
         self.rrect(ex, 52.0, ew, eh, 14.0, color(0.11, 0.11, 0.12, a));
         let note = self.full.notes.get(self.full.note_idx).cloned().unwrap_or_default();
+        // Highlight seleksi (Ctrl+A / Shift+panah) di belakang teks,
+        // per baris logis; newline terseleksi dilebarkan sedikit.
+        let (sel_lo, sel_hi) = self.note_sel_range();
+        if sel_hi > sel_lo {
+            let mut off = 0usize;
+            for (li, line_s) in note.split('\n').enumerate() {
+                let ls = off;
+                let le = off + line_s.len();
+                let a0 = sel_lo.max(ls);
+                let b0 = sel_hi.min(le);
+                if b0 > a0 || (sel_lo <= le && sel_hi > le) {
+                    let pre = &line_s[..a0 - ls];
+                    let mid = &line_s[a0 - ls..b0 - ls];
+                    let hx = ex + 14.0 + self.measure_text(pre, 14.5, false);
+                    let mut hw = self.measure_text(mid, 14.5, false);
+                    if sel_hi > le { hw += 8.0; }
+                    self.rrect(hx - 1.0, 62.0 + li as f32 * 20.0,
+                               hw + 2.0, 20.0, 3.0,
+                               color(0.25, 0.45, 0.95, a * 0.55));
+                }
+                off = le + 1;
+            }
+        }
         if note.is_empty() {
             self.txt("Write a quick note… saved automatically on this PC.",
                      ex + 14.0, 64.0, ew - 28.0, 13.5, false, GREY, a);
@@ -2723,8 +2752,10 @@ impl State {
                            color(1.0, 1.0, 1.0, a));
         }
         if self.full.focus == "note" && (now_tick() / 530) % 2 == 0 {
-            let lines = note.matches('\n').count() as f32;
-            let last = note.rsplit('\n').next().unwrap_or("");
+            let caret = self.note_clamp(self.full.note_caret);
+            let before = &note[..caret];
+            let lines = before.matches('\n').count() as f32;
+            let last = before.rsplit('\n').next().unwrap_or("");
             let cx = ex + 14.0 + self.measure_text(last, 14.5, false).min(ew - 40.0);
             let cyy = 64.0 + lines * 20.0;
             self.line(cx, cyy, cx, cyy + 18.0, 1.6, color(1.0, 1.0, 1.0, a));
@@ -3381,8 +3412,11 @@ impl State {
                 let pad = 26.0;
                 let side_w = if self.page_full { 188.0 } else { 148.0 };
                 if hit(cx, cy, x + pad, 52.0, 92.0, 34.0) {
+                    self.note_snapshot();
                     self.full.notes.insert(0, String::new());
                     self.full.note_idx = 0;
+                    self.full.note_caret = 0;
+                    self.full.note_anchor = 0;
                     self.full.save();
                     self.focus_field("note");
                     return true;
@@ -3391,6 +3425,9 @@ impl State {
                     let row = ((cy - 94.0 + self.full.page_scroll) / 42.0) as i32;
                     if row >= 0 && (row as usize) < self.full.notes.len() {
                         self.full.note_idx = row as usize;
+                        let end = self.full.notes[self.full.note_idx].len();
+                        self.full.note_caret = end;
+                        self.full.note_anchor = end;
                         return true;
                     }
                     self.start_list_drag(cx, cy);
@@ -3400,22 +3437,29 @@ impl State {
                 let ew = w - pad * 2.0 - side_w - 12.0;
                 let by = self.content_bottom() - 38.0;
                 if hit(cx, cy, ex + ew - 206.0, by, 62.0, 34.0) {
+                    // Ada seleksi: copy seleksi saja, selain itu semua.
+                    let (lo, hi) = self.note_sel_range();
                     let note = self.full.notes.get(self.full.note_idx)
                         .cloned().unwrap_or_default();
-                    if !note.is_empty() {
-                        clip_set(&note);
+                    let text = if hi > lo { note[lo..hi].to_string() } else { note };
+                    if !text.is_empty() {
+                        clip_set(&text);
                         self.toast("Copied", "Note copied.");
                     }
                     return true;
                 }
                 if hit(cx, cy, ex + ew - 138.0, by, 62.0, 34.0) {
+                    self.note_snapshot();
                     if let Some(n) = self.full.notes.get_mut(self.full.note_idx) {
                         n.clear();
                     }
+                    self.full.note_caret = 0;
+                    self.full.note_anchor = 0;
                     self.full.save();
                     return true;
                 }
                 if hit(cx, cy, ex + ew - 70.0, by, 70.0, 34.0) {
+                    self.note_snapshot();
                     if self.full.notes.len() > 1 {
                         self.full.notes.remove(self.full.note_idx);
                         self.full.note_idx = self.full.note_idx
@@ -3423,11 +3467,38 @@ impl State {
                     } else {
                         self.full.notes[0].clear();
                     }
+                    let end = self.full.notes[self.full.note_idx].len();
+                    self.full.note_caret = end;
+                    self.full.note_anchor = end;
                     self.full.save();
                     return true;
                 }
                 if cx >= ex && cy >= 52.0 && cy < by {
                     self.focus_field("note");
+                    // Klik memindah kursor ke posisi terdekat
+                    // (per baris logis; baris wrap panjang aproksimasi).
+                    let note = self.full.notes.get(self.full.note_idx)
+                        .cloned().unwrap_or_default();
+                    let li = (((cy - 64.0) / 20.0).floor() as i32).max(0) as usize;
+                    let mut off = 0usize;
+                    let mut placed = note.len();
+                    for (i, line_s) in note.split('\n').enumerate() {
+                        if i == li {
+                            let tx = cx - ex - 14.0;
+                            let mut best = 0usize;
+                            let mut best_d = f32::MAX;
+                            for (bi, _) in line_s.char_indices()
+                                .chain(std::iter::once((line_s.len(), ' '))) {
+                                let d = (self.measure_text(&line_s[..bi], 14.5, false) - tx).abs();
+                                if d < best_d { best_d = d; best = bi; }
+                            }
+                            placed = off + best;
+                            break;
+                        }
+                        off += line_s.len() + 1;
+                    }
+                    self.full.note_caret = placed;
+                    self.full.note_anchor = placed;
                     return true;
                 }
                 false
@@ -3789,6 +3860,210 @@ impl State {
         true
     }
 
+
+    /* ---- Editor Quick Notes: caret + seleksi + undo (notepad) ---- */
+    fn note_text(&self) -> String {
+        self.full.notes.get(self.full.note_idx).cloned().unwrap_or_default()
+    }
+    fn note_clamp(&self, mut off: usize) -> usize {
+        let t = self.note_text();
+        off = off.min(t.len());
+        while off > 0 && !t.is_char_boundary(off) { off -= 1; }
+        off
+    }
+    fn note_sel_range(&self) -> (usize, usize) {
+        let a = self.note_clamp(self.full.note_anchor);
+        let c = self.note_clamp(self.full.note_caret);
+        (a.min(c), a.max(c))
+    }
+    fn note_snapshot(&mut self) {
+        self.full.note_undo.push((self.full.notes.clone(),
+            self.full.note_idx, self.full.note_caret, self.full.note_anchor));
+        if self.full.note_undo.len() > 100 { self.full.note_undo.remove(0); }
+        self.full.note_redo.clear();
+        self.full.note_typing_at = 0;
+    }
+    fn note_restore(&mut self, st: (Vec<String>, usize, usize, usize)) {
+        self.full.notes = st.0;
+        if self.full.notes.is_empty() { self.full.notes.push(String::new()); }
+        self.full.note_idx = st.1.min(self.full.notes.len() - 1);
+        self.full.note_caret = self.note_clamp(st.2);
+        self.full.note_anchor = self.note_clamp(st.3);
+        self.full.note_typing_at = 0;
+        self.full.save();
+    }
+    fn note_undo(&mut self) {
+        if let Some(st) = self.full.note_undo.pop() {
+            self.full.note_redo.push((self.full.notes.clone(),
+                self.full.note_idx, self.full.note_caret, self.full.note_anchor));
+            self.note_restore(st);
+        }
+    }
+    fn note_redo(&mut self) {
+        if let Some(st) = self.full.note_redo.pop() {
+            self.full.note_undo.push((self.full.notes.clone(),
+                self.full.note_idx, self.full.note_caret, self.full.note_anchor));
+            self.note_restore(st);
+        }
+    }
+    // Ganti seleksi dengan teks (ketik/paste/Enter/Tab).
+    // typing=true: ketik beruntun <1,2 dtk jadi satu langkah undo.
+    fn note_insert(&mut self, text: &str, typing: bool) {
+        let now = now_tick();
+        let coalesce = typing && self.full.note_typing_at > 0
+            && now.saturating_sub(self.full.note_typing_at) < 1200
+            && self.full.note_anchor == self.full.note_caret;
+        if !coalesce { self.note_snapshot(); }
+        self.full.note_typing_at = if typing { now } else { 0 };
+        let (lo, hi) = self.note_sel_range();
+        let i = self.full.note_idx;
+        if let Some(n) = self.full.notes.get_mut(i) {
+            n.replace_range(lo..hi, text);
+        }
+        self.full.note_caret = lo + text.len();
+        self.full.note_anchor = self.full.note_caret;
+        self.full.save();
+    }
+    fn note_delete(&mut self, forward: bool, word: bool) {
+        let (lo, hi) = self.note_sel_range();
+        let t = self.note_text();
+        let (a, b) = if hi > lo {
+            (lo, hi)
+        } else if forward {
+            let end = if word { Self::word_fwd(&t, lo) }
+                else { t[lo..].chars().next().map(|c| lo + c.len_utf8()).unwrap_or(lo) };
+            (lo, end)
+        } else {
+            let start = if word { Self::word_back(&t, lo) }
+                else { t[..lo].chars().next_back().map(|c| lo - c.len_utf8()).unwrap_or(lo) };
+            (start, lo)
+        };
+        if b <= a { return; }
+        self.note_snapshot();
+        let i = self.full.note_idx;
+        if let Some(n) = self.full.notes.get_mut(i) { n.replace_range(a..b, ""); }
+        self.full.note_caret = a;
+        self.full.note_anchor = a;
+        self.full.save();
+    }
+    fn word_back(t: &str, mut off: usize) -> usize {
+        let b = t.as_bytes();
+        while off > 0 && (b[off - 1] as char).is_whitespace() { off -= 1; }
+        while off > 0 && !(b[off - 1] as char).is_whitespace() { off -= 1; }
+        while off > 0 && !t.is_char_boundary(off) { off -= 1; }
+        off
+    }
+    fn word_fwd(t: &str, mut off: usize) -> usize {
+        let b = t.as_bytes();
+        while off < b.len() && (b[off] as char).is_whitespace() { off += 1; }
+        while off < b.len() && !(b[off] as char).is_whitespace() { off += 1; }
+        while off < b.len() && !t.is_char_boundary(off) { off += 1; }
+        off
+    }
+    fn note_move(&mut self, to: usize, extend: bool) {
+        self.full.note_caret = self.note_clamp(to);
+        if !extend { self.full.note_anchor = self.full.note_caret; }
+        self.full.note_typing_at = 0;
+    }
+    // Panah atas/bawah: baris logis, kolom karakter dipertahankan.
+    fn note_move_line(&mut self, dir: i32, extend: bool) {
+        let t = self.note_text();
+        let caret = self.note_clamp(self.full.note_caret);
+        let line_start = t[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let col = t[line_start..caret].chars().count();
+        let target = if dir < 0 {
+            if line_start == 0 { return; }
+            let prev_end = line_start - 1;
+            let prev_start = t[..prev_end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let prev = &t[prev_start..prev_end];
+            prev_start + prev.char_indices().nth(col)
+                .map(|(i, _)| i).unwrap_or(prev.len())
+        } else {
+            let Some(nl) = t[caret..].find('\n') else { return };
+            let next_start = caret + nl + 1;
+            let next_end = t[next_start..].find('\n')
+                .map(|i| next_start + i).unwrap_or(t.len());
+            let next = &t[next_start..next_end];
+            next_start + next.char_indices().nth(col)
+                .map(|(i, _)| i).unwrap_or(next.len())
+        };
+        self.note_move(target, extend);
+    }
+    fn note_key(&mut self, vk: usize, ctrl: bool, shift: bool) -> bool {
+        let t = self.note_text();
+        let caret = self.note_clamp(self.full.note_caret);
+        let (lo, hi) = self.note_sel_range();
+        if ctrl {
+            match vk {
+                0x41 => { // Ctrl+A
+                    self.full.note_anchor = 0;
+                    self.full.note_caret = t.len();
+                }
+                0x43 => { // Ctrl+C (seleksi saja, seperti notepad)
+                    if hi > lo { clip_set(&t[lo..hi]); }
+                }
+                0x58 => { // Ctrl+X
+                    if hi > lo {
+                        clip_set(&t[lo..hi]);
+                        self.note_delete(false, false);
+                    }
+                }
+                0x56 => { // Ctrl+V, satu langkah undo
+                    if let Some(txt) = clip_get() {
+                        let clean: String = txt.replace("\r\n", "\n")
+                            .replace('\r', "\n").chars()
+                            .filter(|c| *c == '\n' || (*c as u32) >= 32)
+                            .take(20000).collect();
+                        if !clean.is_empty() { self.note_insert(&clean, false); }
+                    }
+                }
+                0x5A if shift => self.note_redo(), // Ctrl+Shift+Z
+                0x5A => self.note_undo(),          // Ctrl+Z
+                0x59 => self.note_redo(),          // Ctrl+Y
+                0x25 => self.note_move(Self::word_back(&t, caret), shift),
+                0x27 => self.note_move(Self::word_fwd(&t, caret), shift),
+                0x24 => self.note_move(0, shift),       // Ctrl+Home
+                0x23 => self.note_move(t.len(), shift), // Ctrl+End
+                0x08 => self.note_delete(false, true),  // Ctrl+Backspace
+                0x2E => self.note_delete(true, true),   // Ctrl+Delete
+                _ => return false,
+            }
+            self.full.needs_draw = true;
+            return true;
+        }
+        match vk {
+            0x25 => { // Left: seleksi tanpa shift runtuh ke kiri
+                let to = if !shift && hi > lo { lo }
+                    else { t[..caret].chars().next_back()
+                        .map(|c| caret - c.len_utf8()).unwrap_or(0) };
+                self.note_move(to, shift);
+            }
+            0x27 => {
+                let to = if !shift && hi > lo { hi }
+                    else { t[caret..].chars().next()
+                        .map(|c| caret + c.len_utf8()).unwrap_or(t.len()) };
+                self.note_move(to, shift);
+            }
+            0x26 => self.note_move_line(-1, shift),
+            0x28 => self.note_move_line(1, shift),
+            0x24 => { // Home awal baris
+                let ls = t[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                self.note_move(ls, shift);
+            }
+            0x23 => { // End akhir baris
+                let le = t[caret..].find('\n').map(|i| caret + i).unwrap_or(t.len());
+                self.note_move(le, shift);
+            }
+            0x08 => self.note_delete(false, false),
+            0x2E => self.note_delete(true, false),
+            0x0D => self.note_insert("\n", false),
+            0x09 => self.note_insert("    ", true),
+            _ => return false,
+        }
+        self.full.needs_draw = true;
+        true
+    }
+
     /* Keyboard: WM_CHAR + WM_KEYDOWN saat field fokus. */
     pub fn full_char(&mut self, code: u32) {
         if self.full.focus.is_empty() || code < 32 {
@@ -3808,10 +4083,8 @@ impl State {
                 }
             }
             "note" => {
-                let i = self.full.note_idx;
-                if let Some(n) = self.full.notes.get_mut(i) {
-                    n.push(ch);
-                }
+                let mut buf = [0u8; 4];
+                self.note_insert(ch.encode_utf8(&mut buf), true);
             }
             "tr_in" => self.full.tr_in.push(ch),
             "ocr" => self.full.ocr_text.push(ch),
@@ -3820,8 +4093,13 @@ impl State {
         self.full.needs_draw = true;
     }
     pub fn full_key(&mut self, vk: usize) {
-        // Ctrl+V paste di field teks / OCR
         let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+        let shift = unsafe { GetAsyncKeyState(0x10) } < 0;
+        // Quick Notes: shortcut edit notepad penuh.
+        if self.full.focus == "note" && self.note_key(vk, ctrl, shift) {
+            return;
+        }
+        // Ctrl+V paste di field teks / OCR
         if ctrl && vk == 0x56 {
             if self.page == 9 {
                 self.ocr_paste();
