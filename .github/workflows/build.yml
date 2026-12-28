@@ -1,0 +1,23 @@
+name: Build Windows
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$version /DEXE_PATH="$PWD\target\release\notch-native.exe" installer\installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem installer\*.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notch-native
+          path: |
+            target/release/notch-native.exe
+            installer/Notch-Island-Setup-*.exe
