@@ -25,6 +25,8 @@
 use std::cell::RefCell;
 use std::sync::Once;
 use windows::core::{implement, w, Interface, Result, BOOL, HRESULT};
+// Makro #[implement] mengembang ke path windows_core::...
+use windows::core as windows_core;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
