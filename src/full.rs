@@ -26,6 +26,9 @@ pub struct Full {
     pub shelf_new_count: usize,
     pub shelf_ghosts: Vec<(String, u64, f32)>, // vacuum hapus: path, mulai, y asal
     pub shelf_clear_at: Option<u64>, // vacuum clear-all berurutan
+    pub shelf_drag_idx: Option<usize>, // baris kandidat/aktif drag-out OLE
+    pub shelf_ole_started: bool, // DoDragDrop modal sedang jalan
+    pub shelf_pill_toast: Option<(String, String, u64)>, // toast pill idle hasil drag-out
     pub swipe_acc: f32, // akumulasi swipe dua jari horizontal
     pub swipe_until: u64, // cooldown ganti halaman via swipe
     // Ghost vacuum hapus/clear-all: label, x, y, w, h, target x/y, mulai
@@ -176,6 +179,7 @@ impl Full {
             shelf: Vec::new(), shelf_scroll: 0.0, shelf_confirm: false,
             shelf_drag_over: false, shelf_success_at: 0, shelf_new_at: 0,
             shelf_new_count: 0, shelf_ghosts: Vec::new(), shelf_clear_at: None,
+            shelf_drag_idx: None, shelf_ole_started: false, shelf_pill_toast: None,
             swipe_acc: 0.0, swipe_until: 0, ghosts: Vec::new(),
             clip: Vec::new(), clip_search: String::new(),
             last_clip: String::new(),
@@ -1352,6 +1356,39 @@ impl State {
             (x + 39.0, 68.0, 416.0f32.min(w - 78.0), 112.0)
         }
     }
+    /* Baris Shelf di bawah kursor yang bisa di-drag-out:
+       badan baris saja, bukan tombol copy-path / × / trash.
+       Satu sumber untuk hint hover + kursor grab. */
+    pub fn shelf_hover_row(&self) -> Option<usize> {
+        if self.page != 3 || self.full.all_open || self.full.shelf_confirm
+            || self.full.shelf.is_empty() {
+            return None;
+        }
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        let (dx, dy, dw, dh) = self.shelf_geom(x, self.w);
+        let (mx, my) = self.full.mouse;
+        let list_top = dy + 8.0;
+        if mx < dx + 14.0 || mx > dx + dw - 14.0
+            || my < list_top || my > dy + dh - 8.0 {
+            return None;
+        }
+        // Trash pojok kanan atas bukan area drag.
+        if mx >= dx + dw - 38.0 && my <= dy + 38.0 {
+            return None;
+        }
+        let idx = ((my - list_top + self.full.shelf_scroll) / 30.0) as i32;
+        if idx < 0 || idx as usize >= self.full.shelf.len() {
+            return None;
+        }
+        let i = idx as usize;
+        let rw = dw - 28.0;
+        let ctrl = if i == 0 { 112.0 } else { 76.0 };
+        let copy_x = dx + 14.0 + rw - ctrl + 6.0;
+        if mx >= copy_x && mx <= copy_x + 58.0 {
+            return None; // tombol copy-path / hapus
+        }
+        Some(i)
+    }
     fn dashed_rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32,
                     c: D2D1_COLOR_F, sw: f32) {
         // Dash sepanjang tepi lurus + busur sudut (segmen kecil).
@@ -1521,9 +1558,37 @@ impl State {
                         alpha = a * f;
                     }
                 }
+                // Drag-out aktif: baris asal meredup tapi tetap
+                // ada (copy, bukan move — mockup ACC).
+                if self.full.shelf_ole_started
+                    && self.full.shelf_drag_idx == Some(i) {
+                    alpha *= 0.45;
+                }
                 self.shelf_row(path, dx + 14.0, ry + off, dw - 28.0, alpha, i == 0);
             }
             unsafe { self.rt.PopAxisAlignedClip(); }
+            // Hint hover drag-out (mockup): tooltip kecil di
+            // bawah baris, pindah ke atas bila mentok kotak.
+            if !self.full.shelf_ole_started && !self.full.shelf_confirm {
+                if let Some(i) = self.shelf_hover_row() {
+                    let ry = list_top + i as f32 * 30.0 - scroll;
+                    let label = "Drag out to another app";
+                    let tw = self.measure_text(label, 11.5, false) + 22.0;
+                    let (mx, _my) = self.full.mouse;
+                    let tx = (mx - tw / 2.0).clamp(dx + 8.0, dx + dw - tw - 8.0);
+                    let ty = if ry + 64.0 <= dy + dh {
+                        ry + 34.0
+                    } else {
+                        ry - 28.0
+                    };
+                    self.rrect(tx, ty, tw, 24.0, 8.0,
+                               color(0.16, 0.16, 0.18, a * 0.97));
+                    self.rrect_stroke(tx, ty, tw, 24.0, 8.0,
+                                      color(1.0, 1.0, 1.0, a * 0.18), 1.0);
+                    self.txt_c(label, tx, ty + 5.0, tw, 11.5, false,
+                               (0.85, 0.85, 0.87), a);
+                }
+            }
             // Trash 30x30 pojok kanan atas dalam kotak.
             let (mx, my) = self.full.mouse;
             let thov = mx >= dx + dw - 38.0 && mx <= dx + dw - 8.0
@@ -2996,6 +3061,56 @@ impl State {
         }
     }
 
+    /* Mouse-up tanpa drag pada baris Shelf = klik biasa
+       (open/copy sesuai setting shelfClick), sama seperti
+       sebelum drag-out ada. */
+    pub fn shelf_row_click(&mut self) {
+        if let Some(i) = self.full.shelf_drag_idx.take() {
+            if i < self.full.shelf.len() {
+                let path = self.full.shelf[i].clone();
+                if self.full.value("shelfClick") == "copy" {
+                    clip_set(&path);
+                    self.toast("Path copied", &truncate(&path, 48));
+                } else {
+                    open_path(&path);
+                }
+            }
+        }
+        self.full.shelf_ole_started = false;
+        self.full.needs_draw = true;
+    }
+    /* Selesai drag-out OLE (dipanggil wndproc setelah
+       DoDragDrop kembali, borrow STATE diambil lagi).
+       Copy berhasil: toast pill. Cancel: diam, Shelf utuh.
+       Gagal: path disalin ke clipboard + toast fallback,
+       tidak ada yang terhapus. */
+    pub fn shelf_drag_finish(&mut self, path: &str,
+                             result: crate::dragout::ShelfDragResult) {
+        use crate::dragout::ShelfDragResult as R;
+        self.drag = Drag::None;
+        self.full.shelf_drag_idx = None;
+        self.full.shelf_ole_started = false;
+        match result {
+            R::Copied => {
+                self.full.shelf_pill_toast = Some((
+                    "Copied".into(),
+                    "Original stays on your Shelf".into(),
+                    now_tick() + 3500,
+                ));
+            }
+            R::Cancelled => {}
+            R::Failed => {
+                clip_set(path);
+                self.full.shelf_pill_toast = Some((
+                    "Drag-out failed".into(),
+                    "Path copied instead".into(),
+                    now_tick() + 3500,
+                ));
+            }
+        }
+        self.full.needs_draw = true;
+    }
+
     /* Layout DirectWrite editor Quick Notes (rata kiri, wrap).
        Teks, highlight, caret, dan hit-test mouse memakai layout
        yang sama persis, jadi posisi caret selalu nempel teks
@@ -3157,12 +3272,17 @@ impl State {
                         let path = self.full.shelf[i].clone();
                         clip_set(&path);
                         self.toast("Path copied", &truncate(&path, 48));
-                    } else if self.full.value("shelfClick") == "copy" {
-                        let path = self.full.shelf[i].clone();
-                        clip_set(&path);
-                        self.toast("Path copied", &truncate(&path, 48));
                     } else {
-                        open_path(&self.full.shelf[i].clone());
+                        // Badan baris: kandidat drag-out OLE.
+                        // Aksi klik (open/copy sesuai shelfClick)
+                        // ditunda ke mouse-up bila tidak melewati
+                        // threshold drag, supaya klik tetap jalan
+                        // persis seperti sebelumnya.
+                        self.drag = Drag::ShelfDragOut;
+                        self.full.shelf_drag_idx = Some(i);
+                        self.full.shelf_ole_started = false;
+                        self.full.drag_start =
+                            (cx, cy, self.full.shelf_scroll, false);
                     }
                     return true;
                 }
@@ -4707,6 +4827,12 @@ impl State {
             self.full.needs_draw = true;
         }
         // Toast/HUD kedaluwarsa
+        if let Some((_, _, until)) = self.full.shelf_pill_toast {
+            if now > until {
+                self.full.shelf_pill_toast = None;
+                self.full.needs_draw = true;
+            }
+        }
         if let Some((_, _, until)) = self.full.toast_msg {
             if now > until {
                 self.full.toast_msg = None;

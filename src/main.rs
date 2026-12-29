@@ -100,6 +100,7 @@ unsafe fn monitor_ui_scale(monitor: HMONITOR, dpi: u32) -> (f32, MONITORINFO) {
 fn scale_matrix(s: f32) -> Matrix3x2 {
     Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 }
 }
+mod dragout;
 mod full;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
 pub const VERSION: &str = env!("CARGO_PKG_VERSION"); // ikut Cargo.toml, terlihat di About + tray
@@ -173,6 +174,7 @@ enum Drag {
     DockScroll,
     LyricScroll,
     NoteSelect, // drag block teks di editor Quick Notes
+    ShelfDragOut, // kandidat/aktif drag file Shelf keluar (OLE)
 }
 
 struct State {
@@ -1660,11 +1662,13 @@ impl State {
             && self.full.value("minimalStyle") == "hidden"
             && self.toast.is_none() && self.charge_toast.is_none()
             && self.device_toast.is_none() && self.full.hud.is_none()
+            && self.full.shelf_pill_toast.is_none()
             && !(self.lyrics_on && self.media.playing && self.full.on("lyricPill")) {
             38.0
         } else if self.minimal_notch() && self.toast.is_none()
             && self.charge_toast.is_none() && self.device_toast.is_none()
-            && self.full.hud.is_none() {
+            && self.full.hud.is_none()
+            && self.full.shelf_pill_toast.is_none() {
             40.0
         } else { IDLE_H };
         base * self.idle_scale()
@@ -1684,6 +1688,16 @@ impl State {
             let (label, snippet) = self.notif_toast_texts(&n, count);
             let text_w = self.measure_text(&label, 13.0, true)
                 .max(self.measure_text(&snippet, 12.5, false))
+                .min(NOTIF_TOAST_TEXT_MAX_W);
+            return (NOTIF_TOAST_OVERHEAD + text_w)
+                .clamp(NOTIF_TOAST_MIN_W,
+                       NOTIF_TOAST_OVERHEAD + NOTIF_TOAST_TEXT_MAX_W) * sc;
+        }
+        // Toast hasil Shelf drag-out: ikon kucing 26 + teks
+        // dua baris, lebar terukur sama pola toast notif.
+        if let Some((title, body, _)) = self.full.shelf_pill_toast.clone() {
+            let text_w = self.measure_text(&title, 13.0, true)
+                .max(self.measure_text(&body, 12.5, false))
                 .min(NOTIF_TOAST_TEXT_MAX_W);
             return (NOTIF_TOAST_OVERHEAD + text_w)
                 .clamp(NOTIF_TOAST_MIN_W,
@@ -2835,6 +2849,19 @@ impl State {
                     self.text(&self.ellipsize(&snippet, 12.5 * sc, false, avail),
                               x + 52.0 * sc, h / 2.0 + 1.0 * sc, avail, 12.5 * sc, false,
                               color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else if let Some((title, body, _)) =
+                    self.full.shelf_pill_toast.clone() {
+                    // Toast hasil Shelf drag-out di pill idle:
+                    // kucing + judul/isi, ellipsis piksel.
+                    let sc = self.idle_scale();
+                    self.cat(x + 29.0 * sc, h / 2.0, 0.62 * sc, a);
+                    let avail = (w - NOTIF_TOAST_OVERHEAD * sc).max(40.0);
+                    self.text(&self.ellipsize(&title, 13.0 * sc, true, avail),
+                              x + 52.0 * sc, h / 2.0 - 17.0 * sc, avail, 13.0 * sc, true,
+                              color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    self.text(&self.ellipsize(&body, 12.5 * sc, false, avail),
+                              x + 52.0 * sc, h / 2.0 + 1.0 * sc, avail, 12.5 * sc, false,
+                              color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
                 } else if self.charge_toast.is_some() || self.device_toast.is_some() {
                     /* Toast charge/device persis preview: masuk
                        toastSpringSmooth .4s (opacity 0, naik 6px,
@@ -3586,7 +3613,10 @@ impl State {
            (noactivate) jadi WM_KEYDOWN tidak sampai; poll
            GetAsyncKeyState edge-triggered. Panel tetap terbuka. */
         {
-            let esc = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+            // Selama drag-out OLE modal, Esc milik DoDragDrop
+            // (cancel drag), bukan collapse panel.
+            let esc = !self.full.shelf_ole_started
+                && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
             if esc && !self.esc_down && self.full.focus == "todo" {
                 // Esc batalkan Add/Edit inline, panel tetap terbuka.
                 self.full.todo_adding = false;
@@ -4011,7 +4041,7 @@ impl State {
         }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0
             || (self.notif_scroll_target - self.notif_scroll).abs() > 0.05;
-        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.charge_toast.is_some() || self.device_toast.is_some() || self.undo.is_some() || self.full.hud.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
+        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.charge_toast.is_some() || self.device_toast.is_some() || self.undo.is_some() || self.full.hud.is_some() || self.full.shelf_pill_toast.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
             self.second = sec;
             self.draw(hwnd);
         }
@@ -4207,6 +4237,16 @@ impl State {
                     } + 4000;
                 }
             }
+            Drag::ShelfDragOut => {
+                // Threshold ~6px FISIK (koordinat di sini logis,
+                // sudah dibagi skala universal): di bawah itu
+                // masih klik biasa, di atasnya wndproc memulai
+                // DoDragDrop OLE di luar borrow STATE.
+                let (sx, sy, _, _) = self.full.drag_start;
+                if (cx - sx).hypot(cy - sy) > 6.0 / ui_scale() {
+                    self.full.drag_start.3 = true;
+                }
+            }
             Drag::ListScroll | Drag::DockScroll => self.full_drag(cx, cy),
             Drag::NoteSelect => {
                 // Anchor tetap di titik tekan, caret mengikuti mouse
@@ -4240,6 +4280,12 @@ impl State {
             }
         }
         self.full_drag_end();
+        if self.drag == Drag::ShelfDragOut && !self.full.shelf_ole_started {
+            // Mouse-up sebelum threshold = klik baris biasa.
+            // (Bila OLE sempat jalan, finish-nya di wndproc dan
+            // drag sudah None, jadi tidak masuk sini.)
+            self.shelf_row_click();
+        }
         if self.drag == Drag::Seek && self.media.duration > 0.0 {
             media_seek(self.media.position);
         }
@@ -4423,17 +4469,69 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let cx = (lp.0 & 0xFFFF) as i16 as f32 / ui_scale();
             let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / ui_scale();
+            /* Shelf drag-out: begitu threshold lewat, DoDragDrop
+               OLE harus jalan TANPA borrow STATE (loop modalnya
+               memompa pesan; timer step/hover polling butuh
+               borrow itu). Jadi ekstrak path, gambar baris
+               meredup, lepas borrow, baru drag. drag tetap
+               ShelfDragOut selama modal supaya step menahan
+               panel terbuka. */
+            let mut pending: Option<String> = None;
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
                     if st.drag != Drag::None {
                         st.drag_to(cx, cy);
+                        if st.drag == Drag::ShelfDragOut
+                            && st.full.drag_start.3
+                            && !st.full.shelf_ole_started {
+                            if let Some(i) = st.full.shelf_drag_idx {
+                                if i < st.full.shelf.len() {
+                                    st.full.shelf_ole_started = true;
+                                    pending = Some(st.full.shelf[i].clone());
+                                }
+                            }
+                        }
                         st.draw(hwnd);
                     }
                 }
                 }
             });
+            if let Some(path) = pending {
+                let result = dragout::shelf_drag_out(&path);
+                STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
+                            st.shelf_drag_finish(&path, result);
+                            st.draw(hwnd);
+                        }
+                    }
+                });
+                // Capture mouse dari LBUTTONDOWN dilepas di sini;
+                // LBUTTONUP yang mungkin menyusul jadi no-op
+                // karena drag sudah None.
+                let _ = ReleaseCapture();
+            }
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            // Hover badan baris Shelf = kursor grab (tangan).
+            let grab = STATE.with(|s| {
+                s.try_borrow().ok().and_then(|g| {
+                    g.as_ref().map(|st| {
+                        st.expanded && st.shelf_hover_row().is_some()
+                    })
+                }).unwrap_or(false)
+            });
+            if grab {
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(Some(cur));
+                    }
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_MOUSEHWHEEL => {
             // Swipe dua jari horizontal: ganti halaman / scroll dock.
