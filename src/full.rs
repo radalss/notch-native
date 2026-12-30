@@ -8,6 +8,70 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyState
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+/* Toast aksi reminder (v0.5.31, ACC Aru): satu baris
+   setinggi pill biasa (60 logis), maks 2 tombol + x.
+   Feedback polos memakai action=None. */
+#[derive(Clone)]
+pub enum ToastAction {
+    PomoFocusDone,
+    PomoBreakDone,
+    Water,
+    Prayer(String, String), // nama, jam (snooze mengingatkan yang sama)
+    Timer(f32),              // durasi asal untuk Restart
+    Todo,
+}
+impl ToastAction {
+    pub fn labels(&self, todo_snooze: &str) -> Vec<String> {
+        match self {
+            ToastAction::PomoFocusDone =>
+                vec!["Start break".into(), "Snooze 5 min".into()],
+            ToastAction::PomoBreakDone =>
+                vec!["Start focus".into(), "Snooze 5 min".into()],
+            ToastAction::Water =>
+                vec!["Drink now".into(), "Snooze 15 min".into()],
+            ToastAction::Prayer(..) => vec!["Snooze 5 min".into()],
+            ToastAction::Timer(_) =>
+                vec!["Restart".into(), "Snooze 5 min".into()],
+            ToastAction::Todo =>
+                vec!["Open Todo".into(), format!("Snooze {todo_snooze} min")],
+        }
+    }
+    pub fn accent(&self) -> (f32, f32, f32) {
+        match self {
+            ToastAction::PomoFocusDone | ToastAction::PomoBreakDone =>
+                (0.55, 0.36, 0.96),
+            ToastAction::Water => PAGE_COLORS[2],
+            ToastAction::Prayer(..) => PAGE_COLORS[7],
+            ToastAction::Timer(_) => PAGE_COLORS[10],
+            ToastAction::Todo => PAGE_COLORS[4],
+        }
+    }
+    pub fn same_kind(&self, other: &ToastAction) -> bool {
+        matches!((self, other),
+            (ToastAction::PomoFocusDone, ToastAction::PomoFocusDone)
+            | (ToastAction::PomoBreakDone, ToastAction::PomoBreakDone)
+            | (ToastAction::Water, ToastAction::Water)
+            | (ToastAction::Prayer(..), ToastAction::Prayer(..))
+            | (ToastAction::Timer(_), ToastAction::Timer(_))
+            | (ToastAction::Todo, ToastAction::Todo))
+    }
+}
+#[derive(Clone)]
+pub struct PillToast {
+    pub title: String,
+    pub body: String,
+    pub until: u64,
+    pub dur: u64,
+    pub action: Option<ToastAction>,
+}
+pub struct QueuedToast {
+    pub title: String,
+    pub body: String,
+    pub queued: u64,
+    pub dur: u64,
+    pub action: Option<ToastAction>,
+}
+
 pub struct Full {
     pub all_open: bool,
     pub dock_scroll: f32,
@@ -28,8 +92,8 @@ pub struct Full {
     pub shelf_clear_at: Option<u64>, // vacuum clear-all berurutan
     pub shelf_drag_idx: Option<usize>, // baris kandidat/aktif drag-out OLE
     pub shelf_ole_started: bool, // DoDragDrop modal sedang jalan
-    pub pill_toast: Option<(String, String, u64)>, // toast pill idle aktif (reminder/feedback/Shelf)
-    pub pill_toast_queue: Vec<(String, String, u64)>, // antre toast pill (judul, isi, queued_at)
+    pub pill_toast: Option<PillToast>, // toast pill idle aktif (reminder/feedback/Shelf)
+    pub pill_toast_queue: Vec<QueuedToast>, // antre toast pill
     pub swipe_acc: f32, // akumulasi swipe dua jari horizontal
     pub swipe_until: u64, // cooldown ganti halaman via swipe
     // Ghost vacuum hapus/clear-all: label, x, y, w, h, target x/y, mulai
@@ -118,7 +182,7 @@ pub struct Full {
     pub settings_drag: Option<(i32, i32, i32, i32)>,
     pub settings_mouse: (f32, f32), // hover sidebar/titlebar Settings
     // Toast generik (cat reminder) + HUD
-    pub toast_msg: Option<(String, String, u64)>,
+    pub toast_msg: Option<PillToast>, // toast di dalam panel terbuka
     pub hud: Option<(String, f32, u64)>,
     pub hud_pending: Option<(String, f32, u64)>, // HUD antre saat panel terbuka/toast aktif (label, frac, queued_at)
     pub hud_disp: f32, // nilai bar HUD yang digambar, dianimasikan ke target (preview transition width .18s ease-out)
@@ -130,6 +194,10 @@ pub struct Full {
     pub pupil: (f32, f32), // offset pupil kucing mengikuti kursor (lerp)
     pub reminder_at: u64,
     pub prev_pomo_focus: bool,
+    pub pomo_extra_focus: bool, // snooze fokus ekstra: sesi tidak nambah lagi
+    pub water_snooze_at: u64,   // 0 = tidak ada snooze Water pending
+    pub prayer_snooze: Option<(u64, String, String)>, // (due, nama, jam)
+    pub todo_snooze_at: u64,    // 0 = tidak ada snooze Todo pending
     pub pomo_anim_at: u64, // klik Pause/Start terakhir (animasi morph)
     pub pomo_anim_from_running: bool,
     pub toggle_anim: Option<(u64, u64, bool)>, // (hash key, mulai, ke on) knob geser
@@ -217,7 +285,8 @@ impl Full {
             settings_drag: None, settings_mouse: (-1.0, -1.0),
             toast_msg: None, hud: None, hud_pending: None, hud_disp: 0.0, last_vol: -1.0, caps: false,
             clip_poll_at: 0, backup_done_day: String::new(),
-            ocr_pending: false, pupil: (0.0, 0.0), reminder_at: 0, prev_pomo_focus: true,
+            ocr_pending: false, pupil: (0.0, 0.0), reminder_at: 0, prev_pomo_focus: true, pomo_extra_focus: false,
+            water_snooze_at: 0, prayer_snooze: None, todo_snooze_at: 0,
             pomo_anim_at: 0, pomo_anim_from_running: false, toggle_anim: None,
             shortcut_down: false,
         };
@@ -1114,26 +1183,297 @@ impl State {
         true
     }
 
-    /* Toast cat reminder di atas dock. HUD hanya di pill idle. */
+    /* Toast di dalam panel terbuka (di atas dock): kartu
+       polos 54 seperti lama; toast aksi satu baris 60
+       dengan tombol yang sama seperti di pill idle, supaya
+       perilaku konsisten panel terbuka/tertutup dan tidak
+       dobel. Kliknya ditangani click_action_toast sebelum
+       handler halaman/dock. */
     pub fn draw_overlays(&mut self, x: f32, w: f32, h: f32, a: f32) {
         self.draw_ghosts(a);
-        if let Some((title, body, _)) = self.full.toast_msg.clone() {
-            let tw = 380.0f32.min(w - 40.0);
-            let tx = x + (w - tw) / 2.0;
-            let ty = h - 128.0;
-            self.rrect(tx, ty, tw, 54.0, 18.0, color(0.14, 0.14, 0.16, a * 0.98));
-            self.cat(tx + 30.0, ty + 27.0, 0.9, a);
-            self.txt(&self.ellipsize(&title, 14.0, true, tw - 70.0),
-                     tx + 56.0, ty + 9.0, tw - 70.0, 14.0, true, (1.0, 1.0, 1.0), a);
-            self.txt(&self.ellipsize(&body, 12.0, false, tw - 70.0),
-                     tx + 56.0, ty + 29.0, tw - 70.0, 12.0,
-                     false, (0.75, 0.75, 0.78), a);
+        if let Some(t) = self.full.toast_msg.clone() {
+            if t.action.is_some() {
+                let (tx, ty, tw, th) = self.panel_toast_geom(x, w, h, &t);
+                self.rrect(tx, ty, tw, th, 20.0,
+                           color(0.14, 0.14, 0.16, a * 0.98));
+                self.draw_action_toast(tx, ty, tw, th, 1.0, a, &t);
+            } else {
+                let tw = 380.0f32.min(w - 40.0);
+                let tx = x + (w - tw) / 2.0;
+                let ty = h - 128.0;
+                self.rrect(tx, ty, tw, 54.0, 18.0,
+                           color(0.14, 0.14, 0.16, a * 0.98));
+                self.cat(tx + 30.0, ty + 27.0, 0.9, a);
+                self.txt(&self.ellipsize(&t.title, 14.0, true, tw - 70.0),
+                         tx + 56.0, ty + 9.0, tw - 70.0, 14.0, true,
+                         (1.0, 1.0, 1.0), a);
+                self.txt(&self.ellipsize(&t.body, 12.0, false, tw - 70.0),
+                         tx + 56.0, ty + 29.0, tw - 70.0, 12.0,
+                         false, (0.75, 0.75, 0.78), a);
+            }
         }
         /* HUD TIDAK digambar di panel terbuka (preview
            showHud/showHudText: if (expanded) return) — dulu
            overlay ini menimpa seek/controls Music. HUD antre
            di hud_pending dan tampil di pill idle setelah panel
            nutup (flush di tick). */
+    }
+    /* Lebar toast aksi logis (belum skala idle): ikon 36 +
+       teks terukur + tombol terukur + x, maks 520 (ACC Aru:
+       ukuran biasa, bukan panel mini). Teks yang kelebihan
+       di-ellipsis saat digambar. */
+    pub fn action_toast_width(&self, t: &PillToast) -> f32 {
+        let Some(action) = &t.action else { return 380.0 };
+        let text_w = self.measure_text(&t.title, 15.0, true)
+            .max(self.measure_text(&t.body, 12.0, false));
+        let btns: f32 = action.labels(&self.full.value("todoSnooze"))
+            .iter()
+            .map(|l| (self.measure_text(l, 13.0, true) + 30.0).max(64.0))
+            .sum::<f32>()
+            + 7.0 * (action.labels(&self.full.value("todoSnooze")).len() as f32 - 1.0).max(0.0);
+        (14.0 + 36.0 + 11.0 + text_w + 12.0 + btns + 7.0 + 26.0 + 10.0)
+            .clamp(360.0, 520.0)
+    }
+    pub fn panel_toast_geom(&self, x: f32, w: f32, h: f32,
+                            t: &PillToast) -> (f32, f32, f32, f32) {
+        let tw = self.action_toast_width(t).min(w - 40.0);
+        // Panel kecil (Ask AI pill 720x78): kartu menimpa pill
+        // sementara, bukan keluar layar di y negatif.
+        (x + (w - tw) / 2.0, (h - 134.0).max(4.0), tw, 60.0)
+    }
+    /* Rect tombol aksi + x di dalam rect toast (x,y,w,h)
+       berskala sc, rata kanan. Satu sumber draw + klik. */
+    pub fn action_toast_btns(&self, x: f32, y: f32, w: f32, h: f32,
+                             sc: f32, t: &PillToast)
+        -> (Vec<(f32, f32, f32, f32)>, (f32, f32, f32, f32)) {
+        let labels = t.action.as_ref()
+            .map(|a| a.labels(&self.full.value("todoSnooze")))
+            .unwrap_or_default();
+        let close = (x + w - 36.0 * sc, y + (h - 26.0 * sc) / 2.0,
+                     26.0 * sc, 26.0 * sc);
+        let mut right = close.0 - 7.0 * sc;
+        let mut btns = Vec::new();
+        for label in labels.iter().rev() {
+            let bw = (self.measure_text(label, 13.0, true) + 30.0)
+                .max(64.0) * sc;
+            right -= bw;
+            btns.push((right, y + (h - 36.0 * sc) / 2.0, bw, 36.0 * sc));
+            right -= 7.0 * sc;
+        }
+        btns.reverse();
+        (btns, close)
+    }
+    /* Isi toast aksi satu baris: ikon lingkaran (kucing,
+       Water logo air), judul/isi, tombol utama aksen +
+       kedua gelap, x kecil, bar waktu tipis di bawah. */
+    pub fn draw_action_toast(&mut self, x: f32, y: f32, w: f32, h: f32,
+                             sc: f32, a: f32, t: &PillToast) {
+        let Some(action) = &t.action else { return };
+        let accent = action.accent();
+        let (btns, close) = self.action_toast_btns(x, y, w, h, sc, t);
+        let cy = y + h / 2.0;
+        self.circle(x + 32.0 * sc, cy, 18.0 * sc,
+                    color(accent.0, accent.1, accent.2, a * 0.16), true);
+        if matches!(action, ToastAction::Water) {
+            // Logo air minum: tetes biru (lingkaran + ujung atas).
+            let blue = color(0.30, 0.70, 1.0, a);
+            self.circle(x + 32.0 * sc, cy + 5.0 * sc, 8.0 * sc, blue, true);
+            self.line(x + 25.5 * sc, cy + 2.0 * sc,
+                      x + 32.0 * sc, cy - 12.0 * sc, 5.0 * sc, blue);
+            self.line(x + 38.5 * sc, cy + 2.0 * sc,
+                      x + 32.0 * sc, cy - 12.0 * sc, 5.0 * sc, blue);
+            self.circle(x + 29.0 * sc, cy + 6.0 * sc, 2.2 * sc,
+                        color(1.0, 1.0, 1.0, a * 0.75), true);
+        } else {
+            self.cat(x + 32.0 * sc, cy, 0.62 * sc, a);
+        }
+        let text_x = x + 61.0 * sc;
+        let btn_left = btns.first().map(|b| b.0).unwrap_or(close.0);
+        let avail = (btn_left - text_x - 12.0 * sc).max(40.0);
+        self.txt(&self.ellipsize(&t.title, 15.0 * sc, true, avail),
+                 text_x, cy - 17.0 * sc, avail, 15.0 * sc, true,
+                 (1.0, 1.0, 1.0), a);
+        self.txt(&self.ellipsize(&t.body, 12.0 * sc, false, avail),
+                 text_x, cy + 1.0 * sc, avail, 12.0 * sc, false,
+                 (0.75, 0.75, 0.78), a);
+        let labels = action.labels(&self.full.value("todoSnooze"));
+        let (mx, my) = self.full.mouse;
+        for (i, (bx, by, bw, bh)) in btns.iter().enumerate() {
+            let hov = mx >= *bx && mx <= bx + bw && my >= *by && my <= by + bh;
+            let bg = if i == 0 {
+                let f = if hov { 1.12 } else { 1.0 };
+                ((accent.0 * f).min(1.0), (accent.1 * f).min(1.0),
+                 (accent.2 * f).min(1.0))
+            } else if hov { (0.20, 0.20, 0.23) } else { (0.15, 0.15, 0.17) };
+            self.pressable(*bx, *by, *bw, *bh, bh / 2.0, accent);
+            self.rrect(*bx, *by, *bw, *bh, bh / 2.0,
+                       color(bg.0, bg.1, bg.2, a));
+            self.txt_c(&labels[i], *bx, by + bh / 2.0 - 8.0 * sc, *bw,
+                       13.0 * sc, true, (1.0, 1.0, 1.0), a);
+        }
+        let hov = mx >= close.0 && mx <= close.0 + close.2
+            && my >= close.1 && my <= close.1 + close.3;
+        self.pressable(close.0, close.1, close.2, close.3, close.2 / 2.0,
+                       accent);
+        self.circle(close.0 + close.2 / 2.0, close.1 + close.3 / 2.0,
+                    close.2 / 2.0,
+                    color(1.0, 1.0, 1.0, a * if hov { 0.18 } else { 0.10 }),
+                    true);
+        self.txt_c("×", close.0, close.1 + close.3 / 2.0 - 9.0 * sc,
+                   close.2, 15.0 * sc, false, (0.80, 0.80, 0.84), a);
+        // Bar waktu tipis: sisa durasi toast.
+        let remain = t.until.saturating_sub(now_tick()) as f32
+            / t.dur.max(1) as f32;
+        let bar_w = (w - 36.0 * sc).max(0.0);
+        self.rrect(x + 18.0 * sc, y + h - 5.0 * sc, bar_w, 2.5 * sc,
+                   1.25 * sc, color(1.0, 1.0, 1.0, a * 0.12));
+        if remain > 0.0 {
+            self.rrect(x + 18.0 * sc, y + h - 5.0 * sc,
+                       (bar_w * remain.clamp(0.0, 1.0)).max(2.5 * sc),
+                       2.5 * sc, 1.25 * sc,
+                       color(accent.0, accent.1, accent.2, a * 0.85));
+        }
+    }
+    /* Klik toast aksi di rect (x,y,w,h) berskala sc.
+       Return true bila titik di dalam toast (klik ditelan,
+       panel tidak ikut terbuka); tombol/x menjalankan aksi
+       sekali lalu toast dibuang. */
+    pub fn click_action_toast(&mut self, cx: f32, cy: f32,
+                              x: f32, y: f32, w: f32, h: f32, sc: f32,
+                              panel: bool) -> bool {
+        if cx < x || cx > x + w || cy < y || cy > y + h {
+            return false;
+        }
+        // Notif Windows sedang menimpa pill: tombol aksi tidak
+        // terlihat, klik jangan sampai mengenai tombol hantu.
+        if !panel && self.toast.is_some() { return true; }
+        let t = if panel { self.full.toast_msg.clone() }
+                else { self.full.pill_toast.clone() };
+        let Some(t) = t else { return false };
+        if t.action.is_none() { return false; }
+        let (btns, close) = self.action_toast_btns(x, y, w, h, sc, &t);
+        let hit = |r: &(f32, f32, f32, f32)|
+            cx >= r.0 && cx <= r.0 + r.2 && cy >= r.1 && cy <= r.1 + r.3;
+        let idx = btns.iter().position(|r| hit(r));
+        if idx.is_none() && !hit(&close) {
+            return true; // badan toast: telan klik, tanpa aksi
+        }
+        if panel { self.full.toast_msg = None; }
+        else { self.full.pill_toast = None; }
+        self.hover_latch = true;
+        if let Some(i) = idx {
+            self.run_toast_action(t.action.clone().unwrap(), i);
+        }
+        self.full.needs_draw = true;
+        true
+    }
+    fn run_toast_action(&mut self, action: ToastAction, idx: usize) {
+        let now = now_tick();
+        match action {
+            ToastAction::PomoFocusDone => {
+                if idx == 0 {
+                    // Start break: fase break sudah siap, jalan.
+                    self.pomo_focus = false;
+                    self.full.prev_pomo_focus = false;
+                    self.pomo_left = self.pomo_total();
+                    self.pomo_running = true;
+                } else {
+                    // Snooze: fokus ekstra 5 menit, sesi tidak
+                    // nambah lagi saat ekstra ini selesai.
+                    self.pomo_focus = true;
+                    self.full.prev_pomo_focus = true;
+                    self.full.pomo_extra_focus = true;
+                    self.pomo_left = 5.0 * 60.0;
+                    self.pomo_running = true;
+                }
+            }
+            ToastAction::PomoBreakDone => {
+                if idx == 0 {
+                    self.pomo_focus = true;
+                    self.full.prev_pomo_focus = true;
+                    self.pomo_left = self.pomo_total();
+                    self.pomo_running = true;
+                } else {
+                    self.pomo_focus = false;
+                    self.full.prev_pomo_focus = false;
+                    self.pomo_left = 5.0 * 60.0;
+                    self.pomo_running = true;
+                }
+            }
+            ToastAction::Water => {
+                if idx == 0 {
+                    // Segelas = increment tombol Drink (+250).
+                    self.water_ml += 250;
+                    save_state(self.water_ml, &self.todos);
+                    self.full.water_snooze_at = 0;
+                } else {
+                    self.full.water_snooze_at = now + 15 * 60_000;
+                }
+            }
+            ToastAction::Prayer(name, time) => {
+                self.full.prayer_snooze =
+                    Some((now + 5 * 60_000, name, time));
+            }
+            ToastAction::Timer(total) => {
+                let dur = if idx == 0 { total } else { 5.0 * 60.0 };
+                self.full.timer_total = dur;
+                self.full.timer_left = dur;
+                self.full.timer_running = true;
+            }
+            ToastAction::Todo => {
+                if idx == 0 {
+                    self.expanded = true;
+                    self.hover_latch = false;
+                    self.hover_hold_w = 560.0;
+                    self.hover_hold_h = OPEN_H;
+                    self.goto(4);
+                } else {
+                    let mins: u64 = self.full.value("todoSnooze")
+                        .parse().unwrap_or(5);
+                    self.full.todo_snooze_at = now + mins * 60_000;
+                    self.full.todo_remind_at = now;
+                }
+            }
+        }
+    }
+    /* Kursor di atas tombol/x toast aksi (pill atau panel)? */
+    pub fn action_toast_hover(&self) -> bool {
+        let (mx, my) = self.full.mouse;
+        let hit = |r: &(f32, f32, f32, f32)|
+            mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+        if let Some(t) = &self.full.pill_toast {
+            if t.action.is_some() && !self.expanded {
+                let x = (WIN_W as f32 - self.w) / 2.0;
+                let (btns, close) = self.action_toast_btns(
+                    x, 0.0, self.w, self.h, self.idle_scale(), t);
+                return btns.iter().any(|r| hit(r)) || hit(&close);
+            }
+        }
+        if let Some(t) = &self.full.toast_msg {
+            if t.action.is_some() && self.expanded {
+                let x = (WIN_W as f32 - self.w) / 2.0;
+                let (tx, ty, tw, th) =
+                    self.panel_toast_geom(x, self.w, self.h, t);
+                let (btns, close) =
+                    self.action_toast_btns(tx, ty, tw, th, 1.0, t);
+                return btns.iter().any(|r| hit(r)) || hit(&close);
+            }
+        }
+        false
+    }
+    /* Buang toast aksi sejenis (aktif/antre/panel) karena
+       user sudah bertindak manual di halamannya. */
+    pub fn clear_toast_action(&mut self, kind: &ToastAction) {
+        let same = |t: &PillToast| t.action.as_ref()
+            .map(|a| a.same_kind(kind)).unwrap_or(false);
+        if self.full.pill_toast.as_ref().map(|t| same(t)).unwrap_or(false) {
+            self.full.pill_toast = None;
+        }
+        if self.full.toast_msg.as_ref().map(|t| same(t)).unwrap_or(false) {
+            self.full.toast_msg = None;
+        }
+        self.full.pill_toast_queue.retain(|q| !q.action.as_ref()
+            .map(|a| a.same_kind(kind)).unwrap_or(false));
     }
     /* Ghost vacuum: kartu lurus menyusut ke tombol clear/trash,
        tanpa muter (sama WebView), stagger dari waktu mulai. */
@@ -1161,32 +1501,49 @@ impl State {
             }
         }
     }
-    /* Toast generik (reminder + feedback) SATU jalur tampil:
-       panel terbuka -> kartu di dalam panel; panel tertutup ->
-       pill idle melebar (kucing + judul/isi, pola toast notif).
-       Dulu toast_msg hanya digambar di panel terbuka, jadi
-       Pomodoro/Timer/Water/Prayer/Todo selesai saat panel
-       tertutup tidak pernah terlihat (bug v0.5.29).
-       Prioritas pill: notif Windows > toast ini > charge/device
-       (digate di step) > HUD (antre) > lirik/minimal. Bila pill
-       sedang sibuk, toast antre maks 20 dtk lalu dibuang basi. */
+    /* Toast generik (feedback) + toast aksi reminder SATU
+       jalur tampil: panel terbuka -> kartu di dalam panel;
+       panel tertutup -> pill idle melebar. Prioritas pill:
+       notif Windows > toast ini > charge/device (digate di
+       step) > HUD (antre) > lirik/minimal. Bila pill sibuk,
+       toast antre (polos maks 20 dtk, aksi maks 60 dtk
+       supaya tidak kedaluwarsa sebelum sempat diklik). */
     pub fn toast(&mut self, title: &str, body: &str) {
         self.toast_ms(title, body, 7000);
     }
     pub fn toast_ms(&mut self, title: &str, body: &str, pill_ms: u64) {
-        if self.expanded && self.full.settings_hwnd == 0 {
-            self.full.toast_msg =
-                Some((title.into(), body.into(), now_tick() + 8000));
+        self.toast_inner(title, body, pill_ms, None);
+    }
+    /* Toast aksi reminder: 20 detik, tombol bisa diklik. */
+    pub fn toast_action(&mut self, title: &str, body: &str,
+                        action: ToastAction) {
+        // Satu toast aksi sejenis saja: yang lama diganti.
+        self.clear_toast_action(&action);
+        self.toast_inner(title, body, 20_000, Some(action));
+    }
+    fn toast_inner(&mut self, title: &str, body: &str, pill_ms: u64,
+                   action: Option<ToastAction>) {
+        // Kartu panel sudah terisi: antre, jangan menimpa
+        // (terutama toast aksi yang belum diklik).
+        if self.expanded && self.full.settings_hwnd == 0
+            && self.full.toast_msg.is_none() {
+            let dur = if action.is_some() { 20_000 } else { 8000 };
+            self.full.toast_msg = Some(PillToast {
+                title: title.into(), body: body.into(),
+                until: now_tick() + dur, dur, action,
+            });
         } else {
-            self.toast_pill(title, body, pill_ms);
+            self.toast_pill_inner(title, body, pill_ms, action);
         }
         self.full.needs_draw = true;
     }
     /* Paksa jalur pill (hasil Shelf drag-out: panel masih
-       terbaca expanded sesaat sesudah drop di luar). Kedaluwarsa
-       pill dijeda selama panel terbuka/notif Windows tampil,
-       jadi tidak hilang sebelum sempat terlihat. */
+       terbaca expanded sesaat sesudah drop di luar). */
     pub fn toast_pill(&mut self, title: &str, body: &str, pill_ms: u64) {
+        self.toast_pill_inner(title, body, pill_ms, None);
+    }
+    fn toast_pill_inner(&mut self, title: &str, body: &str,
+                        pill_ms: u64, action: Option<ToastAction>) {
         let busy = self.full.settings_hwnd != 0 || self.toast.is_some()
             || self.charge_toast.is_some()
             || self.device_toast.is_some() || self.full.hud.is_some()
@@ -1194,12 +1551,16 @@ impl State {
             || !self.full.pill_toast_queue.is_empty();
         if busy {
             if self.full.pill_toast_queue.len() < 4 {
-                self.full.pill_toast_queue.push(
-                    (title.into(), body.into(), now_tick()));
+                self.full.pill_toast_queue.push(QueuedToast {
+                    title: title.into(), body: body.into(),
+                    queued: now_tick(), dur: pill_ms, action,
+                });
             }
         } else {
-            self.full.pill_toast =
-                Some((title.into(), body.into(), now_tick() + pill_ms));
+            self.full.pill_toast = Some(PillToast {
+                title: title.into(), body: body.into(),
+                until: now_tick() + pill_ms, dur: pill_ms, action,
+            });
         }
         self.full.needs_draw = true;
     }
@@ -1302,7 +1663,9 @@ impl State {
                  lx, time_y, content_w, time_size, true, (1.0, 1.0, 1.0),
                  a * timer_alpha);
         let sub_y = time_y + if self.page_full { 87.0 } else { 54.0 };
-        let dur = if self.pomo_focus {
+        let dur = if self.pomo_focus && self.full.pomo_extra_focus {
+            5
+        } else if self.pomo_focus {
             self.full.value("pomoFocus").parse::<u32>().unwrap_or(25)
         } else {
             self.full.value("pomoBreak").parse::<u32>().unwrap_or(5)
@@ -3379,11 +3742,17 @@ impl State {
                     self.full.pomo_anim_from_running = self.pomo_running;
                     self.full.pomo_anim_at = now_tick();
                     self.pomo_running = !self.pomo_running;
+                    // Start manual = pilihan sudah diambil,
+                    // toast aksi Pomodoro tidak diperlukan lagi.
+                    self.clear_toast_action(&ToastAction::PomoFocusDone);
+                    self.clear_toast_action(&ToastAction::PomoBreakDone);
                     return true;
                 }
                 if hit(cx, cy, rx + rw - 30.0, ry, 30.0, 34.0) {
                     self.pomo_running = false;
                     self.pomo_left = self.pomo_total();
+                    self.clear_toast_action(&ToastAction::PomoFocusDone);
+                    self.clear_toast_action(&ToastAction::PomoBreakDone);
                     return true;
                 }
                 // Klik label mode = skip Focus/Break (manual:
@@ -3394,7 +3763,10 @@ impl State {
                     self.pomo_running = false;
                     self.pomo_focus = !self.pomo_focus;
                     self.full.prev_pomo_focus = self.pomo_focus;
+                    self.full.pomo_extra_focus = false;
                     self.pomo_left = self.pomo_total();
+                    self.clear_toast_action(&ToastAction::PomoFocusDone);
+                    self.clear_toast_action(&ToastAction::PomoBreakDone);
                     return true;
                 }
                 false
@@ -3405,7 +3777,10 @@ impl State {
                     if hit(cx, cy, bx, by, bw, bh) {
                         match i {
                             0 => { self.water_ml += 250;
-                                   save_state(self.water_ml, &self.todos); }
+                                   save_state(self.water_ml, &self.todos);
+                                   self.full.water_snooze_at = 0;
+                                   self.clear_toast_action(
+                                       &ToastAction::Water); }
                             1 => self.open_settings(),
                             _ => {
                                 let cur = self.full.on("waterReminder");
@@ -3424,6 +3799,8 @@ impl State {
                 if (cx - rcx).powi(2) + (cy - rcy).powi(2) <= rr * rr {
                     self.water_ml += 500;
                     save_state(self.water_ml, &self.todos);
+                    self.full.water_snooze_at = 0;
+                    self.clear_toast_action(&ToastAction::Water);
                     return true;
                 }
                 if hit(cx, cy, lx, top, 90.0, 48.0) {
@@ -3762,6 +4139,7 @@ impl State {
                         self.full.timer_total = mins * 60.0;
                         self.full.timer_left = self.full.timer_total;
                         self.full.timer_running = false;
+                        self.clear_toast_action(&ToastAction::Timer(0.0));
                         self.full.save();
                         return true;
                     }
@@ -3776,11 +4154,13 @@ impl State {
                         self.full.timer_left = self.full.timer_total;
                     }
                     self.full.timer_running = !self.full.timer_running;
+                    self.clear_toast_action(&ToastAction::Timer(0.0));
                     return true;
                 }
                 if hit(cx, cy, x + w / 2.0 + 8.0, 188.0 + yo, 96.0, 36.0) {
                     self.full.timer_running = false;
                     self.full.timer_left = self.full.timer_total;
+                    self.clear_toast_action(&ToastAction::Timer(0.0));
                     return true;
                 }
                 false
@@ -4008,7 +4388,9 @@ impl State {
         self.full.drag_start = (cx, cy, start, false);
     }
     pub fn pomo_total(&self) -> f32 {
-        if self.pomo_focus {
+        if self.pomo_focus && self.full.pomo_extra_focus {
+            5.0 * 60.0 // snooze fokus ekstra
+        } else if self.pomo_focus {
             self.full.value("pomoFocus").parse::<f32>().unwrap_or(25.0) * 60.0
         } else {
             self.full.value("pomoBreak").parse::<f32>().unwrap_or(5.0) * 60.0
@@ -4916,9 +5298,11 @@ impl State {
                 self.full.timer_running = false;
                 if self.full.on("sounds") { beep(); }
                 let mins = (self.full.timer_total / 60.0) as u32;
-                self.toast("Timer done",
-                           &format!("{}:{:02} countdown finished.",
-                                    mins, (self.full.timer_total % 60.0) as u32));
+                let total = self.full.timer_total;
+                self.toast_action("Timer done",
+                    &format!("{}:{:02} countdown finished.",
+                             mins, (total % 60.0) as u32),
+                    ToastAction::Timer(total));
             }
         }
         // Pomodoro selesai -> toast (step utama sudah ganti fase)
@@ -5029,45 +5413,120 @@ impl State {
             }
             self.full.needs_draw = true;
         }
+        // Toast aksi berpindah permukaan mengikuti panel:
+        // pill -> kartu panel saat panel kebuka, kartu panel
+        // -> pill saat panel nutup, sisa umur dipertahankan
+        // supaya tombol tidak hilang di tengah jalan.
+        if self.expanded && self.full.settings_hwnd == 0
+            && self.full.toast_msg.is_none()
+            && self.full.pill_toast.as_ref()
+                .map(|t| t.action.is_some()).unwrap_or(false) {
+            self.full.toast_msg = self.full.pill_toast.take();
+            self.full.needs_draw = true;
+        }
+        if !self.expanded && self.full.settings_hwnd == 0
+            && self.full.pill_toast.is_none() && self.toast.is_none()
+            && self.full.toast_msg.as_ref()
+                .map(|t| t.action.is_some()).unwrap_or(false) {
+            self.full.pill_toast = self.full.toast_msg.take();
+            self.full.needs_draw = true;
+        }
         // Toast/HUD kedaluwarsa. Umur pill dijeda selama tidak
-        // terlihat: panel terbuka (Settings tertutup) atau notif
-        // Windows prioritas lebih tinggi sedang tampil.
-        if let Some((_, _, until)) = &mut self.full.pill_toast {
+        // terlihat (panel terbuka, Settings terbuka, notif
+        // Windows tampil) dan selama kursor di atas toast aksi
+        // (sedang dibaca/mau diklik, pola Undo).
+        if let Some(t) = &mut self.full.pill_toast {
+            let (mx, my) = self.full.mouse;
+            let px = (WIN_W as f32 - self.w) / 2.0;
+            let hovering = t.action.is_some()
+                && mx >= px && mx <= px + self.w
+                && my >= 0.0 && my <= self.h;
             if (self.expanded && self.full.settings_hwnd == 0)
                 || self.full.settings_hwnd != 0
-                || self.toast.is_some() {
-                *until += (dt * 1000.0) as u64;
-            } else if now > *until {
+                || self.toast.is_some() || hovering {
+                t.until += (dt * 1000.0) as u64;
+            } else if now > t.until {
                 self.full.pill_toast = None;
+                self.hover_latch = true;
                 self.full.needs_draw = true;
             }
         }
-        // Flush antrean toast pill: buang yang basi >20 dtk;
-        // tampil di panel bila sedang terbuka, selain itu di
-        // pill idle begitu prioritas di atasnya kosong.
-        self.full.pill_toast_queue
-            .retain(|(_, _, queued)| now.saturating_sub(*queued) <= 20_000);
+        // Flush antrean toast pill: polos basi >20 dtk dibuang,
+        // aksi >180 dtk; tampil di panel bila sedang terbuka,
+        // selain itu di pill idle begitu prioritas di atasnya
+        // kosong. Durasi tampil penuh sejak benar-benar tampil.
+        self.full.pill_toast_queue.retain(|q| {
+            let max_age = if q.action.is_some() { 180_000 } else { 20_000 };
+            now.saturating_sub(q.queued) <= max_age
+        });
         if self.full.pill_toast.is_none()
             && !self.full.pill_toast_queue.is_empty() {
             if self.expanded && self.full.settings_hwnd == 0
                 && self.full.toast_msg.is_none() {
-                let (title, body, _) = self.full.pill_toast_queue.remove(0);
-                self.full.toast_msg = Some((title, body, now + 8000));
+                let q = self.full.pill_toast_queue.remove(0);
+                let dur = if q.action.is_some() { q.dur } else { 8000 };
+                self.full.toast_msg = Some(PillToast {
+                    title: q.title, body: q.body,
+                    until: now + dur, dur, action: q.action,
+                });
                 self.full.needs_draw = true;
             } else if !self.expanded && self.full.settings_hwnd == 0
                 && self.toast.is_none()
                 && self.charge_toast.is_none()
                 && self.device_toast.is_none()
                 && self.full.hud.is_none() {
-                let (title, body, _) = self.full.pill_toast_queue.remove(0);
-                self.full.pill_toast = Some((title, body, now + 7000));
+                let q = self.full.pill_toast_queue.remove(0);
+                self.full.pill_toast = Some(PillToast {
+                    title: q.title, body: q.body,
+                    until: now + q.dur, dur: q.dur, action: q.action,
+                });
                 self.full.needs_draw = true;
             }
         }
-        if let Some((_, _, until)) = self.full.toast_msg {
-            if now > until {
+        if let Some(t) = &mut self.full.toast_msg {
+            if self.full.settings_hwnd != 0 {
+                t.until += (dt * 1000.0) as u64;
+            } else if now > t.until {
                 self.full.toast_msg = None;
                 self.full.needs_draw = true;
+            }
+        }
+        // Snooze reminder jatuh tempo: Water/Prayer/Todo
+        // mengingatkan lagi (aksi yang sama), hanya bila
+        // syaratnya masih berlaku.
+        if self.full.water_snooze_at > 0 && now >= self.full.water_snooze_at {
+            self.full.water_snooze_at = 0;
+            let goal: u32 = self.full.value("waterGoal")
+                .parse().unwrap_or(1500);
+            if self.full.on("waterReminder") && self.water_ml < goal {
+                self.toast_action("Time to drink",
+                    &format!("{} ml of {} ml today.", self.water_ml, goal),
+                    ToastAction::Water);
+            }
+        }
+        if let Some((due, name, time)) = self.full.prayer_snooze.clone() {
+            if now >= due {
+                self.full.prayer_snooze = None;
+                self.toast_action(&format!("{name} {time}"),
+                    "Prayer time in Pringsewu.",
+                    ToastAction::Prayer(name, time));
+                if self.full.on("prayerSound") && self.full.on("sounds") {
+                    beep();
+                }
+                // Snooze tidak mengulang pause media.
+            }
+        }
+        if self.full.todo_snooze_at > 0 && now >= self.full.todo_snooze_at {
+            self.full.todo_snooze_at = 0;
+            let today = today_days();
+            let left = self.todos.iter()
+                .filter(|t| t.2 == today && !t.0).count();
+            if left > 0 {
+                self.full.todo_remind_at = now;
+                self.toast_action("To-do reminder",
+                    &format!("{left} task(s) left today."),
+                    ToastAction::Todo);
+                if self.full.on("sounds") { beep(); }
             }
         }
         // Bar HUD smooth persis preview (.hud-bar i transition
@@ -5193,8 +5652,10 @@ impl State {
                     .filter(|t| t.2 == today && !t.0).count();
                 if left > 0 {
                     self.full.todo_remind_at = now;
-                    self.toast("To-do reminder",
-                               &format!("{left} task(s) left today."));
+                    self.full.todo_snooze_at = 0;
+                    self.toast_action("To-do reminder",
+                        &format!("{left} task(s) left today."),
+                        ToastAction::Todo);
                     if self.full.on("sounds") { beep(); }
                     }
             }
@@ -5209,14 +5670,28 @@ impl State {
                 self.full.save();
             }
         }
-        // Pomodoro fase berganti -> toast bila toggle on
+        // Pomodoro fase berganti (expiry alami di step utama;
+        // manual switch menyinkronkan prev_pomo_focus sehingga
+        // tidak toast palsu) -> toast aksi bila toggle on.
+        // Fase berikutnya menunggu pilihan (step utama menahan
+        // pomo_running); notify off = auto-jalan seperti lama.
         if self.pomo_focus != self.full.prev_pomo_focus {
             self.full.prev_pomo_focus = self.pomo_focus;
             if self.full.on("pomoNotify") {
                 if self.full.on("sounds") { beep(); }
-                self.toast(if self.pomo_focus { "Break done" } else { "Focus done" },
-                           if self.pomo_focus { "Back to focus." }
-                           else { "Take a break." });
+                if self.pomo_focus {
+                    let mins = self.full.value("pomoFocus")
+                        .parse::<u32>().unwrap_or(25);
+                    self.toast_action("Break done",
+                        &format!("Back to {mins} minutes of focus."),
+                        ToastAction::PomoBreakDone);
+                } else {
+                    let mins = self.full.value("pomoBreak")
+                        .parse::<u32>().unwrap_or(5);
+                    self.toast_action("Focus done",
+                        &format!("Time for a {mins}-minute break."),
+                        ToastAction::PomoFocusDone);
+                }
             }
         }
         // Reminder water/prayer (cek tiap menit)
@@ -5226,8 +5701,10 @@ impl State {
             if self.full.on("waterReminder") && (8..18).contains(&hh) && mm == 0 {
                 let goal: u32 = self.full.value("waterGoal").parse().unwrap_or(1500);
                 if self.water_ml < goal {
-                    self.toast("Time to drink",
-                               &format!("{} ml of {} ml today.", self.water_ml, goal));
+                    self.full.water_snooze_at = 0;
+                    self.toast_action("Time to drink",
+                        &format!("{} ml of {} ml today.", self.water_ml, goal),
+                        ToastAction::Water);
                     }
             }
             if self.full.on("prayerReminder") || self.full.on("prayerBefore10") {
@@ -5236,8 +5713,11 @@ impl State {
                     if let Some(t) = parse_hhmm(&time) {
                         if (self.full.on("prayerReminder") && t == now_min)
                             || (self.full.on("prayerBefore10") && t - 10 == now_min) {
-                            self.toast(&format!("{name} {time}"),
-                                       "Prayer time in Pringsewu.");
+                            self.full.prayer_snooze = None;
+                            self.toast_action(&format!("{name} {time}"),
+                                "Prayer time in Pringsewu.",
+                                ToastAction::Prayer(name.clone(),
+                                                    time.clone()));
                             if self.full.on("prayerSound")
                                 && self.full.on("sounds") { beep(); }
                             if self.full.on("prayerPauseMedia")

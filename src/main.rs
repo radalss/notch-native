@@ -1801,6 +1801,9 @@ impl State {
             && self.full.hud.is_none()
             && self.full.pill_toast.is_none() {
             40.0
+        } else if self.full.pill_toast.as_ref()
+            .map(|t| t.action.is_some()).unwrap_or(false) {
+            60.0 // toast aksi: nyaris pill biasa (55), ACC Aru
         } else { IDLE_H };
         base * self.idle_scale()
     }
@@ -1824,11 +1827,14 @@ impl State {
                 .clamp(NOTIF_TOAST_MIN_W,
                        NOTIF_TOAST_OVERHEAD + NOTIF_TOAST_TEXT_MAX_W) * sc;
         }
-        // Toast hasil Shelf drag-out: ikon kucing 26 + teks
-        // dua baris, lebar terukur sama pola toast notif.
-        if let Some((title, body, _)) = self.full.pill_toast.clone() {
-            let text_w = self.measure_text(&title, 13.0, true)
-                .max(self.measure_text(&body, 12.5, false))
+        // Toast pill: aksi = lebar terukur teks+tombol maks
+        // 520; polos (feedback/Shelf) pola toast notif lama.
+        if let Some(t) = self.full.pill_toast.clone() {
+            if t.action.is_some() {
+                return self.action_toast_width(&t) * sc;
+            }
+            let text_w = self.measure_text(&t.title, 13.0, true)
+                .max(self.measure_text(&t.body, 12.5, false))
                 .min(NOTIF_TOAST_TEXT_MAX_W);
             return (NOTIF_TOAST_OVERHEAD + text_w)
                 .clamp(NOTIF_TOAST_MIN_W,
@@ -3106,19 +3112,23 @@ impl State {
                     self.text(&self.ellipsize(&snippet, 12.5 * sc, false, avail),
                               x + 52.0 * sc, h / 2.0 + 1.0 * sc, avail, 12.5 * sc, false,
                               color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-                } else if let Some((title, body, _)) =
-                    self.full.pill_toast.clone() {
-                    // Toast hasil Shelf drag-out di pill idle:
-                    // kucing + judul/isi, ellipsis piksel.
+                } else if let Some(t) = self.full.pill_toast.clone() {
                     let sc = self.idle_scale();
-                    self.cat(x + 29.0 * sc, h / 2.0, 0.62 * sc, a);
-                    let avail = (w - NOTIF_TOAST_OVERHEAD * sc).max(40.0);
-                    self.text(&self.ellipsize(&title, 13.0 * sc, true, avail),
-                              x + 52.0 * sc, h / 2.0 - 17.0 * sc, avail, 13.0 * sc, true,
-                              color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-                    self.text(&self.ellipsize(&body, 12.5 * sc, false, avail),
-                              x + 52.0 * sc, h / 2.0 + 1.0 * sc, avail, 12.5 * sc, false,
-                              color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    if t.action.is_some() {
+                        // Toast aksi satu baris setinggi pill biasa.
+                        self.draw_action_toast(x, 0.0, w, h, sc, a, &t);
+                    } else {
+                        // Toast polos (feedback/Shelf): kucing +
+                        // judul/isi, ellipsis piksel.
+                        self.cat(x + 29.0 * sc, h / 2.0, 0.62 * sc, a);
+                        let avail = (w - NOTIF_TOAST_OVERHEAD * sc).max(40.0);
+                        self.text(&self.ellipsize(&t.title, 13.0 * sc, true, avail),
+                                  x + 52.0 * sc, h / 2.0 - 17.0 * sc, avail, 13.0 * sc, true,
+                                  color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.text(&self.ellipsize(&t.body, 12.5 * sc, false, avail),
+                                  x + 52.0 * sc, h / 2.0 + 1.0 * sc, avail, 12.5 * sc, false,
+                                  color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
                 } else if self.charge_toast.is_some() || self.device_toast.is_some() {
                     /* Toast charge/device persis preview: masuk
                        toastSpringSmooth .4s (opacity 0, naik 6px,
@@ -3837,8 +3847,15 @@ impl State {
                     // bergerak masuk sendiri.
                     let moved = self.last_cursor != (pt.x, pt.y);
                     let hover_opens = self.full.value("openMode") != "click";
+                    // Toast aksi: hover tidak membuka panel
+                    // (tombol harus bisa diklik); latch ditahan
+                    // supaya sesudah toast hilang kursor yang
+                    // masih di pill tidak langsung membuka.
+                    let action_toast = self.full.pill_toast.as_ref()
+                        .map(|t| t.action.is_some()).unwrap_or(false);
+                    if action_toast { self.hover_latch = true; }
                     self.expanded = (hover_opens && inside_pill
-                        && !self.hover_latch && moved)
+                        && !self.hover_latch && moved && !action_toast)
                         || self.pinned || self.drag != Drag::None
                         || !self.full.focus.is_empty();
                 }
@@ -4163,14 +4180,27 @@ impl State {
         if self.pomo_running {
             self.pomo_left -= dt;
             if self.pomo_left <= 0.0 {
-                /* bunyi selesai: tahap berikutnya */
+                /* Fase selesai: ganti fase + siapkan durasi
+                   berikutnya. Notify on -> fase menunggu
+                   pilihan toast aksi / Start di panel (tidak
+                   auto-jalan); notify off -> auto-jalan seperti
+                   lama (tidak ada toast untuk memilih, user
+                   tidak terkunci tanpa pemberitahuan).
+                   Snooze fokus ekstra tidak menambah sesi. */
                 if self.pomo_focus {
-                    self.pomo_sessions += 1;
+                    if self.full.pomo_extra_focus {
+                        self.full.pomo_extra_focus = false;
+                    } else {
+                        self.pomo_sessions += 1;
+                    }
                     self.pomo_focus = false;
                     self.pomo_left = self.full.value("pomoBreak").parse::<f32>().unwrap_or(5.0) * 60.0;
                 } else {
                     self.pomo_focus = true;
                     self.pomo_left = self.full.value("pomoFocus").parse::<f32>().unwrap_or(25.0) * 60.0;
+                }
+                if self.full.on("pomoNotify") {
+                    self.pomo_running = false;
                 }
             }
         }
@@ -4333,6 +4363,15 @@ impl State {
     /* Klik di koordinat jendela. Return true bila tertangani. */
     fn click(&mut self, cx: f32, cy: f32) -> bool {
         if !self.expanded {
+            // Toast aksi di pill idle: tombol/x/badan toast
+            // ditangani di sini, panel tidak ikut terbuka.
+            if self.full.pill_toast.as_ref()
+                .map(|t| t.action.is_some()).unwrap_or(false) {
+                let x = (WIN_W as f32 - self.w) / 2.0;
+                return self.click_action_toast(
+                    cx, cy, x, 0.0, self.w, self.h,
+                    self.idle_scale(), false);
+            }
             // Open notch = Click: klik pill idle yang membuka.
             if self.full.value("openMode") == "click" {
                 let x = (WIN_W as f32 - self.w) / 2.0;
@@ -4345,6 +4384,17 @@ impl State {
             return false;
         }
         let x = (WIN_W as f32 - self.w) / 2.0;
+        // Toast aksi di kartu panel: sebelum pin/dock/halaman
+        // supaya klik tombol tidak menembus ke kontrol bawah.
+        if self.full.toast_msg.as_ref()
+            .map(|t| t.action.is_some()).unwrap_or(false) {
+            let t = self.full.toast_msg.clone().unwrap();
+            let (tx, ty, tw, th) =
+                self.panel_toast_geom(x, self.w, self.h, &t);
+            if self.click_action_toast(cx, cy, tx, ty, tw, th, 1.0, true) {
+                return true;
+            }
+        }
         let g = self.music_geom();
         // Pill Ask AI: header (pin/expand) tidak digambar, jadi
         // kliknya jangan ditelan handler header tak terlihat.
@@ -4717,11 +4767,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
             let inside = STATE.with(|s| {
                 s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| {
-                    if !st.expanded && (st.full.on("clickThrough") || st.full.value("layerMode") == "clickthrough") {
-                        return false;
-                    }
                     let (px, py, pw, ph) = st.pill_rect(hwnd);
-                    sx >= px && sx <= px + pw && sy >= py && sy <= py + ph
+                    let inside = sx >= px && sx <= px + pw
+                        && sy >= py && sy <= py + ph;
+                    if !st.expanded
+                        && (st.full.on("clickThrough")
+                            || st.full.value("layerMode") == "clickthrough") {
+                        // Pengecualian: area toast aksi tetap bisa
+                        // diklik; di luar toast click-through
+                        // seperti biasa. Sesudah toast hilang
+                        // pengecualian ikut hilang (tidak nyangkut).
+                        let action = st.full.pill_toast.as_ref()
+                            .map(|t| t.action.is_some()).unwrap_or(false);
+                        return action && inside;
+                    }
+                    inside
                 }))
             });
             match inside {
@@ -4739,6 +4799,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(st) = g.as_mut() {
                     let focus_before = st.full.focus;
                     let expanded_before = st.expanded;
+                    let action_before = st.full.pill_toast.as_ref()
+                        .map(|t| t.action.is_some()).unwrap_or(false)
+                        || st.full.toast_msg.as_ref()
+                            .map(|t| t.action.is_some()).unwrap_or(false);
                     let (page_before, all_before, menu_before) =
                         (st.page, st.full.all_open, st.full.settings_menu);
                     if st.click(cx, cy) {
@@ -4747,7 +4811,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         // Tanpa ripple: input (fokus baru), slider
                         // drag, scroll/list, drag-out Shelf, dan
                         // klik membuka pill idle.
-                        let suppress = !expanded_before
+                        let suppress = (!expanded_before && !action_before)
                             || matches!(st.drag, Drag::Seek | Drag::Volume
                                 | Drag::NotifScroll | Drag::ListScroll
                                 | Drag::LyricScroll | Drag::NoteSelect
@@ -4817,11 +4881,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            // Hover badan baris Shelf = kursor grab (tangan).
+            // Hover badan baris Shelf / tombol toast aksi =
+            // kursor tangan.
             let grab = STATE.with(|s| {
                 s.try_borrow().ok().and_then(|g| {
                     g.as_ref().map(|st| {
-                        st.expanded && st.shelf_hover_row().is_some()
+                        (st.expanded && st.shelf_hover_row().is_some())
+                            || st.action_toast_hover()
                     })
                 }).unwrap_or(false)
             });
