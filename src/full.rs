@@ -28,7 +28,8 @@ pub struct Full {
     pub shelf_clear_at: Option<u64>, // vacuum clear-all berurutan
     pub shelf_drag_idx: Option<usize>, // baris kandidat/aktif drag-out OLE
     pub shelf_ole_started: bool, // DoDragDrop modal sedang jalan
-    pub shelf_pill_toast: Option<(String, String, u64)>, // toast pill idle hasil drag-out
+    pub pill_toast: Option<(String, String, u64)>, // toast pill idle aktif (reminder/feedback/Shelf)
+    pub pill_toast_queue: Vec<(String, String, u64)>, // antre toast pill (judul, isi, queued_at)
     pub swipe_acc: f32, // akumulasi swipe dua jari horizontal
     pub swipe_until: u64, // cooldown ganti halaman via swipe
     // Ghost vacuum hapus/clear-all: label, x, y, w, h, target x/y, mulai
@@ -129,6 +130,9 @@ pub struct Full {
     pub pupil: (f32, f32), // offset pupil kucing mengikuti kursor (lerp)
     pub reminder_at: u64,
     pub prev_pomo_focus: bool,
+    pub pomo_anim_at: u64, // klik Pause/Start terakhir (animasi morph)
+    pub pomo_anim_from_running: bool,
+    pub toggle_anim: Option<(u64, u64, bool)>, // (hash key, mulai, ke on) knob geser
     pub shortcut_down: bool,
 }
 
@@ -179,7 +183,8 @@ impl Full {
             shelf: Vec::new(), shelf_scroll: 0.0, shelf_confirm: false,
             shelf_drag_over: false, shelf_success_at: 0, shelf_new_at: 0,
             shelf_new_count: 0, shelf_ghosts: Vec::new(), shelf_clear_at: None,
-            shelf_drag_idx: None, shelf_ole_started: false, shelf_pill_toast: None,
+            shelf_drag_idx: None, shelf_ole_started: false, pill_toast: None,
+            pill_toast_queue: Vec::new(),
             swipe_acc: 0.0, swipe_until: 0, ghosts: Vec::new(),
             clip: Vec::new(), clip_search: String::new(),
             last_clip: String::new(),
@@ -213,6 +218,7 @@ impl Full {
             toast_msg: None, hud: None, hud_pending: None, hud_disp: 0.0, last_vol: -1.0, caps: false,
             clip_poll_at: 0, backup_done_day: String::new(),
             ocr_pending: false, pupil: (0.0, 0.0), reminder_at: 0, prev_pomo_focus: true,
+            pomo_anim_at: 0, pomo_anim_from_running: false, toggle_anim: None,
             shortcut_down: false,
         };
         // Default fresh install: extras/reminder off (aturan Aru).
@@ -754,6 +760,7 @@ impl State {
     }
     pub fn btn(&self, label: &str, x: f32, y: f32, w: f32, h: f32,
                bg: (f32, f32, f32), fg: (f32, f32, f32), a: f32) {
+        self.pressable(x, y, w, h, h / 2.0, bg);
         self.rrect(x, y, w, h, h / 2.0, color(bg.0, bg.1, bg.2, a));
         self.txt_c(label, x, y + h / 2.0 - 8.0, w, 13.0, true, fg, a);
     }
@@ -762,6 +769,7 @@ impl State {
     pub fn btn_icon(&self, kind: u8, label: &str, text_w: f32, x: f32, y: f32,
                     w: f32, h: f32, bg: (f32, f32, f32),
                     fg: (f32, f32, f32), a: f32) {
+        self.pressable(x, y, w, h, h / 2.0, bg);
         self.rrect(x, y, w, h, h / 2.0, color(bg.0, bg.1, bg.2, a));
         let total = 16.0 + 6.0 + text_w;
         let ix = x + (w - total) / 2.0;
@@ -775,6 +783,30 @@ impl State {
             self.txt_c("✎", ix - 2.0, cy - 10.0, 20.0, 17.0, false, fg, a);
         }
         self.txt(label, ix + 22.0, cy - 8.0, text_w + 4.0, 13.0, true, fg, a);
+    }
+    pub fn toggle_key_hash(key: &str) -> u64 {
+        key.bytes().fold(0xcbf29ce484222325u64,
+            |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    }
+    /* Posisi knob + progres on (0..1) switch: geser halus
+       ±anim_dur dari sisi lama ke sisi baru, bukan lompat. */
+    pub fn toggle_knob(&self, key: &str, off_x: f32, on_x: f32,
+                       on: bool) -> (f32, f32) {
+        let target = if on { 1.0 } else { 0.0 };
+        if let Some((hash, started, to_on)) = self.full.toggle_anim {
+            if hash == Self::toggle_key_hash(key) && to_on == on {
+                let age = now_tick().saturating_sub(started);
+                let dur = self.anim_dur_ms();
+                if age < dur {
+                    let u = age as f32 / dur as f32;
+                    let e = 1.0 - (1.0 - u).powi(3);
+                    let from = 1.0 - target;
+                    let prog = from + (target - from) * e;
+                    return (off_x + (on_x - off_x) * prog, prog);
+                }
+            }
+        }
+        (if on { on_x } else { off_x }, target)
     }
     pub fn input_box(&self, value: &str, placeholder: &str, field: &str,
                      x: f32, y: f32, w: f32, h: f32, a: f32) {
@@ -872,6 +904,8 @@ impl State {
         let hover = |cx: f32| (mx - cx).abs() < 27.0 && my >= dy && my <= dy + 58.0;
         // All pages (grid 3x3)
         let all_cx = dx + 37.0;
+        self.pressable(all_cx - 27.0, dy + 3.0, 54.0, 52.0, 16.0,
+                       (1.0, 1.0, 1.0));
         let all_c = if self.full.all_open { page_color(0, a) }
                     else if hover(all_cx) { color(1.0, 1.0, 1.0, a) }
                     else { color(0.78, 0.78, 0.80, a) };
@@ -923,6 +957,8 @@ impl State {
             if cx < view_x - slot || cx > view_x + view_w + slot {
                 continue;
             }
+            self.pressable(cx - 27.0, dy + 3.0, 54.0, 52.0, 16.0,
+                           PAGE_COLORS[i]);
             let active = i == self.page && !self.full.all_open;
             let hov = hover(cx) && mx >= view_x && mx <= view_x + view_w;
             // Warna ikon/label dock bertransisi selama crossfade
@@ -963,6 +999,8 @@ impl State {
         self.line(dx + dock_w - 68.0, dy + 14.0, dx + dock_w - 68.0, dy + 44.0,
                   1.0, color(1.0, 1.0, 1.0, a * 0.14));
         let set_cx = dx + dock_w - 37.0;
+        self.pressable(set_cx - 27.0, dy + 3.0, 54.0, 52.0, 16.0,
+                       PAGE_COLORS[16]);
         let sc = if hover(set_cx) { page_color(16, a) }
                  else { color(0.78, 0.78, 0.80, a) };
         self.dock_icon(16, set_cx, if hover(set_cx) { dy + 15.0 } else { dy + 20.0 }, sc);
@@ -1033,6 +1071,7 @@ impl State {
             let (tx, ty, tile_w, tile_h) = self.all_tile_xy(x, w, pos);
             let active = i == self.page;
             let pc = PAGE_COLORS[i];
+            self.pressable(tx, ty, tile_w, tile_h, 16.0, pc);
             let hov = mx >= tx && mx <= tx + tile_w && my >= ty && my <= ty + tile_h;
             let ty = if hov { ty - 1.0 } else { ty };
             if active {
@@ -1122,8 +1161,46 @@ impl State {
             }
         }
     }
+    /* Toast generik (reminder + feedback) SATU jalur tampil:
+       panel terbuka -> kartu di dalam panel; panel tertutup ->
+       pill idle melebar (kucing + judul/isi, pola toast notif).
+       Dulu toast_msg hanya digambar di panel terbuka, jadi
+       Pomodoro/Timer/Water/Prayer/Todo selesai saat panel
+       tertutup tidak pernah terlihat (bug v0.5.29).
+       Prioritas pill: notif Windows > toast ini > charge/device
+       (digate di step) > HUD (antre) > lirik/minimal. Bila pill
+       sedang sibuk, toast antre maks 20 dtk lalu dibuang basi. */
     pub fn toast(&mut self, title: &str, body: &str) {
-        self.full.toast_msg = Some((title.into(), body.into(), now_tick() + 8000));
+        self.toast_ms(title, body, 7000);
+    }
+    pub fn toast_ms(&mut self, title: &str, body: &str, pill_ms: u64) {
+        if self.expanded && self.full.settings_hwnd == 0 {
+            self.full.toast_msg =
+                Some((title.into(), body.into(), now_tick() + 8000));
+        } else {
+            self.toast_pill(title, body, pill_ms);
+        }
+        self.full.needs_draw = true;
+    }
+    /* Paksa jalur pill (hasil Shelf drag-out: panel masih
+       terbaca expanded sesaat sesudah drop di luar). Kedaluwarsa
+       pill dijeda selama panel terbuka/notif Windows tampil,
+       jadi tidak hilang sebelum sempat terlihat. */
+    pub fn toast_pill(&mut self, title: &str, body: &str, pill_ms: u64) {
+        let busy = self.full.settings_hwnd != 0 || self.toast.is_some()
+            || self.charge_toast.is_some()
+            || self.device_toast.is_some() || self.full.hud.is_some()
+            || self.full.pill_toast.is_some()
+            || !self.full.pill_toast_queue.is_empty();
+        if busy {
+            if self.full.pill_toast_queue.len() < 4 {
+                self.full.pill_toast_queue.push(
+                    (title.into(), body.into(), now_tick()));
+            }
+        } else {
+            self.full.pill_toast =
+                Some((title.into(), body.into(), now_tick() + pill_ms));
+        }
         self.full.needs_draw = true;
     }
     /* HUD persis preview: hanya pill idle, 1800 ms. Panel
@@ -1137,7 +1214,8 @@ impl State {
         if label.starts_with("Volume")
             && now < self.full.vol_hud_suppress_until { return; }
         if self.expanded || self.toast.is_some()
-            || self.charge_toast.is_some() || self.device_toast.is_some() {
+            || self.charge_toast.is_some() || self.device_toast.is_some()
+            || self.full.pill_toast.is_some() {
             self.full.hud_pending = Some((label, frac, now));
         } else {
             self.full.hud = Some((label, frac, now + 1800));
@@ -1194,13 +1272,35 @@ impl State {
         let content_w = lw - 18.0;
         let session = (self.pomo_sessions % 4) + 1;
         let mode = if self.pomo_focus { "Focus" } else { "Break" };
+        self.pressable(lx, top, lw - 18.0, 22.0, 11.0, (0.70, 0.42, 1.0));
         self.txt(&format!("{} · {} of 4", mode, session), lx, top,
                  content_w, 13.0, false, GREY, a);
+        // Animasi klik Pause/Start (preview ACC Aru): morph ikon
+        // pause<->play, teks fade/slide, timer meredup saat
+        // paused, status Running ungu -> Paused oranye.
+        let total = self.pomo_total();
+        let paused_mid = !self.pomo_running && self.pomo_left < total - 0.5;
+        let anim_age = now_tick().saturating_sub(self.full.pomo_anim_at);
+        let anim_dur = self.anim_dur_ms();
+        let anim_t = if self.full.pomo_anim_at > 0 && anim_age < anim_dur {
+            let u = anim_age as f32 / anim_dur as f32;
+            Some(1.0 - (1.0 - u).powi(3))
+        } else { None };
+        let from_running = self.full.pomo_anim_from_running;
+        let timer_alpha = match anim_t {
+            Some(t) => {
+                let from = if from_running { 1.0 } else { 0.55 };
+                let to = if paused_mid { 0.55 } else { 1.0 };
+                from + (to - from) * t
+            }
+            None => if paused_mid { 0.55 } else { 1.0 },
+        };
         let time_size = if self.page_full { 64.0 } else { 34.0 };
         let time_y = top + 24.0;
         self.txt(&format!("{:02}:{:02}", (self.pomo_left / 60.0) as u32,
                           (self.pomo_left % 60.0) as u32),
-                 lx, time_y, content_w, time_size, true, (1.0, 1.0, 1.0), a);
+                 lx, time_y, content_w, time_size, true, (1.0, 1.0, 1.0),
+                 a * timer_alpha);
         let sub_y = time_y + if self.page_full { 87.0 } else { 54.0 };
         let dur = if self.pomo_focus {
             self.full.value("pomoFocus").parse::<u32>().unwrap_or(25)
@@ -1209,30 +1309,90 @@ impl State {
         };
         let dur_s = format!("{} min", dur);
         self.txt(&dur_s, lx, sub_y, 90.0, 14.0, true, (1.0, 1.0, 1.0), a);
-        let state = if self.pomo_running { "Running" } else { "Ready" };
-        self.txt(state, lx + self.measure_text(&dur_s, 14.0, true) + 12.0,
-                 sub_y, 90.0, 14.0, true, (0.70, 0.42, 1.0), a);
-        let total = self.pomo_total();
+        let state_x = lx + self.measure_text(&dur_s, 14.0, true) + 12.0;
+        let (state, state_c) = if self.pomo_running {
+            ("Running", (0.70, 0.42, 1.0))
+        } else if paused_mid {
+            ("Paused", (1.0, 0.62, 0.04))
+        } else {
+            ("Ready", (0.70, 0.42, 1.0))
+        };
+        if let Some(t) = anim_t {
+            let (old, old_c) = if from_running {
+                ("Running", (0.70, 0.42, 1.0))
+            } else {
+                ("Paused", (1.0, 0.62, 0.04))
+            };
+            self.txt(old, state_x, sub_y - 4.0 * t, 90.0, 14.0, true,
+                     old_c, a * (1.0 - t));
+            self.txt(state, state_x, sub_y + 4.0 * (1.0 - t), 90.0, 14.0,
+                     true, state_c, a * t);
+        } else {
+            self.txt(state, state_x, sub_y, 90.0, 14.0, true, state_c, a);
+        }
         let f = (1.0 - self.pomo_left / total.max(1.0)).clamp(0.0, 1.0);
         let prog_y = sub_y + 31.0;
         self.rrect(lx, prog_y, content_w, 5.0, 2.5, color(0.29, 0.29, 0.31, a));
         if f > 0.0 {
             self.rrect(lx, prog_y, (content_w * f).max(5.0), 5.0, 2.5,
-                       color(0.70, 0.42, 1.0, a));
+                       color(0.70, 0.42, 1.0, a * timer_alpha));
         }
         // Divider kolom
         self.line(lx + lw - 0.5, top, lx + lw - 0.5,
                   if self.page_full { top + 155.0 } else { top + 146.0 },
                   1.0, color(1.0, 1.0, 1.0, a * 0.14));
-        // Kanan: This round + Start + Reset
+        // Kanan: This round + Pause/Start + Reset
         let ry = if self.page_full { top + 23.0 } else { top };
         self.txt("This round", rx, ry + 8.0, 90.0, 13.0, false, GREY, a);
         let start_w = 84.0;
         let start_x = rx + rw - 30.0 - 10.0 - start_w;
-        self.rrect(start_x, ry, start_w, 34.0, 17.0,
-                   color(0.48, 0.36, 0.96, a));
-        self.txt_c(if self.pomo_running { "Pause" } else { "Start" },
-                   start_x, ry + 9.0, start_w, 14.0, true, (1.0, 1.0, 1.0), a);
+        self.pressable(start_x, ry, start_w, 34.0, 17.0, (0.65, 0.47, 1.0));
+        let (mx, my) = self.full.mouse;
+        let hover = mx >= start_x && mx <= start_x + start_w
+            && my >= ry && my <= ry + 34.0
+            && !self.full.on("reducedMotion");
+        let (bx, by, bw, bh) = if hover {
+            (start_x - start_w * 0.01, ry - 1.34, start_w * 1.02, 34.0 * 1.02)
+        } else {
+            (start_x, ry, start_w, 34.0)
+        };
+        self.rrect(bx, by, bw, bh, bh / 2.0, color(0.48, 0.36, 0.96, a));
+        // Ikon + label satu grup terpusat; morph mengikuti anim_t.
+        let morph = match anim_t {
+            Some(t) => if from_running { t } else { 1.0 - t },
+            None => if self.pomo_running { 0.0 } else { 1.0 },
+        };
+        let label_w = self.measure_text("Pause", 14.0, true)
+            .max(self.measure_text("Start", 14.0, true));
+        let group_w = 12.0 + 8.0 + label_w;
+        let gx = bx + (bw - group_w) / 2.0;
+        let cy = by + bh / 2.0;
+        if morph < 0.98 {
+            let bar_a = a * (1.0 - morph);
+            let bar_h = 13.0 * (1.0 - morph * 0.45);
+            let spread = 3.2 * (1.0 - morph * 0.55);
+            self.rrect(gx + 6.0 - spread - 1.6, cy - bar_h / 2.0,
+                       3.2, bar_h, 1.6, color(1.0, 1.0, 1.0, bar_a));
+            self.rrect(gx + 6.0 + spread - 1.6, cy - bar_h / 2.0,
+                       3.2, bar_h, 1.6, color(1.0, 1.0, 1.0, bar_a));
+        }
+        if morph > 0.02 {
+            self.tri(gx + 6.0, cy, 6.5 * (0.7 + 0.3 * morph), 1.0,
+                     color(1.0, 1.0, 1.0, a * morph));
+        }
+        let label_x = gx + 20.0;
+        if let Some(t) = anim_t {
+            let old = if from_running { "Pause" } else { "Start" };
+            let new = if self.pomo_running { "Pause" } else { "Start" };
+            self.txt(old, label_x, cy - 9.0 - 4.0 * t, label_w, 14.0, true,
+                     (1.0, 1.0, 1.0), a * (1.0 - t));
+            self.txt(new, label_x, cy - 9.0 + 4.0 * (1.0 - t), label_w,
+                     14.0, true, (1.0, 1.0, 1.0), a * t);
+        } else {
+            self.txt(if self.pomo_running { "Pause" } else { "Start" },
+                     label_x, cy - 9.0, label_w, 14.0, true,
+                     (1.0, 1.0, 1.0), a);
+        }
         self.circle(rx + rw - 15.0, ry + 17.0, 15.0,
                     color(1.0, 1.0, 1.0, a * 0.12), true);
         self.txt_c("↻", rx + rw - 30.0, ry + 8.0, 30.0, 15.0, false,
@@ -1309,10 +1469,13 @@ impl State {
         // Switch reminder
         let (swx, swy, _, _) = self.water_btn(x + slide, 2);
         let on = self.full.on("waterReminder");
+        let (knob_x, prog) = self.toggle_knob(
+            "waterReminder-main", swx + 13.5, swx + 33.5, on);
         self.rrect(swx, swy, 47.0, 27.0, 13.5,
-                   if on { color(0.04, 0.52, 1.0, a) }
-                   else { color(0.28, 0.28, 0.29, a) });
-        self.circle(swx + if on { 33.5 } else { 13.5 }, swy + 13.5, 11.5,
+                   color(0.28 + (0.04 - 0.28) * prog,
+                         0.28 + (0.52 - 0.28) * prog,
+                         0.29 + (1.0 - 0.29) * prog, a));
+        self.circle(knob_x, swy + 13.5, 11.5,
                     color(1.0, 1.0, 1.0, a), true);
         let pct = (self.water_ml as f32 / goal.max(1) as f32 * 100.0).round() as u32;
         self.txt(&format!("Today · {}%", pct), lx, top + amt_size + 8.0,
@@ -1330,7 +1493,9 @@ impl State {
         self.btn("💧 Drink", bx, by, bw, bh, (0.04, 0.24, 0.44), (1.0, 1.0, 1.0), a);
         let (bx, by, bw, bh) = self.water_btn(x + slide, 1);
         self.btn("☰ Settings", bx, by, bw, bh, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        // Ring kanan: arc proporsional + % tengah
+        // Ring kanan: arc proporsional + % tengah (klik +500)
+        self.pressable(cx - r, cy - r, r * 2.0, r * 2.0, r,
+                       (0.30, 0.70, 1.0));
         self.circle(cx, cy, r, color(0.22, 0.22, 0.24, a), false);
         let steps = (f * 60.0) as i32;
         for i in 0..steps {
@@ -1462,6 +1627,10 @@ impl State {
         self.txt(&shown, rx + 44.0, ry + 6.0, name_w, 13.5, false,
                  (1.0, 1.0, 1.0), a);
         let copy_x = rx + rw - ctrl + 6.0;
+        self.pressable(copy_x, ry + 1.0, 28.0, 28.0, 14.0,
+                       (1.0, 0.62, 0.04));
+        self.pressable(copy_x + 30.0, ry + 1.0, 28.0, 28.0, 14.0,
+                       (1.0, 0.62, 0.04));
         self.txt_c("⧉", copy_x, ry + 5.0, 28.0, 14.0, false,
                    (0.65, 0.65, 0.67), a);
         self.txt_c("×", copy_x + 30.0, ry + 4.0, 28.0, 16.0, false,
@@ -1701,6 +1870,8 @@ impl State {
         let wy = top + 126.0;
         self.rrect(lx, wy, 128.0, 28.0, 14.0, color(0.17, 0.17, 0.18, a));
         for (i, label) in ["Week", "Month"].iter().enumerate() {
+            self.pressable(lx + 3.0 + i as f32 * 62.0, wy + 3.0,
+                           60.0, 22.0, 11.0, (0.19, 0.82, 0.35));
             let on = self.full.todo_week == (i == 0);
             if on {
                 self.rrect(lx + 3.0 + i as f32 * 62.0, wy + 3.0, 60.0, 22.0,
@@ -1789,6 +1960,12 @@ impl State {
                                color(1.0, 1.0, 1.0, a * 0.06));
                 }
                 // Check biru preview.
+                self.pressable(rx + 4.0, cy + rh / 2.0 - 16.0,
+                               32.0, 32.0, 16.0, (0.04, 0.52, 1.0));
+                if hover {
+                    self.pressable(rx + rw - 38.0, cy + rh / 2.0 - 16.0,
+                                   32.0, 32.0, 16.0, (1.0, 0.27, 0.23));
+                }
                 let check_r = if self.full.todo_cal_min { 12.0 } else { 10.5 };
                 let ccx = rx + 10.0 + check_r;
                 let ccy = cy + rh / 2.0 - 2.0;
@@ -2405,12 +2582,14 @@ impl State {
         ]
     }
     fn ai_icon_btn(&self, label: &str, r: (f32, f32, f32, f32), a: f32) {
+        self.pressable(r.0, r.1, r.2, r.3, r.2 / 2.0, (0.75, 0.35, 0.95));
         self.circle(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, r.2 / 2.0,
                     color(0.17, 0.17, 0.18, a), true);
         self.txt_c(label, r.0, r.1 + r.3 / 2.0 - 9.0, r.2, 13.0, true,
                    (1.0, 1.0, 1.0), a);
     }
     fn ai_expand_icon(&self, r: (f32, f32, f32, f32), a: f32) {
+        self.pressable(r.0, r.1, r.2, r.3, r.2 / 2.0, (0.75, 0.35, 0.95));
         self.circle(r.0 + 18.0, r.1 + 18.0, 18.0,
                     color(0.17, 0.17, 0.18, a), true);
         let c = color(1.0, 1.0, 1.0, a);
@@ -2422,6 +2601,7 @@ impl State {
         }
     }
     fn ai_search_icon(&self, r: (f32, f32, f32, f32), a: f32) {
+        self.pressable(r.0, r.1, r.2, r.3, r.2 / 2.0, (0.75, 0.35, 0.95));
         self.circle(r.0 + 18.0, r.1 + 18.0, 18.0,
                     color(0.17, 0.17, 0.18, a), true);
         let c = color(1.0, 1.0, 1.0, a);
@@ -2433,6 +2613,12 @@ impl State {
             // Pill mode 720x78: back + kucing + attach + input +
             // translate/search/expand + kirim.
             let bc = color(0.78, 0.78, 0.80, a);
+            self.pressable(x + 14.0 + slide, 21.0, 36.0, 36.0, 18.0,
+                           (0.75, 0.35, 0.95));
+            self.pressable(x + 94.0 + slide, 21.0, 30.0, 36.0, 15.0,
+                           (0.75, 0.35, 0.95));
+            self.pressable(x + w - 61.0, 20.0, 38.0, 38.0, 19.0,
+                           (0.36, 0.36, 0.84));
             self.line(x + 35.0 + slide, 31.0, x + 27.0 + slide, 39.0, 2.4, bc);
             self.line(x + 27.0 + slide, 39.0, x + 35.0 + slide, 47.0, 2.4, bc);
             self.cat(x + 74.0 + slide, 39.0, 1.0, a);
@@ -2454,6 +2640,8 @@ impl State {
         let g = self.ai_geom(x + slide, w);
         let pad = 34.0;
         // Header khusus: back + kucing + Ask AI anything + aksi.
+        self.pressable(g[0].0, g[0].1, g[0].2, g[0].3, 18.0,
+                       (0.75, 0.35, 0.95));
         self.circle(g[0].0 + 18.0, g[0].1 + 18.0, 18.0,
                     color(0.17, 0.17, 0.18, a), true);
         let bc = color(1.0, 1.0, 1.0, a);
@@ -2464,6 +2652,8 @@ impl State {
                  16.0, false, GREY, a);
         // Tombol pin Ask AI (mockup v2): emas saat pinned.
         let pin_r = (g[1].0 - 44.0, 16.0, 36.0, 36.0);
+        self.pressable(pin_r.0, pin_r.1, pin_r.2, pin_r.3, 18.0,
+                       (1.0, 0.76, 0.20));
         self.circle(pin_r.0 + 18.0, pin_r.1 + 18.0, 18.0,
                     color(0.17, 0.17, 0.18, a), true);
         let pc = if self.pinned { color(1.0, 0.76, 0.20, a) }
@@ -2578,6 +2768,8 @@ impl State {
             self.txt(&format!("{} KB", (size + 1023) / 1024),
                      x + pad + 42.0 + slide, ty + 21.0, 140.0, 10.0, false,
                      GREY, a);
+            self.pressable(x + pad + 194.0 + slide, ty + 5.0, 28.0, 28.0,
+                           14.0, (1.0, 0.27, 0.23));
             self.circle(x + pad + 204.0 + slide, ty + 19.0, 10.0,
                         color(0.23, 0.23, 0.24, a), true);
             self.txt_c("×", x + pad + 194.0 + slide, ty + 11.0, 20.0, 12.0,
@@ -2591,6 +2783,8 @@ impl State {
         self.ai_search_icon(g[11], a);
         self.ai_expand_icon(g[12], a);
         let send_a = if self.full.ai_busy { a * 0.45 } else { a };
+        self.pressable(g[13].0, g[13].1, g[13].2, g[13].3, 18.0,
+                       (0.36, 0.36, 0.84));
         self.circle(g[13].0 + 18.0, g[13].1 + 18.0, 18.0,
                     color(0.36, 0.36, 0.84, send_a), true);
         self.txt_c("↑", g[13].0, g[13].1 + 8.0, 36.0, 16.0, true,
@@ -2615,6 +2809,8 @@ impl State {
                        color(0.055, 0.055, 0.06, a));
             self.rrect_stroke(x + 14.0 + slide, 56.0, w - 28.0, self.h - 68.0,
                               18.0, color(1.0, 1.0, 1.0, a * 0.10), 1.0);
+            self.pressable(x + w - pad - 28.0 + slide, 58.0, 28.0, 28.0,
+                           14.0, (1.0, 0.27, 0.23));
             self.txt_c("×", x + w - pad - 24.0 + slide, 62.0, 24.0, 16.0,
                        false, (0.78, 0.78, 0.80), a);
             self.txt("Provider", sx, 68.0, 120.0, 12.5, false, GREY, a);
@@ -2711,6 +2907,10 @@ impl State {
                          x + pad + 14.0 + slide, cy + 11.0, w - pad * 2.0 - 96.0,
                          13.5, false, (1.0, 1.0, 1.0), a);
                 // Pin + hapus
+                self.pressable(x + w - pad - 66.0, cy + 6.0, 28.0, 28.0,
+                               14.0, PAGE_COLORS[12]);
+                self.pressable(x + w - pad - 34.0, cy + 6.0, 28.0, 28.0,
+                               14.0, (1.0, 0.27, 0.23));
                 let pc = if pinned { PAGE_COLORS[12] } else { GREY };
                 self.circle(x + w - pad - 52.0, cy + 20.0, 11.0,
                             color(pc.0, pc.1, pc.2, a * if pinned { 1.0 } else { 0.35 }),
@@ -3092,20 +3292,14 @@ impl State {
         self.full.shelf_ole_started = false;
         match result {
             R::Copied => {
-                self.full.shelf_pill_toast = Some((
-                    "Copied".into(),
-                    "Original stays on your Shelf".into(),
-                    now_tick() + 3500,
-                ));
+                self.toast_pill("Copied",
+                                "Original stays on your Shelf", 3500);
             }
             R::Cancelled => {}
             R::Failed => {
                 clip_set(path);
-                self.full.shelf_pill_toast = Some((
-                    "Drag-out failed".into(),
-                    "Path copied instead".into(),
-                    now_tick() + 3500,
-                ));
+                self.toast_pill("Drag-out failed",
+                                "Path copied instead", 3500);
             }
         }
         self.full.needs_draw = true;
@@ -3182,6 +3376,8 @@ impl State {
                 let ry = if self.page_full { top + 23.0 } else { top };
                 let start_x = rx + rw - 124.0;
                 if hit(cx, cy, start_x, ry, 84.0, 34.0) {
+                    self.full.pomo_anim_from_running = self.pomo_running;
+                    self.full.pomo_anim_at = now_tick();
                     self.pomo_running = !self.pomo_running;
                     return true;
                 }
@@ -3190,10 +3386,14 @@ impl State {
                     self.pomo_left = self.pomo_total();
                     return true;
                 }
-                // Klik label mode = skip Focus/Break
+                // Klik label mode = skip Focus/Break (manual:
+                // sinkronkan detektor fase supaya tidak memicu
+                // toast "Focus/Break done" palsu; toast hanya
+                // dari expiry alami timer di step utama).
                 if hit(cx, cy, lx, top, lw - 18.0, 22.0) {
                     self.pomo_running = false;
                     self.pomo_focus = !self.pomo_focus;
+                    self.full.prev_pomo_focus = self.pomo_focus;
                     self.pomo_left = self.pomo_total();
                     return true;
                 }
@@ -3210,6 +3410,9 @@ impl State {
                             _ => {
                                 let cur = self.full.on("waterReminder");
                                 self.full.set.insert("waterReminder".into(), !cur);
+                                self.full.toggle_anim = Some((
+                                    Self::toggle_key_hash("waterReminder-main"),
+                                    now_tick(), !cur));
                                 self.full.save();
                             }
                         }
@@ -4826,10 +5029,38 @@ impl State {
             }
             self.full.needs_draw = true;
         }
-        // Toast/HUD kedaluwarsa
-        if let Some((_, _, until)) = self.full.shelf_pill_toast {
-            if now > until {
-                self.full.shelf_pill_toast = None;
+        // Toast/HUD kedaluwarsa. Umur pill dijeda selama tidak
+        // terlihat: panel terbuka (Settings tertutup) atau notif
+        // Windows prioritas lebih tinggi sedang tampil.
+        if let Some((_, _, until)) = &mut self.full.pill_toast {
+            if (self.expanded && self.full.settings_hwnd == 0)
+                || self.full.settings_hwnd != 0
+                || self.toast.is_some() {
+                *until += (dt * 1000.0) as u64;
+            } else if now > *until {
+                self.full.pill_toast = None;
+                self.full.needs_draw = true;
+            }
+        }
+        // Flush antrean toast pill: buang yang basi >20 dtk;
+        // tampil di panel bila sedang terbuka, selain itu di
+        // pill idle begitu prioritas di atasnya kosong.
+        self.full.pill_toast_queue
+            .retain(|(_, _, queued)| now.saturating_sub(*queued) <= 20_000);
+        if self.full.pill_toast.is_none()
+            && !self.full.pill_toast_queue.is_empty() {
+            if self.expanded && self.full.settings_hwnd == 0
+                && self.full.toast_msg.is_none() {
+                let (title, body, _) = self.full.pill_toast_queue.remove(0);
+                self.full.toast_msg = Some((title, body, now + 8000));
+                self.full.needs_draw = true;
+            } else if !self.expanded && self.full.settings_hwnd == 0
+                && self.toast.is_none()
+                && self.charge_toast.is_none()
+                && self.device_toast.is_none()
+                && self.full.hud.is_none() {
+                let (title, body, _) = self.full.pill_toast_queue.remove(0);
+                self.full.pill_toast = Some((title, body, now + 7000));
                 self.full.needs_draw = true;
             }
         }
@@ -4861,7 +5092,7 @@ impl State {
         // flushPendingHud). Antre >6 dtk dibuang (basi).
         if !self.expanded && self.toast.is_none()
             && self.charge_toast.is_none() && self.device_toast.is_none()
-            && self.full.hud.is_none() {
+            && self.full.hud.is_none() && self.full.pill_toast.is_none() {
             if let Some((label, frac, queued)) = self.full.hud_pending.take() {
                 if now.saturating_sub(queued) <= 6000 {
                     self.full.hud = Some((label, frac, now + 1800));
@@ -5835,6 +6066,8 @@ impl State {
     }
 
     pub fn draw_settings(&mut self, hwnd: HWND) {
+        crate::press_begin_draw(1, self.page, self.full.all_open,
+                                self.full.settings_menu);
         unsafe {
             let rc = RECT { left: 0, top: 0, right: self.dib_w, bottom: self.dib_h };
             let _ = self.rt.BindDC(self.mem_dc, &rc);
@@ -5860,6 +6093,8 @@ impl State {
             let (smx, smy) = self.full.settings_mouse;
             for (i, g) in ["—", "×"].iter().enumerate() {
                 let bx = 816.0 - 88.0 + i as f32 * 42.0;
+                self.pressable(bx, 3.0, 40.0, 26.0, 6.0,
+                               (1.0, 1.0, 1.0));
                 if smx >= bx && smx <= bx + 40.0 && smy >= 3.0 && smy <= 29.0 {
                     self.rrect(bx, 3.0, 40.0, 26.0, 6.0,
                                color(1.0, 1.0, 1.0, a * 0.10));
@@ -5878,6 +6113,7 @@ impl State {
             // 18 menu tanpa scroll, stride kompres 34, ikon 28 r7.
             for (i, (name, glyph, c, _)) in SETTINGS_MENUS.iter().enumerate() {
                 let ry = 104.0 + i as f32 * 34.0;
+                self.pressable(14.0, ry, 211.0, 32.0, 9.0, *c);
                 let hover = smx >= 14.0 && smx <= 225.0
                     && smy >= ry && smy <= ry + 32.0;
                 if i == self.full.settings_menu {
@@ -5936,12 +6172,15 @@ impl State {
                                  (1.0, 1.0, 1.0), a);
                         self.txt(desc, 283.0, ry + 33.0, 400.0, 12.5, false, GREY, a);
                         let on = self.full.on(key);
-                        // Switch
+                        // Switch: knob geser halus (toggle_knob).
+                        let (knob_x, prog) = self.toggle_knob(
+                            key, 743.0 - 37.0, 743.0 - 15.0, on);
                         self.rrect(743.0 - 52.0, ry + 16.0, 52.0, 30.0, 15.0,
-                                   if on { color(0.19, 0.82, 0.35, a) }
-                                   else { color(0.30, 0.30, 0.32, a) });
-                        self.circle(if on { 743.0 - 15.0 } else { 743.0 - 37.0 },
-                                    ry + 31.0, 12.0, color(1.0, 1.0, 1.0, a), true);
+                                   color(0.30 + (0.19 - 0.30) * prog,
+                                         0.30 + (0.82 - 0.30) * prog,
+                                         0.32 + (0.35 - 0.32) * prog, a));
+                        self.circle(knob_x, ry + 31.0, 12.0,
+                                    color(1.0, 1.0, 1.0, a), true);
                         ry += 72.0;
                     }
                     Row::Cycle(label, key, options) => {
@@ -5960,6 +6199,9 @@ impl State {
                             let lab = chooser_label(key, val);
                             let x = 283.0 + ox;
                             let y = ry + 34.0 + oy;
+                            self.pressable(x, y, *ow,
+                                           if swatch_color(key, val).is_some() { 50.0 } else { 30.0 },
+                                           9.0, (1.0, 1.0, 1.0));
                             if let Some(c) = swatch_color(key, val) {
                                 let cx = x + ow / 2.0;
                                 if val == cur {
@@ -6007,6 +6249,8 @@ impl State {
                         let mut bx = seg_x + 3.0;
                         for (i, (val, lab)) in options.iter().enumerate() {
                             let bw = widths[i];
+                            self.pressable(bx, ry + 19.0, bw, 24.0, 7.0,
+                                           (1.0, 1.0, 1.0));
                             if *val == cur {
                                 self.rrect(bx, ry + 19.0, bw, 24.0, 7.0,
                                            color(0.39, 0.39, 0.40, a));
@@ -6106,6 +6350,7 @@ impl State {
                 }
             }
             self.rt.PopAxisAlignedClip();
+            self.draw_press_ring(1);
             let _ = self.rt.EndDraw(None, None);
             // Alpha paksa area settings (layered)
             if !self.bits.is_null() {
@@ -6178,6 +6423,8 @@ impl State {
                     if hit(cx, cy, 263.0, ry, 500.0, 62.0) {
                         let now = !self.full.on(key);
                         self.full.set.insert(key.to_string(), now);
+                        self.full.toggle_anim = Some((
+                            Self::toggle_key_hash(key), now_tick(), now));
                         self.full.save();
                         self.apply_setting(key, now);
                         return;
@@ -6485,8 +6732,19 @@ pub unsafe fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             Some((pt.x - wr.left, pt.y - wr.top, wr.left, wr.top));
                         let _ = SetCapture(hwnd);
                     } else {
+                        let focus_before = st.full.focus;
+                        let (page_before, all_before, menu_before) =
+                            (st.page, st.full.all_open, st.full.settings_menu);
                         st.settings_click(cx, cy);
                         if st.full.settings_hwnd != 0 {
+                            // Animasi tekan Settings (toggle/chip/
+                            // segmented/sidebar/action); input
+                            // API key/model tanpa ripple.
+                            if !(st.full.focus != focus_before
+                                && !st.full.focus.is_empty()) {
+                                st.trigger_press(1, cx, cy, page_before,
+                                                 all_before, menu_before);
+                            }
                             st.draw_settings(hwnd);
                         }
                     }

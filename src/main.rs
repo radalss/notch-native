@@ -143,6 +143,125 @@ const PAGE_COLORS: [(f32, f32, f32); 17] = [
     (1.00, 0.41, 0.38), (0.78, 0.64, 0.29),
 ];
 
+
+/* ===== Animasi tekan terpusat (v0.5.30, ACC Aru) =====
+   Satu mekanisme untuk semua tombol/kontrol klik: saat draw,
+   primitif rrect/circle berukuran tombol mendaftarkan kandidat
+   rect-nya (kontrol tanpa latar mendaftarkan eksplisit lewat
+   State::pressable); klik yang tertangani memilih kandidat
+   terkecil yang memuat titik klik, lalu primitif di dalam rect
+   itu menyusut membal (scale ±0,92 -> spring) + ring aksen
+   mengembang memudar ±0,35 dtk. Aksi klik tetap jalan seketika,
+   animasi murni visual, hit area tidak berubah. */
+#[derive(Clone, Copy)]
+pub struct PressRect {
+    pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub r: f32,
+    pub accent: (f32, f32, f32), pub explicit: bool,
+}
+#[derive(Clone, Copy)]
+struct PressAnim {
+    rect: PressRect, started: u64, dur: u64, surface: u8,
+    page: usize, all_open: bool, settings_menu: usize, reduced: bool,
+}
+thread_local! {
+    static PRESS: RefCell<Option<PressAnim>> = const { RefCell::new(None) };
+    static PRESS_CANDIDATES: RefCell<[Vec<PressRect>; 2]> =
+        const { RefCell::new([Vec::new(), Vec::new()]) };
+    static DRAW_SURFACE: Cell<u8> = const { Cell::new(0) };
+    static DRAW_CONTEXT: Cell<(usize, bool, usize)> = const { Cell::new((0, false, 0)) };
+}
+pub fn press_begin_draw(surface: u8, page: usize, all_open: bool, settings_menu: usize) {
+    DRAW_SURFACE.with(|c| c.set(surface));
+    DRAW_CONTEXT.with(|c| c.set((page, all_open, settings_menu)));
+    PRESS_CANDIDATES.with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() {
+            v[surface as usize].clear();
+        }
+    });
+}
+pub fn press_register(rect: PressRect) {
+    // Eksplisit = kontrol yang memang didaftarkan (boleh lebar,
+    // mis. action Settings/Water ring); otomatis dari latar
+    // dibatasi ukuran tombol supaya baris list panjang/panel
+    // tidak ikut menyusut.
+    let (max_w, max_h) = if rect.explicit { (560.0, 180.0) } else { (220.0, 64.0) };
+    if rect.w < 14.0 || rect.h < 14.0 || rect.w > max_w || rect.h > max_h {
+        return;
+    }
+    let surface = DRAW_SURFACE.with(|c| c.get()) as usize;
+    PRESS_CANDIDATES.with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() {
+            let list = &mut v[surface];
+            if list.len() < 600
+                && !list.iter().any(|e| (e.x - rect.x).abs() < 0.5
+                    && (e.y - rect.y).abs() < 0.5
+                    && (e.w - rect.w).abs() < 0.5
+                    && (e.h - rect.h).abs() < 0.5
+                    && e.explicit == rect.explicit) {
+                list.push(rect);
+            }
+        }
+    });
+}
+fn press_progress(p: &PressAnim, now: u64) -> Option<f32> {
+    let age = now.saturating_sub(p.started);
+    if age >= p.dur { None } else { Some(age as f32 / p.dur as f32) }
+}
+pub fn press_active(surface: u8) -> bool {
+    let now = full::now_tick();
+    PRESS.with(|c| {
+        let mut slot = c.borrow_mut();
+        match *slot {
+            Some(p) if press_progress(&p, now).is_some() => p.surface == surface,
+            Some(_) => { *slot = None; false }
+            None => false,
+        }
+    })
+}
+fn press_scale(p: &PressAnim, t: f32) -> f32 {
+    let depth = if p.reduced { 0.02 } else { 0.08 };
+    if t < 0.35 {
+        let e = 1.0 - (1.0 - t / 0.35).powi(3);
+        1.0 - depth * e
+    } else {
+        // Spring balik dengan overshoot kecil (easeOutBack).
+        let u = (t - 0.35) / 0.65;
+        let back = 1.0 + 2.2 * (u - 1.0).powi(3) + 1.2 * (u - 1.0).powi(2);
+        1.0 - depth * (1.0 - back)
+    }
+}
+/* Transform primitif di dalam rect tekan: Some((scale, cx, cy))
+   bila bentuk berpusat di dalam rect dan tidak jauh lebih besar
+   dari rect-nya (panel/kartu besar tidak ikut menyusut). */
+fn press_transform(cx: f32, cy: f32, w: f32, h: f32) -> Option<(f32, f32, f32)> {
+    let now = full::now_tick();
+    let surface = DRAW_SURFACE.with(|c| c.get());
+    let (page, all_open, settings_menu) = DRAW_CONTEXT.with(|c| c.get());
+    PRESS.with(|c| {
+        let slot = c.borrow();
+        let p = (*slot)?;
+        if p.surface != surface { return None; }
+        // Konteks sama: sesudah navigasi halaman/menu, elemen baru
+        // di rect lama tidak ikut menyusut (ring tetap tampil).
+        let same_ctx = if surface == 1 {
+            p.rect.x < 239.0 || p.settings_menu == settings_menu
+        } else {
+            p.page == page && p.all_open == all_open
+        };
+        if !same_ctx { return None; }
+        let r = p.rect;
+        if cx < r.x - 3.0 || cx > r.x + r.w + 3.0
+            || cy < r.y - 3.0 || cy > r.y + r.h + 3.0
+            || w > r.w * 1.3 + 10.0 || h > r.h * 1.3 + 10.0 {
+            return None;
+        }
+        let t = press_progress(&p, now)?;
+        Some((press_scale(&p, t), r.x + r.w / 2.0, r.y + r.h / 2.0))
+    })
+}
+fn press_map(v: f32, center: f32, scale: f32) -> f32 {
+    center + (v - center) * scale
+}
 /* Album art ter-decode: BGRA premultiplied 124x124, sudut
    membulat sudah dimask di piksel supaya DrawBitmap langsung rapi. */
 struct Art {
@@ -1392,6 +1511,10 @@ impl State {
         unsafe { self.rt.cast::<ID2D1RenderTarget>().unwrap().CreateSolidColorBrush(&c, None).unwrap() }
     }
     fn text(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool, c: D2D1_COLOR_F, align: DWRITE_TEXT_ALIGNMENT) {
+        let (x, y, w, size) = match press_transform(x + w / 2.0, y + size * 0.8, w, size * 1.6) {
+            Some((sc, cx, cy)) => (press_map(x, cx, sc), press_map(y, cy, sc), w * sc, size * sc),
+            None => (x, y, w, size),
+        };
         unsafe {
             let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
             if let Ok(fmt) = self.dwrite.CreateTextFormat(
@@ -1478,6 +1601,10 @@ impl State {
        preview white-space normal). Return tinggi terpakai. */
     fn text_wrap(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
                  c: D2D1_COLOR_F) -> f32 {
+        let (x, y, w, size) = match press_transform(x + w / 2.0, y + size * 0.8, w, size * 1.6) {
+            Some((sc, cx, cy)) => (press_map(x, cx, sc), press_map(y, cy, sc), w * sc, size * sc),
+            None => (x, y, w, size),
+        };
         unsafe {
             let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
             if let Ok(fmt) = self.dwrite.CreateTextFormat(
@@ -1502,6 +1629,10 @@ impl State {
     /* Seperti text_wrap tapi rata tengah (status OCR). */
     fn text_wrap_c(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool,
                    c: D2D1_COLOR_F) -> f32 {
+        let (x, y, w, size) = match press_transform(x + w / 2.0, y + size * 0.8, w, size * 1.6) {
+            Some((sc, cx, cy)) => (press_map(x, cx, sc), press_map(y, cy, sc), w * sc, size * sc),
+            None => (x, y, w, size),
+        };
         unsafe {
             let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
             if let Ok(fmt) = self.dwrite.CreateTextFormat(
@@ -1662,13 +1793,13 @@ impl State {
             && self.full.value("minimalStyle") == "hidden"
             && self.toast.is_none() && self.charge_toast.is_none()
             && self.device_toast.is_none() && self.full.hud.is_none()
-            && self.full.shelf_pill_toast.is_none()
+            && self.full.pill_toast.is_none()
             && !(self.lyrics_on && self.media.playing && self.full.on("lyricPill")) {
             38.0
         } else if self.minimal_notch() && self.toast.is_none()
             && self.charge_toast.is_none() && self.device_toast.is_none()
             && self.full.hud.is_none()
-            && self.full.shelf_pill_toast.is_none() {
+            && self.full.pill_toast.is_none() {
             40.0
         } else { IDLE_H };
         base * self.idle_scale()
@@ -1695,7 +1826,7 @@ impl State {
         }
         // Toast hasil Shelf drag-out: ikon kucing 26 + teks
         // dua baris, lebar terukur sama pola toast notif.
-        if let Some((title, body, _)) = self.full.shelf_pill_toast.clone() {
+        if let Some((title, body, _)) = self.full.pill_toast.clone() {
             let text_w = self.measure_text(&title, 13.0, true)
                 .max(self.measure_text(&body, 12.5, false))
                 .min(NOTIF_TOAST_TEXT_MAX_W);
@@ -1795,7 +1926,104 @@ impl State {
         }
         self.lyric_pill_w * sc
     }
+    /* Daftarkan kontrol tanpa latar rrect/circle (dock slot,
+       ikon Music, copy/× Shelf, segmented non-aktif, dsb.) ke
+       mekanisme animasi tekan terpusat. */
+    pub fn pressable(&self, x: f32, y: f32, w: f32, h: f32, r: f32,
+                     accent: (f32, f32, f32)) {
+        press_register(PressRect { x, y, w, h, r, accent, explicit: true });
+    }
+    fn press_default_accent(&self) -> (f32, f32, f32) {
+        if DRAW_SURFACE.with(|c| c.get()) == 1 {
+            let c = self.accent_color(1.0);
+            (c.r, c.g, c.b)
+        } else {
+            PAGE_COLORS[self.page.min(16)]
+        }
+    }
+    pub fn anim_dur_ms(&self) -> u64 {
+        if self.full.on("reducedMotion") { 140 }
+        else { match self.full.value("animSpeed").as_str() {
+            "slow" => 500, "fast" => 230, _ => 350,
+        } }
+    }
+    /* Picu animasi tekan untuk klik yang SUDAH tertangani aksi
+       aslinya (animasi tidak menunda/mengulang aksi). Kandidat
+       eksplisit didahulukan, lalu latar tombol terkecil; tanpa
+       kandidat dipakai rect fallback di titik klik. */
+    pub fn trigger_press(&self, surface: u8, cx: f32, cy: f32,
+                         page: usize, all_open: bool, settings_menu: usize) {
+        let accent = self.press_default_accent();
+        let chosen = PRESS_CANDIDATES.with(|c| {
+            let lists = c.borrow();
+            let mut best: Option<PressRect> = None;
+            for e in &lists[surface as usize] {
+                if cx < e.x - 3.0 || cx > e.x + e.w + 3.0
+                    || cy < e.y - 3.0 || cy > e.y + e.h + 3.0 {
+                    continue;
+                }
+                if !e.explicit && e.w * e.h < 600.0 { continue; }
+                let better = match best {
+                    None => true,
+                    Some(b) => (e.explicit && !b.explicit)
+                        || (e.explicit == b.explicit && e.w * e.h < b.w * b.h),
+                };
+                if better { best = Some(*e); }
+            }
+            best
+        });
+        let rect = chosen.unwrap_or(PressRect {
+            x: cx - 23.0, y: cy - 19.0, w: 46.0, h: 38.0, r: 19.0,
+            accent, explicit: false,
+        });
+        PRESS.with(|c| {
+            *c.borrow_mut() = Some(PressAnim {
+                rect, started: full::now_tick(), dur: self.anim_dur_ms(),
+                surface, page, all_open, settings_menu,
+                reduced: self.full.on("reducedMotion"),
+            });
+        });
+        // Kandidat frame ini sudah dipakai; frame berikut daftar
+        // dibangun ulang dari draw (rect sesudah aksi).
+        PRESS_CANDIDATES.with(|c| {
+            if let Ok(mut v) = c.try_borrow_mut() {
+                v[surface as usize].clear();
+            }
+        });
+    }
+    /* Ring ripple aksen mengembang memudar di atas kontrol.
+       Digambar langsung (bukan rrect_stroke) supaya tidak ikut
+       terdaftar/tertransformasi mekanisme tekan sendiri. */
+    pub fn draw_press_ring(&self, surface: u8) {
+        let now = full::now_tick();
+        let anim = PRESS.with(|c| *c.borrow());
+        let Some(p) = anim else { return };
+        if p.surface != surface { return; }
+        let Some(t) = press_progress(&p, now) else { return };
+        let e = 1.0 - (1.0 - t).powi(3);
+        let grow = if p.reduced { 2.0 } else { 7.0 } * e;
+        let alpha = (1.0 - t) * 0.85;
+        let r = p.rect;
+        unsafe {
+            self.rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(r.x - grow, r.y - grow,
+                               r.w + grow * 2.0, r.h + grow * 2.0),
+                    radiusX: r.r + grow, radiusY: r.r + grow,
+                },
+                &self.brush(color(r.accent.0, r.accent.1, r.accent.2, alpha)),
+                2.0, None,
+            );
+        }
+    }
     fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: D2D1_COLOR_F) {
+        press_register(PressRect { x, y, w, h, r,
+            accent: self.press_default_accent(), explicit: false });
+        let (x, y, w, h, r) = match press_transform(x + w / 2.0, y + h / 2.0, w, h) {
+            Some((sc, cx, cy)) => (press_map(x, cx, sc), press_map(y, cy, sc),
+                                   w * sc, h * sc, r * sc),
+            None => (x, y, w, h, r),
+        };
         unsafe {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: r, radiusY: r },
@@ -1804,6 +2032,11 @@ impl State {
         }
     }
     fn rrect_stroke(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: D2D1_COLOR_F, sw: f32) {
+        let (x, y, w, h, r, sw) = match press_transform(x + w / 2.0, y + h / 2.0, w, h) {
+            Some((sc, cx, cy)) => (press_map(x, cx, sc), press_map(y, cy, sc),
+                                   w * sc, h * sc, r * sc, sw * sc),
+            None => (x, y, w, h, r, sw),
+        };
         unsafe {
             self.rt.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: r, radiusY: r },
@@ -1812,6 +2045,12 @@ impl State {
         }
     }
     fn circle(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, fill: bool) {
+        press_register(PressRect { x: cx - r, y: cy - r, w: r * 2.0, h: r * 2.0,
+            r, accent: self.press_default_accent(), explicit: false });
+        let (cx, cy, r) = match press_transform(cx, cy, r * 2.0, r * 2.0) {
+            Some((sc, pcx, pcy)) => (press_map(cx, pcx, sc), press_map(cy, pcy, sc), r * sc),
+            None => (cx, cy, r),
+        };
         unsafe {
             let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
             if fill {
@@ -1822,12 +2061,24 @@ impl State {
         }
     }
     fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, c: D2D1_COLOR_F) {
+        let (x1, y1, x2, y2, width) =
+            match press_transform((x1 + x2) / 2.0, (y1 + y2) / 2.0,
+                                  (x2 - x1).abs(), (y2 - y1).abs()) {
+                Some((sc, cx, cy)) => (press_map(x1, cx, sc), press_map(y1, cy, sc),
+                                       press_map(x2, cx, sc), press_map(y2, cy, sc),
+                                       width * sc),
+                None => (x1, y1, x2, y2, width),
+            };
         unsafe {
             self.rt.DrawLine(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 },
                              &self.brush(c), width, None);
         }
     }
     fn tri(&self, cx: f32, cy: f32, s: f32, dir: f32, c: D2D1_COLOR_F) {
+        let (cx, cy, s) = match press_transform(cx, cy, s * 1.6, s * 2.0) {
+            Some((sc, pcx, pcy)) => (press_map(cx, pcx, sc), press_map(cy, pcy, sc), s * sc),
+            None => (cx, cy, s),
+        };
         unsafe {
             if let Ok(geo) = self.factory.CreatePathGeometry() {
                 if let Ok(sink) = geo.Open() {
@@ -2538,6 +2789,10 @@ impl State {
                   x + w - 88.0, g.seek.1 - 10.0, 48.0, 14.0, false,
                   color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_TRAILING);
         // Kontrol tengah + volume kanan (slider selalu tampil).
+        for c in [g.prev, g.play, g.next, g.lyric_btn] {
+            self.pressable(c.0 - 19.0, c.1 - 19.0, 38.0, 38.0, 19.0,
+                           PAGE_COLORS[0]);
+        }
         let white = color(1.0, 1.0, 1.0, a);
         self.tri(g.prev.0 - 3.0, g.prev.1, 8.0, -1.0, white);
         self.rrect(g.prev.0 + 5.0, g.prev.1 - 8.0, 3.0, 16.0, 1.5, white);
@@ -2774,6 +3029,8 @@ impl State {
     }
 
     fn draw(&mut self, hwnd: HWND) {
+        press_begin_draw(0, self.page, self.full.all_open,
+                         self.full.settings_menu);
         let (w, h) = (self.w, self.h);
         let x = (WIN_W as f32 - w) / 2.0;
         let idle_h = self.idle_h();
@@ -2850,7 +3107,7 @@ impl State {
                               x + 52.0 * sc, h / 2.0 + 1.0 * sc, avail, 12.5 * sc, false,
                               color(0.75, 0.75, 0.78, a), DWRITE_TEXT_ALIGNMENT_LEADING);
                 } else if let Some((title, body, _)) =
-                    self.full.shelf_pill_toast.clone() {
+                    self.full.pill_toast.clone() {
                     // Toast hasil Shelf drag-out di pill idle:
                     // kucing + judul/isi, ellipsis piksel.
                     let sc = self.idle_scale();
@@ -3161,6 +3418,12 @@ impl State {
                 let ha = if self.page == 5 || self.full.all_open { 0.0 } else { a }; // Ask AI: header generik mati (pill + chat preview)
                 // Pin kiri atas: aktif = lingkaran aksen penuh.
                 let g = self.music_geom();
+                self.pressable(g.pin.0 - 15.0, g.pin.1 - 15.0, 30.0, 30.0,
+                               15.0, PAGE_COLORS[self.page.min(16)]);
+                if self.page != 5 {
+                    self.pressable(x + w - 42.0, 9.0, 32.0, 32.0, 16.0,
+                                   PAGE_COLORS[self.page.min(16)]);
+                }
                 if self.pinned {
                     // Warna pin ikut crossfade halaman lama->baru.
                     let pc = match self.prev_page {
@@ -3341,6 +3604,8 @@ impl State {
                                    color(1.0, 0.84, 0.04, a * 0.18));
                         self.text("Undo", tx + tw2 - 102.0, uy + 11.0, 58.0, 13.0, true,
                                   color(1.0, 0.84, 0.04, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        self.pressable(tx + tw2 - 40.0, uy + 5.0, 28.0, 28.0,
+                                       14.0, (1.0, 0.84, 0.04));
                         self.text("×", tx + tw2 - 38.0, uy + 9.0, 26.0, 16.0, false,
                                   color(0.65, 0.65, 0.68, a), DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
@@ -3350,6 +3615,7 @@ impl State {
                 }
                 self.draw_overlays(x, w, h, a);
             }
+            self.draw_press_ring(0);
             let _ = self.rt.EndDraw(None, None);
 
             if !self.bits.is_null() {
@@ -3844,7 +4110,8 @@ impl State {
             if now > until { self.device_toast = None; }
         }
         if !self.expanded && self.toast.is_none()
-            && self.charge_toast.is_none() && self.device_toast.is_none() {
+            && self.charge_toast.is_none() && self.device_toast.is_none()
+            && self.full.pill_toast.is_none() && self.full.hud.is_none() {
             if let Some(plugged) = self.charge_queue.take() {
                 let pct = battery().0.unwrap_or(0);
                 self.charge_toast = Some((plugged, pct, now, now + 3500));
@@ -3914,12 +4181,13 @@ impl State {
             .parse().unwrap_or(0);
         let idle_cat = idle_cat_mins > 0 && !self.expanded
             && !self.media.playing && self.toast.is_none()
+            && self.full.pill_toast.is_none()
             && self.last_interact > 0
             && now.saturating_sub(self.last_interact)
                 > idle_cat_mins * 60_000;
         let minimal = !self.expanded && self.toast.is_none()
             && self.charge_toast.is_none() && self.device_toast.is_none()
-            && self.full.hud.is_none()
+            && self.full.hud.is_none() && self.full.pill_toast.is_none()
             && (self.minimalistic() || idle_cat)
             && !(self.lyrics_on && self.media.playing && self.full.on("lyricPill"));
         let (tw, th) = if self.expanded {
@@ -3938,7 +4206,7 @@ impl State {
            bukan menyentak. Expand/collapse panel tetap cepat. */
         let lyric_pill = !self.expanded && self.toast.is_none()
             && self.charge_toast.is_none() && self.device_toast.is_none()
-            && self.full.hud.is_none()
+            && self.full.hud.is_none() && self.full.pill_toast.is_none()
             && self.lyrics_on && self.media.playing;
         let (k, c) = if self.full.on("reducedMotion") {
             (140.0f32, 30.0f32) // damping tinggi, tanpa overshoot
@@ -4041,9 +4309,23 @@ impl State {
         }
         let animating = self.vw != 0.0 || self.vh != 0.0 || self.page_t < 1.0
             || (self.notif_scroll_target - self.notif_scroll).abs() > 0.05;
-        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.charge_toast.is_some() || self.device_toast.is_some() || self.undo.is_some() || self.full.hud.is_some() || self.full.shelf_pill_toast.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty() {
+        // Redraw animasi tekan/Pause/toggle hanya selama berjalan
+        // (±0,35 dtk), sesudah itu idle kembali diam (RAM enteng).
+        let pomo_anim = self.full.pomo_anim_at > 0
+            && now.saturating_sub(self.full.pomo_anim_at) < self.anim_dur_ms();
+        let toggle_anim = self.full.toggle_anim
+            .map(|(_, started, _)| {
+                now.saturating_sub(started) < self.anim_dur_ms()
+            }).unwrap_or(false);
+        if animating || self.media.playing || self.pomo_running || sec != self.second || self.toast.is_some() || self.charge_toast.is_some() || self.device_toast.is_some() || self.undo.is_some() || self.full.hud.is_some() || self.full.pill_toast.is_some() || self.full.needs_draw || self.full.timer_running || !self.full.ghosts.is_empty()
+            || press_active(0) || pomo_anim || toggle_anim {
             self.second = sec;
             self.draw(hwnd);
+        }
+        if self.full.settings_hwnd != 0
+            && (press_active(1) || toggle_anim) {
+            let sh = HWND(self.full.settings_hwnd as *mut std::ffi::c_void);
+            self.draw_settings(sh);
         }
         self.full.needs_draw = false;
     }
@@ -4455,7 +4737,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
+                    let focus_before = st.full.focus;
+                    let expanded_before = st.expanded;
+                    let (page_before, all_before, menu_before) =
+                        (st.page, st.full.all_open, st.full.settings_menu);
                     if st.click(cx, cy) {
+                        // Animasi tekan semua kontrol: aksi sudah
+                        // jalan di click(), ini murni visual.
+                        // Tanpa ripple: input (fokus baru), slider
+                        // drag, scroll/list, drag-out Shelf, dan
+                        // klik membuka pill idle.
+                        let suppress = !expanded_before
+                            || matches!(st.drag, Drag::Seek | Drag::Volume
+                                | Drag::NotifScroll | Drag::ListScroll
+                                | Drag::LyricScroll | Drag::NoteSelect
+                                | Drag::ShelfDragOut)
+                            || (st.full.focus != focus_before
+                                && !st.full.focus.is_empty());
+                        if !suppress {
+                            st.trigger_press(0, cx, cy, page_before,
+                                             all_before, menu_before);
+                        }
                         if st.drag != Drag::None {
                             let _ = SetCapture(hwnd);
                         }
