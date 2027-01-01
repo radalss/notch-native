@@ -17,7 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use windows::core::{w, HSTRING, Interface, Result, PCWSTR};
+use windows::core::{w, HSTRING, Interface, Param, Result, PCWSTR};
 use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -142,6 +142,73 @@ const PAGE_COLORS: [(f32, f32, f32); 17] = [
     (1.00, 0.84, 0.04), (0.37, 0.36, 0.90), (1.00, 0.48, 0.35),
     (1.00, 0.41, 0.38), (0.78, 0.64, 0.29),
 ];
+
+
+/* Siluet luar pill/panel. Classic (default) sejak v0.5.32
+   memakai bahu atas CONCAVE ("beleber", ACC mockup Aru
+   2027-01-01): panel nempel tepi atas layar, sisi atas
+   melengkung MASUK ke badan panel (bukan sudut membulat
+   keluar / kapsul pure-rounded), bawah membulat convex.
+   Idle/toast/HUD: bahu 18, bawah 30. Panel expand:
+   bahu 24, bawah 48. Keduanya morph mengikuti progres
+   expand yang sama dengan animasi ukuran (termasuk
+   reducedMotion/animSpeed lewat spring w/h). Floating
+   tetap pure-rounded lama. Semua koordinat logis; skala
+   universal diterapkan transform D2D + pembagian mouse,
+   skala Notch size hanya mengalikan bentuk idle. */
+#[derive(Clone, Copy)]
+struct Silhouette {
+    floating: bool,
+    shoulder: f32, // radius bahu concave Classic (0 = Floating)
+    bottom: f32,   // radius bawah convex / radius Floating
+}
+impl Silhouette {
+    /* Bentuk sangat pendek (minimal 40 / almost-hidden 38)
+       tidak muat bahu+bawah penuh: keduanya diskalakan
+       proporsional supaya path tidak saling memotong.
+       Bentuk normal (idle 55, toast 60, panel >=78) tidak
+       terkena clamp ini. */
+    fn fitted(self, w: f32, h: f32) -> Self {
+        let mut sil = self;
+        if !sil.floating && sil.shoulder + sil.bottom > h && h > 0.0 {
+            let k = h / (sil.shoulder + sil.bottom);
+            sil.shoulder *= k;
+            sil.bottom *= k;
+        }
+        sil.bottom = sil.bottom.min((w / 2.0).max(0.0));
+        sil
+    }
+    /* Titik lokal (relatif kiri-atas BADAN panel) di dalam
+       siluet? Dipakai hover polling + WM_NCHITTEST supaya
+       cutout bahu concave dan sudut bawah benar-benar
+       click-through, bukan rect penuh. */
+    fn contains(self, px: f32, py: f32, w: f32, h: f32) -> bool {
+        let sil = self.fitted(w, h);
+        if sil.floating {
+            // Rect membulat lama: y 6..h, radius seragam.
+            let (top, r) = (6.0f32, sil.bottom.min(((h - 6.0) / 2.0).max(0.0)));
+            if px < 0.0 || px > w || py < top || py > h { return false; }
+            let cx = px.clamp(r, (w - r).max(r));
+            let cy = py.clamp(top + r, (h - r).max(top + r));
+            return (px - cx).powi(2) + (py - cy).powi(2) <= r * r;
+        }
+        if py < 0.0 || py > h { return false; }
+        let (s, r) = (sil.shoulder, sil.bottom);
+        if py < s {
+            // Bahu concave: batas kiri kurva lingkaran pusat
+            // (-s, s); di y=0 badan melebar s ke tiap sisi
+            // (menyatu tepi layar), di y=s tepat selebar badan.
+            let dx = (s * s - (py - s).powi(2)).max(0.0).sqrt();
+            return px >= -s + dx && px <= w + s - dx;
+        }
+        if px < 0.0 || px > w { return false; }
+        if py > h - r {
+            let cx = px.clamp(r, (w - r).max(r));
+            return (px - cx).powi(2) + (py - (h - r)).powi(2) <= r * r;
+        }
+        true
+    }
+}
 
 
 /* ===== Animasi tekan terpusat (v0.5.30, ACC Aru) =====
@@ -1449,8 +1516,117 @@ impl State {
             (None, to) => to,
         }
     }
-    fn draw_gradient_layer(&self, x: f32, top_y: f32, w: f32, h: f32,
-                           radius: f32, rgb: (f32, f32, f32), opacity: f32) {
+    /* Progres expand 0..1 dari tinggi saat ini (sumber yang
+       sama dengan morph radius lama): spring w/h sudah
+       menghormati reducedMotion/animSpeed, jadi bahu dan
+       radius bawah ikut smooth tanpa timer baru. */
+    fn open_fraction(&self) -> f32 {
+        let idle_h = self.idle_h();
+        ((self.h - idle_h) / (self.open_size().1 - idle_h).max(1.0))
+            .clamp(0.0, 1.0)
+    }
+    fn silhouette_at(&self, open: f32) -> Silhouette {
+        let floating = self.full.value("notchStyle") == "floating";
+        let sc = self.idle_scale();
+        if floating {
+            Silhouette { floating: true, shoulder: 0.0,
+                bottom: 30.0 * sc + (40.0 - 30.0 * sc) * open }
+        } else {
+            Silhouette { floating: false,
+                shoulder: 18.0 * sc + (24.0 - 18.0 * sc) * open,
+                bottom: 30.0 * sc + (48.0 - 30.0 * sc) * open }
+        }
+    }
+    fn current_silhouette(&self) -> Silhouette {
+        self.silhouette_at(self.open_fraction()).fitted(self.w, self.h)
+    }
+    /* Siluet tujuan hover: idle/toast/HUD (open=0) atau panel
+       expand/Notifications/all-open (open=1). */
+    fn target_silhouette(&self, expanded: bool) -> Silhouette {
+        self.silhouette_at(if expanded { 1.0 } else { 0.0 })
+    }
+    /* Path geometry Classic persis siluet: garis atas selebar
+       badan+2 bahu, busur concave turun ke sisi badan, sisi
+       lurus, busur convex sudut bawah. Satu path ini dipakai
+       fill bg, gradasi album, border glass, dan clip layer
+       konten, jadi tidak ada kebocoran rect/rounded-rect. */
+    fn classic_geometry(&self, x: f32, w: f32, h: f32,
+                        sil: Silhouette) -> Option<ID2D1PathGeometry> {
+        let sil = sil.fitted(w, h);
+        let (s, r) = (sil.shoulder, sil.bottom);
+        unsafe {
+            let geom = self.factory.CreatePathGeometry().ok()?;
+            let sink = geom.Open().ok()?;
+            let pt = |px: f32, py: f32| Vector2 { X: px, Y: py };
+            let arc = |sink: &ID2D1GeometrySink, px: f32, py: f32,
+                       radius: f32, sweep: D2D1_SWEEP_DIRECTION| {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: pt(px, py),
+                    size: D2D_SIZE_F { width: radius, height: radius },
+                    rotationAngle: 0.0,
+                    sweepDirection: sweep,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            };
+            sink.BeginFigure(pt(x - s, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt(x + w + s, 0.0));
+            // Bahu kanan concave (pusat x+w+s, s).
+            arc(&sink, x + w, s, s, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
+            sink.AddLine(pt(x + w, h - r));
+            arc(&sink, x + w - r, h, r, D2D1_SWEEP_DIRECTION_CLOCKWISE);
+            sink.AddLine(pt(x + r, h));
+            arc(&sink, x, h - r, r, D2D1_SWEEP_DIRECTION_CLOCKWISE);
+            sink.AddLine(pt(x, s));
+            // Bahu kiri concave (pusat x-s, s), tutup ke awal.
+            arc(&sink, x - s, 0.0, s, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(geom)
+        }
+    }
+    fn fill_silhouette<P>(&self, geom: Option<&ID2D1PathGeometry>,
+                          x: f32, w: f32, h: f32, sil: Silhouette,
+                          brush: P)
+    where P: Param<ID2D1Brush> {
+        unsafe {
+            if sil.floating {
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(x, 6.0, w, h - 6.0),
+                        radiusX: sil.bottom, radiusY: sil.bottom },
+                    brush);
+            } else if let Some(g) = geom {
+                self.rt.FillGeometry(g, brush, None);
+            } else {
+                // Fallback hanya bila factory gagal: bentuk
+                // Classic lama (atas rata), jangan sampai kosong.
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(x, -sil.bottom, w, h + sil.bottom),
+                        radiusX: sil.bottom, radiusY: sil.bottom },
+                    brush);
+            }
+        }
+    }
+    fn stroke_silhouette<P>(&self, geom: Option<&ID2D1PathGeometry>,
+                            x: f32, w: f32, h: f32, sil: Silhouette,
+                            brush: P)
+    where P: Param<ID2D1Brush> {
+        unsafe {
+            if sil.floating {
+                self.rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(x, 6.0, w, h - 6.0),
+                        radiusX: sil.bottom, radiusY: sil.bottom },
+                    brush, 1.0, None);
+            } else if let Some(g) = geom {
+                self.rt.DrawGeometry(g, brush, 1.0, None);
+            }
+        }
+    }
+    fn draw_gradient_layer(&self, geom: Option<&ID2D1PathGeometry>,
+                           x: f32, w: f32, h: f32, sil: Silhouette,
+                           rgb: (f32, f32, f32), opacity: f32) {
         if opacity <= 0.003 { return; }
         // v0.5.12: Aru bilang masih samar-samar. Warna album
         // dinormalisasi (channel maks diangkat ke >=210, saturasi
@@ -1472,6 +1648,7 @@ impl State {
             let rt = self.rt.cast::<ID2D1RenderTarget>().unwrap();
             if let Ok(coll) = rt.CreateGradientStopCollection(
                 &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let top_y = if sil.floating { 6.0 } else { 0.0 };
                 let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
                     center: Vector2 { X: x + w / 2.0, Y: top_y + (h - top_y) * 1.04 },
                     gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
@@ -1479,11 +1656,9 @@ impl State {
                     radiusY: h * 1.28,
                 };
                 if let Ok(brush) = rt.CreateRadialGradientBrush(&props, None, &coll) {
-                    self.rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: rect(x, top_y, w, h - top_y),
-                            radiusX: radius, radiusY: radius },
-                        &brush);
+                    // Gradasi mengikuti path siluet yang sama
+                    // dengan bg (bahu concave tidak bocor).
+                    self.fill_silhouette(geom, x, w, h, sil, &brush);
                 }
             }
         }
@@ -3039,8 +3214,7 @@ impl State {
                          self.full.settings_menu);
         let (w, h) = (self.w, self.h);
         let x = (WIN_W as f32 - w) / 2.0;
-        let idle_h = self.idle_h();
-        let open = ((h - idle_h) / (self.open_size().1 - idle_h).max(1.0)).clamp(0.0, 1.0);
+        let open = self.open_fraction();
         unsafe {
             let rc = RECT { left: 0, top: 0, right: self.dib_w, bottom: self.dib_h };
             let _ = self.rt.BindDC(self.mem_dc, &rc);
@@ -3048,10 +3222,16 @@ impl State {
             // Koordinat logis tetap; presentasi diskalakan universal.
             self.rt.SetTransform(&scale_matrix(ui_scale()));
             self.rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-            let radius = 30.0 * self.idle_scale() + (40.0 - 30.0 * self.idle_scale()) * open; // radius bawah idle 30 preview
+            // Siluet v0.5.32: Classic bahu concave "beleber"
+            // 18->24 + bawah convex 30->48 (morph ikut open);
+            // Floating pure-rounded lama. Satu path geometry
+            // dipakai bg + gradasi + clip konten + border.
+            let sil = self.current_silhouette();
+            let geom = if sil.floating { None }
+                else { self.classic_geometry(x, w, h, sil) };
             // Appearance: Glass = permukaan tembus cahaya,
             // Soft background = abu lembut, Floating = sudut
-            // atas ikut membulat + garis tepi (classic rata atas).
+            // atas ikut membulat + garis tepi.
             let bg = if self.full.on("glass") {
                 color(0.10, 0.10, 0.13, 0.72)
             } else if self.full.on("softBg") {
@@ -3059,12 +3239,8 @@ impl State {
             } else {
                 color(0.0, 0.0, 0.0, 0.96)
             };
-            let floating = self.full.value("notchStyle") == "floating";
-            let top_y = if floating { 6.0 } else { -radius };
-            self.rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: rect(x, top_y, w, h - top_y), radiusX: radius, radiusY: radius },
-                &self.brush(bg),
-            );
+            self.fill_silhouette(geom.as_ref(), x, w, h, sil,
+                                 &self.brush(bg));
             // Gradasi album di atas bg, di bawah semua konten.
             // Hanya halaman Music saat playing (grad_target);
             // vis memudarkan ikut transisi halaman + collapse
@@ -3081,18 +3257,41 @@ impl State {
                 let vis = open * page_vis;
                 if vis > 0.003 {
                     if let Some(f) = self.grad_from {
-                        self.draw_gradient_layer(x, top_y, w, h, radius, f, (1.0 - t) * vis);
+                        self.draw_gradient_layer(geom.as_ref(), x, w, h, sil, f, (1.0 - t) * vis);
                     }
                     if let Some(to) = self.grad_to {
-                        self.draw_gradient_layer(x, top_y, w, h, radius, to, t * vis);
+                        self.draw_gradient_layer(geom.as_ref(), x, w, h, sil, to, t * vis);
                     }
                 }
             }
-            if floating || self.full.on("glass") {
-                self.rt.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: rect(x, top_y, w, h - top_y), radiusX: radius, radiusY: radius },
-                    &self.brush(color(1.0, 1.0, 1.0, 0.14)), 1.0, None);
-            }
+            // Clip semua konten ke path siluet Classic supaya
+            // tidak ada gambar/teks bocor ke cutout bahu atau
+            // sudut bawah. Border digambar sesudah PopLayer
+            // (di akhir draw) supaya garisnya utuh 1px.
+            let clip_layer = if sil.floating { None } else {
+                geom.as_ref().and_then(|g| {
+                    let layer = self.rt.cast::<ID2D1RenderTarget>().ok()?
+                        .CreateLayer(None).ok()?;
+                    let mut params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: rect(x - sil.shoulder, 0.0,
+                                            w + sil.shoulder * 2.0, h),
+                        geometricMask: std::mem::ManuallyDrop::new(
+                            g.cast::<ID2D1Geometry>().ok()),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    };
+                    self.rt.PushLayer(&params, &layer);
+                    // Struct C memakai ManuallyDrop: lepas ref
+                    // mask kita sendiri (PushLayer menahan
+                    // ref-nya), jangan bocor tiap frame.
+                    std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                    std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+                    Some(layer)
+                })
+            };
             let now = GetLocalTime();
             let clock = format!("{:02}:{:02}", now.wHour, now.wMinute);
             let t = windows::Win32::System::SystemInformation::GetTickCount64() as f32 / 1000.0;
@@ -3626,6 +3825,13 @@ impl State {
                 self.draw_overlays(x, w, h, a);
             }
             self.draw_press_ring(0);
+            if clip_layer.is_some() {
+                self.rt.PopLayer();
+            }
+            if sil.floating || self.full.on("glass") {
+                self.stroke_silhouette(geom.as_ref(), x, w, h, sil,
+                    &self.brush(color(1.0, 1.0, 1.0, 0.14)));
+            }
             let _ = self.rt.EndDraw(None, None);
 
             if !self.bits.is_null() {
@@ -3636,13 +3842,20 @@ impl State {
                 let cy = ((h * sc / 2.0) as i32).clamp(0, ph - 1);
                 let center = px[(cy * pw + cx) as usize];
                 if center >> 24 == 0 {
-                    let x0 = (x * sc).max(0.0) as i32;
-                    let x1 = ((x + w) * sc).min(pw as f32) as i32;
+                    // Fallback alpha hanya di dalam siluet:
+                    // cutout bahu concave + sudut bawah harus
+                    // tetap transparan (tidak bocor rect).
+                    let x0 = ((x - sil.shoulder) * sc).max(0.0) as i32;
+                    let x1 = ((x + w + sil.shoulder) * sc).min(pw as f32) as i32;
                     let y1 = (h * sc).min(ph as f32) as i32;
                     for yy in 0..y1 {
                         for xx in x0..x1 {
-                            let p = &mut px[(yy * pw + xx) as usize];
-                            if *p >> 24 == 0 { *p |= 0xF5 << 24; }
+                            let lx = (xx as f32 + 0.5) / sc - x;
+                            let ly = (yy as f32 + 0.5) / sc;
+                            if sil.contains(lx, ly, w, h) {
+                                let p = &mut px[(yy * pw + xx) as usize];
+                                if *p >> 24 == 0 { *p |= 0xF5 << 24; }
+                            }
                         }
                     }
                 }
@@ -3787,23 +4000,34 @@ impl State {
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
-                let (px, py, pw, ph) = self.pill_rect(hwnd);
+                let (px, py, pw, _ph) = self.pill_rect(hwnd);
                 let (open_w, open_h) = self.open_size();
                 let sc = ui_scale();
-                let in_rect = |hw: f32, hh: f32| {
-                    let (hw, hh) = (hw * sc, hh * sc);
-                    let hx = px + (pw - hw) / 2.0;
-                    (pt.x as f32) >= hx && (pt.x as f32) <= hx + hw
-                        && (pt.y as f32) >= py && (pt.y as f32) <= py + hh
+                // Hover mengikuti siluet, bukan rect: cutout bahu
+                // concave + sudut bawah tidak membuka/menahan
+                // panel. Koordinat fisik -> logis (skala
+                // universal), target terpusat sama seperti badan.
+                let center_x = px + pw / 2.0;
+                let local = |hw: f32| (
+                    (pt.x as f32 - center_x) / sc + hw / 2.0,
+                    (pt.y as f32 - py) / sc);
+                let in_current = {
+                    let (lx, ly) = local(self.w);
+                    self.current_silhouette().contains(lx, ly, self.w, self.h)
                 };
-                let inside_pill = in_rect(self.w, self.h);
-                // Rect pill idle tujuan (bisa lebih lebar dari panel
-                // saat lirik panjang): latch baru lepas setelah
-                // kursor benar-benar keluar dari rect ini, jadi
-                // pill yang melebar saat collapse / ganti baris
-                // tidak membuka lagi kursor yang diam/wiggle.
                 let idle_target_w = self.idle_width();
-                let inside_idle = in_rect(idle_target_w, self.idle_h());
+                let idle_target_h = self.idle_h();
+                let in_shape = |hw: f32, hh: f32, expanded: bool| {
+                    let (lx, ly) = local(hw);
+                    self.target_silhouette(expanded).contains(lx, ly, hw, hh)
+                };
+                let inside_pill = in_current;
+                // Siluet pill idle tujuan (bisa lebih lebar dari
+                // panel saat lirik panjang): latch baru lepas
+                // setelah kursor benar-benar keluar dari bentuk
+                // ini, jadi pill yang melebar saat collapse /
+                // ganti baris tidak membuka lagi kursor diam.
+                let inside_idle = in_shape(idle_target_w, idle_target_h, false);
                 if self.expanded {
                     /* Toggle lirik off: panel menyusut 650->494
                        terpusat, tepi kiri geser kanan melewati
@@ -3813,10 +4037,10 @@ impl State {
                        masih di area panel lama; lepas begitu kursor
                        masuk panel baru (hover normal) atau keluar
                        dari area lama (collapse seperti biasa). */
-                    let inside_target = in_rect(open_w, open_h);
+                    let inside_target = in_shape(open_w, open_h, true);
                     if self.hover_hold_w > 0.0
                         && (inside_target
-                            || !in_rect(self.hover_hold_w, self.hover_hold_h.max(OPEN_H))) {
+                            || !in_shape(self.hover_hold_w, self.hover_hold_h.max(OPEN_H), true)) {
                         self.hover_hold_w = 0.0;
                         self.hover_hold_h = 0.0;
                     }
@@ -4767,9 +4991,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
             let inside = STATE.with(|s| {
                 s.try_borrow().ok().and_then(|g| g.as_ref().map(|st| {
-                    let (px, py, pw, ph) = st.pill_rect(hwnd);
-                    let inside = sx >= px && sx <= px + pw
-                        && sy >= py && sy <= py + ph;
+                    let (px, py, _pw, _ph) = st.pill_rect(hwnd);
+                    // Hit-test siluet persis: klik di cutout bahu
+                    // concave / sudut bawah jatuh ke desktop
+                    // (HTTRANSPARENT), badan + bahu yang terisi
+                    // tetap HTCLIENT. Ini juga yang menjaga
+                    // pengecualian toast aksi di bawah.
+                    let sc = ui_scale();
+                    let inside = st.current_silhouette().contains(
+                        (sx - px) / sc, (sy - py) / sc, st.w, st.h);
                     if !st.expanded
                         && (st.full.on("clickThrough")
                             || st.full.value("layerMode") == "clickthrough") {
