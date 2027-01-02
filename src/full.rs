@@ -5018,7 +5018,11 @@ impl State {
         if my >= dy && my <= dy + 58.0 && mx >= dx && mx <= dx + dock_w && self.page != 5 {
             self.full.dock_scroll = (self.full.dock_scroll - delta / 120.0 * 62.0).max(0.0);
         } else if self.page == 0 && self.lyrics_on
-            && mx >= self.lyric_view().0 - 16.0 {
+            && {
+                let (lx, lw, top, bottom) = self.lyric_view();
+                mx >= lx - 16.0 && mx <= lx + lw
+                    && my >= top && my <= bottom
+            } {
             // Wheel di kolom lirik: scroll manual + hold 4 dtk.
             self.lyric_scroll =
                 (self.lyric_scroll - delta / 120.0 * 56.0).max(0.0);

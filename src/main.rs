@@ -123,6 +123,11 @@ const NOTIF_TOAST_OVERHEAD: f32 = 70.0;
 const NOTIF_TOAST_TEXT_MAX_W: f32 = 420.0;
 const NOTIF_TOAST_MIN_W: f32 = 240.0;
 const OPEN_H: f32 = 252.0;
+/* Header panel (pin/expand/baterai/tanggal/jam/equalizer)
+   berakhir sekitar y=41. Kolom lirik wajib mulai di bawahnya
+   supaya baris aktif tidak pernah menimpa header. */
+const LYRIC_VIEW_TOP: f32 = 48.0;
+const LYRIC_VIEW_BOTTOM_PAD: f32 = 72.0; // ruang dock di bawah panel
 /* Notifications sama preview: panel 560x330, expand 840x520. */
 const NOTIF_W: f32 = 560.0;
 const NOTIF_H: f32 = 330.0;
@@ -523,6 +528,20 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         s.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
     }
+}
+
+/* Viewport vertikal lirik: selalu di bawah header dan di atas
+   dock. Saat animasi panel masih sangat pendek (atau tinggi
+   tidak valid), bottom dijepit ke top sehingga tingginya nol,
+   bukan negatif dan bukan naik ke wilayah header. */
+fn lyric_viewport(panel_h: f32) -> (f32, f32) {
+    let top = LYRIC_VIEW_TOP;
+    let bottom = if panel_h.is_finite() {
+        (panel_h - LYRIC_VIEW_BOTTOM_PAD).max(top)
+    } else {
+        top
+    };
+    (top, bottom)
 }
 
 fn working_set_mb() -> f64 {
@@ -2880,16 +2899,19 @@ impl State {
     }
     fn lyric_view(&self) -> (f32, f32, f32, f32) {
         // (list_x, list_w, top, bottom) divider 336, list x352.
+        // Satu sumber geometri draw/clip/hover/klik/wheel/seek:
+        // top di bawah header, bottom di atas dock.
         let (lx, lw) = self.music_geom().lyric_col;
-        (lx, lw, 14.0, (self.h - 72.0).max(60.0))
+        let (top, bottom) = lyric_viewport(self.h);
+        (lx, lw, top, bottom)
     }
     fn draw_lyrics(&mut self, a: f32) {
         let (lx, lw, top, bottom) = self.lyric_view();
-        if lw < 80.0 {
+        if lw < 80.0 || bottom <= top {
             return;
         }
         let x = (WIN_W as f32 - self.w) / 2.0;
-        self.line(x + 336.0, 44.0, x + 336.0, bottom, 1.0,
+        self.line(x + 336.0, top, x + 336.0, bottom, 1.0,
                   color(1.0, 1.0, 1.0, a * 0.12));
         let status = if !self.media.available {
             Some("Lyrics will appear here")
@@ -2936,6 +2958,9 @@ impl State {
                 }
             }
         }
+        if !self.lyric_scroll.is_finite() {
+            self.lyric_scroll = 0.0;
+        }
         self.lyric_scroll = self.lyric_scroll.clamp(0.0, max_scroll);
         let scroll = self.lyric_scroll;
         let (mx, my) = self.full.mouse;
@@ -2949,7 +2974,9 @@ impl State {
                 continue;
             }
             let is_active = Some(n) == active_row;
-            let hover = mx >= lx && mx <= lx + lw && my >= y && my <= y + rh;
+            let hover = mx >= lx && mx <= lx + lw
+                && my >= top && my <= bottom
+                && my >= y && my <= y + rh;
             if is_active {
                 self.rrect(lx, y, lw, rh, 10.0, color(0.0, 0.0, 0.0, a * 0.55));
             } else if hover {
@@ -2973,17 +3000,26 @@ impl State {
             self.text("♪", x + 40.0 + slide, art_y + art_s / 2.0 - 18.0, art_s, 36.0, false,
                       color(0.98, 0.31, 0.42, a), DWRITE_TEXT_ALIGNMENT_CENTER);
         }
-        let (title, artist) = if m.available {
-            (truncate(&m.title, 34), truncate(&m.artist, 40))
-        } else {
-            ("No music playing".into(), "Play a song in Spotify, YouTube, or another app".into())
-        };
         let tx = x + 40.0 + art_s + 16.0;
-        self.text(&title, tx + slide, if full { 76.0 } else { 52.0 }, w - (tx - x) - 32.0,
-                  if full { 24.0 } else { 18.0 }, true,
+        let text_w = (w - (tx - x) - 32.0).max(40.0);
+        let title_size = if full { 24.0 } else { 18.0 };
+        let artist_size = if full { 15.0 } else { 14.0 };
+        // Ellipsis menurut lebar piksel asli: di mode lirik kolom
+        // musik menyempit, potongan per jumlah karakter bisa
+        // berakhir keras di divider. Layout tidak digeser.
+        let (title, artist) = if m.available {
+            (self.ellipsize(&m.title, title_size, true, text_w),
+             self.ellipsize(&m.artist, artist_size, false, text_w))
+        } else {
+            ("No music playing".into(),
+             self.ellipsize("Play a song in Spotify, YouTube, or another app",
+                            artist_size, false, text_w))
+        };
+        self.text(&title, tx + slide, if full { 76.0 } else { 52.0 }, text_w,
+                  title_size, true,
                   color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
-        self.text(&artist, tx + slide, if full { 108.0 } else { 78.0 }, w - (tx - x) - 32.0,
-                  if full { 15.0 } else { 14.0 }, false,
+        self.text(&artist, tx + slide, if full { 108.0 } else { 78.0 }, text_w,
+                  artist_size, false,
                   color(0.62, 0.62, 0.66, a), DWRITE_TEXT_ALIGNMENT_LEADING);
         // Seek + waktu.
         let pos = self.media_position();
@@ -5919,5 +5955,34 @@ fn run() -> std::result::Result<(), String> {
             DispatchMessageW(&msg);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lyric_viewport_tests {
+    use super::{lyric_viewport, FULL_H, LYRIC_VIEW_TOP, OPEN_H};
+
+    #[test]
+    fn lyric_viewport_stays_below_header() {
+        // Header (pin/expand/baterai/tanggal/jam/equalizer)
+        // berakhir sekitar y=41; lirik tidak boleh mulai di atasnya.
+        assert!(LYRIC_VIEW_TOP >= 44.0);
+        for panel_h in [OPEN_H, FULL_H, 330.0, 520.0] {
+            let (top, bottom) = lyric_viewport(panel_h);
+            assert_eq!(top, LYRIC_VIEW_TOP);
+            assert!(bottom > top, "panel {panel_h}: {top}..{bottom}");
+            assert_eq!(bottom, panel_h - 72.0);
+        }
+    }
+
+    #[test]
+    fn lyric_viewport_safe_at_animation_heights() {
+        for panel_h in [0.0, 38.0, 55.0, 90.0, 119.0, 120.0, -10.0,
+                        f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (top, bottom) = lyric_viewport(panel_h);
+            assert_eq!(top, LYRIC_VIEW_TOP);
+            assert!(bottom >= top, "panel {panel_h}: {top}..{bottom}");
+            assert!((bottom - top).is_finite());
+        }
     }
 }

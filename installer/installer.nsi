@@ -6,7 +6,7 @@ Unicode True
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.5.35"
+  !define VERSION "0.5.36"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "..\target\release\notch-native.exe"
