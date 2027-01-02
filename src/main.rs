@@ -104,6 +104,7 @@ mod attachments;
 mod dragout;
 mod droptarget;
 mod full;
+mod translate;
 mod update;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
 pub const VERSION: &str = env!("CARGO_PKG_VERSION"); // ikut Cargo.toml, terlihat di About + tray
@@ -364,6 +365,7 @@ enum Drag {
     LyricScroll,
     NoteSelect, // drag block teks di editor Quick Notes
     ShelfDragOut, // kandidat/aktif drag file Shelf keluar (OLE)
+    TranslatePicker, // drag scroll daftar bahasa Translate
 }
 
 /* Sesi drag file eksternal (OLE IDropTarget): snapshot
@@ -4174,7 +4176,10 @@ impl State {
             let esc = !self.full.shelf_ole_started
                 && self.drop_session.is_none()
                 && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
-            if esc && !self.esc_down && self.full.focus == "todo" {
+            if esc && !self.esc_down && self.page == 13
+                && self.full.tr_picker != 0 {
+                self.tr_close_picker();
+            } else if esc && !self.esc_down && self.full.focus == "todo" {
                 // Esc batalkan Add/Edit inline, panel tetap terbuka.
                 self.full.todo_adding = false;
                 self.full.todo_edit = None;
@@ -4675,6 +4680,9 @@ impl State {
         if self.page == 5 && !self.full.all_open {
             return self.full_click(cx, cy);
         }
+        if self.page == 13 && self.full.tr_picker != 0 {
+            return self.full_click(cx, cy);
+        }
         if (cx - g.pin.0).hypot(cy - g.pin.1) <= 15.0 {
             self.pinned = !self.pinned;
             return true;
@@ -4853,7 +4861,7 @@ impl State {
                     self.full.drag_start.3 = true;
                 }
             }
-            Drag::ListScroll | Drag::DockScroll => self.full_drag(cx, cy),
+            Drag::ListScroll | Drag::DockScroll | Drag::TranslatePicker => self.full_drag(cx, cy),
             Drag::NoteSelect => {
                 // Anchor tetap di titik tekan, caret mengikuti mouse
                 // (capture aktif, jadi drag keluar editor tetap jalan).
@@ -5271,6 +5279,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             || matches!(st.drag, Drag::Seek | Drag::Volume
                                 | Drag::NotifScroll | Drag::ListScroll
                                 | Drag::LyricScroll | Drag::NoteSelect
+                                | Drag::TranslatePicker
                                 | Drag::ShelfDragOut)
                             || (st.full.focus != focus_before
                                 && !st.full.focus.is_empty());

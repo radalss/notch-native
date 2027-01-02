@@ -177,13 +177,31 @@ pub struct Full {
     pub ai_tr_pending: bool, // hasil translate masuk chat
     pub ai_rx: Receiver<AiOutcome>,
     pub ai_tx: Sender<AiOutcome>,
-    pub tr_from: usize,
-    pub tr_to: usize,
+    pub tr_from: String, // kode bahasa / "auto"
+    pub tr_to: String,
+    pub tr_recent: Vec<String>,
     pub tr_in: String,
     pub tr_out: String,
+    pub tr_in_reading: String,
+    pub tr_out_reading: String,
+    pub tr_kana: String,
+    pub tr_simplified: String,
+    pub tr_traditional: String,
+    pub tr_detected: String,
+    pub tr_status: String,
+    pub tr_reading_stale: bool,
+    pub tr_picker: u8, // 0 tertutup, 1 source, 2 target
+    pub tr_search: String,
+    pub tr_search_caret: usize,
+    pub tr_search_anchor: usize,
+    pub tr_picker_scroll: f32,
+    pub tr_picker_highlight: usize,
+    pub tr_picker_pending: String,
+    pub tr_in_scroll: f32,
+    pub tr_out_scroll: f32,
     pub tr_busy: bool,
-    pub tr_rx: Receiver<std::result::Result<String, String>>,
-    pub tr_tx: Sender<std::result::Result<String, String>>,
+    pub tr_rx: Receiver<std::result::Result<crate::translate::TranslateOutcome, String>>,
+    pub tr_tx: Sender<std::result::Result<crate::translate::TranslateOutcome, String>>,
     pub ocr_text: String,
     pub ocr_status: String,
     // Todo input + kalender 3 kolom preview
@@ -260,12 +278,6 @@ pub const MODELS: [[&str; 3]; 4] = [
     ["claude-3-5-haiku-latest", "claude-sonnet-4", "claude-opus-4"],
     ["llama3.2", "llama3.1", "qwen2.5"],
 ];
-pub const LANGS: [(&str, &str); 8] = [
-    ("id", "Indonesian"), ("en", "English"), ("ar", "Arabic"),
-    ("ja", "Japanese"), ("ko", "Korean"), ("zh", "Chinese"),
-    ("es", "Spanish"), ("fr", "French"),
-];
-
 fn data_path() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     std::path::Path::new(&base).join("NotchNative").join("data.txt")
@@ -321,7 +333,18 @@ impl Full {
             ai_copied_until: 0,
             ai_tr_pending: false,
             ai_rx, ai_tx,
-            tr_from: 0, tr_to: 1, tr_in: String::new(), tr_out: String::new(),
+            tr_from: "id".into(), tr_to: "en".into(),
+            tr_recent: vec!["id".into(), "en".into(), "ja".into(), "ar".into()],
+            tr_in: String::new(), tr_out: String::new(),
+            tr_in_reading: String::new(), tr_out_reading: String::new(),
+            tr_kana: String::new(), tr_simplified: String::new(),
+            tr_traditional: String::new(), tr_detected: String::new(),
+            tr_status: String::new(), tr_reading_stale: false,
+            tr_picker: 0, tr_search: String::new(),
+            tr_search_caret: 0, tr_search_anchor: 0,
+            tr_picker_scroll: 0.0, tr_picker_highlight: 0,
+            tr_picker_pending: String::new(),
+            tr_in_scroll: 0.0, tr_out_scroll: 0.0,
             tr_busy: false, tr_rx, tr_tx,
             ocr_text: String::new(),
             ocr_status: "On-device OCR with Windows. The image stays on this PC.".into(),
@@ -358,6 +381,7 @@ impl Full {
             // Gate baru untuk perilaku yang sudah jalan: default
             // on supaya pilihan tersimpan tidak berubah diam-diam.
             ("windowsToast", true), ("notifPreview", true),
+            ("trReading", true),
             ("fullscreen", true), ("autoUpdate", true),
         ] {
             f.set.insert(k.into(), v);
@@ -378,7 +402,7 @@ impl Full {
             ("todoSnooze", "5"), ("weekStart", "monday"),
             ("todoDefaultView", "month"),
             ("prayerLocation", "indonesia"), ("shelfClick", "open"),
-            ("backupDir", ""),
+            ("backupDir", ""), ("trJapaneseScript", "mixed"),
         ] {
             f.val.insert(k.into(), v.into());
         }
@@ -408,8 +432,33 @@ impl Full {
                     "ai_provider" => f.ai_provider = v.parse().unwrap_or(0).min(3),
                     "ai_model" => f.ai_model = if v == "gemini-2.0-flash" || v == "gemini-2.5-flash" { DEFAULT_MODELS[0].into() } else { v },
                     "ai_key" => f.ai_key = v,
-                    "tr_from" => f.tr_from = v.parse().unwrap_or(0).min(7),
-                    "tr_to" => f.tr_to = v.parse().unwrap_or(1).min(7),
+                    // Migrasi indeks lama 0..7 -> kode bahasa;
+                    // kunci kode baru di bawah menimpa bila ada.
+                    "tr_from" => f.tr_from =
+                        crate::translate::legacy_language_code(
+                            v.parse().unwrap_or(0)).into(),
+                    "tr_to" => f.tr_to =
+                        crate::translate::legacy_language_code(
+                            v.parse().unwrap_or(1)).into(),
+                    "tr_from_code" => {
+                        if let Some(l) = crate::translate::language(&v) {
+                            f.tr_from = l.code.into();
+                        }
+                    }
+                    "tr_to_code" => {
+                        if let Some(l) = crate::translate::language(&v) {
+                            if l.code != "auto" { f.tr_to = l.code.into(); }
+                        }
+                    }
+                    "tr_recent" => {
+                        f.tr_recent = v.split(',')
+                            .filter_map(|c| crate::translate::language(c))
+                            .filter(|l| l.code != "auto")
+                            .map(|l| l.code.to_string())
+                            .collect();
+                        f.tr_recent.dedup();
+                        f.tr_recent.truncate(6);
+                    }
                     "timer_total" => {
                         f.timer_total = v.parse().unwrap_or(300.0);
                         f.timer_left = f.timer_total;
@@ -470,8 +519,17 @@ impl Full {
         }
         out += &format!("ai_provider={}\nai_model={}\nai_key={}\n",
             self.ai_provider, esc_field(&self.ai_model), esc_field(&self.ai_key));
-        out += &format!("tr_from={}\ntr_to={}\ntimer_total={}\nbackup_day={}\n",
-            self.tr_from, self.tr_to, self.timer_total, self.backup_done_day);
+        // Indeks legacy ditulis juga supaya downgrade tidak
+        // kehilangan pasangan bahasa lama yang masih dikenal.
+        let legacy_idx = |code: &str| (0..8usize)
+            .find(|&i| crate::translate::legacy_language_code(i) == code)
+            .unwrap_or(0);
+        out += &format!(
+            "tr_from={}\ntr_to={}\ntr_from_code={}\ntr_to_code={}\ntr_recent={}\ntimer_total={}\nbackup_day={}\n",
+            legacy_idx(&self.tr_from), legacy_idx(&self.tr_to),
+            esc_field(&self.tr_from), esc_field(&self.tr_to),
+            esc_field(&self.tr_recent.join(",")),
+            self.timer_total, self.backup_done_day);
         for (k, v) in &self.set {
             out += &format!("set_{k}={}\n", if *v { 1 } else { 0 });
         }
@@ -992,6 +1050,9 @@ impl State {
         if page == 16 {
             self.open_settings();
             return;
+        }
+        if page != 13 && self.full.tr_picker != 0 {
+            self.tr_close_picker();
         }
         if page != self.page {
             if page == 5 {
@@ -4288,80 +4349,565 @@ impl State {
                  (0.17, 0.17, 0.18), (1.0, 0.45, 0.42), a);
     }
 
-    fn draw_translate(&mut self, x: f32, w: f32, a: f32, slide: f32) {
-        if !self.page_full {
-            // Normal bertumpuk sama mockup: input, baris kontrol, output.
+    /* ---------- Translate 100+ bahasa + reading ---------- */
+    fn tr_lang(&self, code: &str) -> &'static crate::translate::Language {
+        crate::translate::language(code)
+            .unwrap_or(&crate::translate::AUTO_LANGUAGE)
+    }
+    fn tr_has_script_row(&self) -> bool {
+        self.full.tr_to == "ja"
+            || self.full.tr_to == "zh-CN"
+            || self.full.tr_to == "zh-TW"
+    }
+    /* Geometri Translate satu sumber draw+klik.
+       (pad, lang_y, lang_h, src_w, swap_w, box_y, box_h,
+        script_y, actions_y, actions_h, out_y, out_h)
+       Normal 494x330 bertumpuk; expand 680x364 dua kolom.
+       Dock tetap di bawah content_bottom. */
+    fn tr_geom(&self, w: f32)
+        -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+        let script = self.tr_has_script_row();
+        if self.page_full {
+            let pad = 26.0;
+            let half = (w - pad * 2.0 - 52.0) / 2.0;
+            if script {
+                (pad, 48.0, 36.0, half, 52.0, 90.0, 128.0,
+                 224.0, 256.0, 32.0, 90.0, 128.0)
+            } else {
+                (pad, 48.0, 36.0, half, 52.0, 90.0, 132.0,
+                 228.0, 256.0, 32.0, 90.0, 132.0)
+            }
+        } else {
             let pad = 20.0;
-            let bw = w - pad * 2.0;
-            self.rrect(x + pad + slide, 52.0, bw, 62.0, 12.0, color(0.11, 0.11, 0.12, a));
-            if self.full.tr_in.is_empty() {
-                self.txt("Paste or type text to translate…", x + pad + 14.0 + slide,
-                         64.0, bw - 28.0, 13.0, false, GREY, a);
+            if script {
+                (pad, 48.0, 34.0, 195.0, 44.0, 88.0, 46.0,
+                 138.0, 170.0, 30.0, 204.0, 54.0)
             } else {
-                let t = self.full.tr_in.clone();
-                self.text_wrap(&t, x + pad + 14.0 + slide, 64.0, bw - 28.0,
-                               14.0, false, color(1.0, 1.0, 1.0, a));
+                (pad, 48.0, 34.0, 195.0, 44.0, 90.0, 56.0,
+                 150.0, 152.0, 32.0, 190.0, 68.0)
             }
-            let mut bx = x + pad + slide;
-            for (label, btn_w) in [(LANGS[self.full.tr_to].1, 84.0),
-                                   ("Translate", 88.0), ("Paste clipboard", 104.0),
-                                   ("Copy result", 92.0), ("Clear", 60.0)] {
-                self.btn(label, bx, 122.0, btn_w, 34.0, (0.17, 0.17, 0.18),
-                         (1.0, 1.0, 1.0), a);
-                bx += btn_w + 6.0;
+        }
+    }
+    fn tr_display_out(&self) -> String {
+        if self.full.tr_to == "ja" {
+            match self.full.value("trJapaneseScript").as_str() {
+                "kana" if !self.full.tr_kana.is_empty() =>
+                    return self.full.tr_kana.clone(),
+                "romaji" if !self.full.tr_out_reading.is_empty() =>
+                    return self.full.tr_out_reading.clone(),
+                _ => {}
             }
-            let out_y = 164.0;
-            let out_h = (self.content_bottom() - out_y).max(40.0);
-            self.rrect(x + pad + slide, out_y, bw, out_h, 12.0, color(0.11, 0.11, 0.12, a));
-            let out = if self.full.tr_busy {
-                "Translating…".to_string()
-            } else if self.full.tr_out.is_empty() {
-                "Translation… you can edit it before copying".to_string()
-            } else {
-                self.full.tr_out.clone()
-            };
-            self.text_wrap(&out, x + pad + 14.0 + slide, out_y + 12.0, bw - 28.0,
-                           14.0, false, color(1.0, 1.0, 1.0, a));
+        }
+        if self.full.tr_to == "zh-CN" && !self.full.tr_simplified.is_empty() {
+            return self.full.tr_simplified.clone();
+        }
+        if self.full.tr_to == "zh-TW" && !self.full.tr_traditional.is_empty() {
+            return self.full.tr_traditional.clone();
+        }
+        self.full.tr_out.clone()
+    }
+    fn tr_reading_visible(&self) -> bool {
+        self.full.on("trReading")
+            && self.tr_lang(&self.full.tr_to).non_latin
+            && !(self.full.tr_to == "ja"
+                && self.full.value("trJapaneseScript") == "romaji")
+            && (!self.full.tr_out_reading.is_empty()
+                || !self.full.tr_status.is_empty())
+    }
+    fn tr_copy(&mut self, mode: u8) {
+        let shown = self.tr_display_out();
+        let reading = if self.full.tr_out_reading.is_empty() {
+            None
+        } else {
+            Some(self.full.tr_out_reading.as_str())
+        };
+        match crate::translate::copy_text(mode, &shown, reading) {
+            Some(t) => {
+                clip_set(&t);
+                self.toast("Copied", match mode {
+                    1 => "Reading copied.",
+                    2 => "Translation and reading copied.",
+                    _ => "Translation copied.",
+                });
+            }
+            None => self.toast("Nothing to copy",
+                if mode == 0 { "Translate something first." }
+                else { "No reading available for this result." }),
+        }
+    }
+    fn tr_clear(&mut self) {
+        self.full.tr_in.clear();
+        self.full.tr_out.clear();
+        self.full.tr_in_reading.clear();
+        self.full.tr_out_reading.clear();
+        self.full.tr_kana.clear();
+        self.full.tr_simplified.clear();
+        self.full.tr_traditional.clear();
+        self.full.tr_detected.clear();
+        self.full.tr_status.clear();
+        self.full.tr_reading_stale = false;
+        self.full.tr_in_scroll = 0.0;
+        self.full.tr_out_scroll = 0.0;
+        self.focus_field("tr_in");
+    }
+    fn tr_swap(&mut self) {
+        let detected = if self.full.tr_detected.is_empty() {
+            None
+        } else {
+            Some(self.full.tr_detected.as_str())
+        };
+        match crate::translate::swap_codes(
+            &self.full.tr_from, &self.full.tr_to, detected) {
+            Some((from, to)) => {
+                self.full.tr_from = from;
+                self.full.tr_to = to;
+                std::mem::swap(&mut self.full.tr_in, &mut self.full.tr_out);
+                std::mem::swap(&mut self.full.tr_in_reading,
+                               &mut self.full.tr_out_reading);
+                self.full.tr_kana.clear();
+                self.full.tr_simplified.clear();
+                self.full.tr_traditional.clear();
+                self.full.tr_detected.clear();
+                self.full.tr_status.clear();
+                self.full.tr_reading_stale = false;
+                self.full.tr_in_scroll = 0.0;
+                self.full.tr_out_scroll = 0.0;
+                crate::translate::push_recent(
+                    &mut self.full.tr_recent, &self.full.tr_from.clone());
+                crate::translate::push_recent(
+                    &mut self.full.tr_recent, &self.full.tr_to.clone());
+                self.full.save();
+            }
+            None => self.toast("Auto detect",
+                "Translate once first, or choose a source language to swap."),
+        }
+        self.full.needs_draw = true;
+    }
+    fn tr_open_picker(&mut self, side: u8) {
+        self.full.tr_picker = side;
+        self.full.tr_search.clear();
+        self.full.tr_search_caret = 0;
+        self.full.tr_search_anchor = 0;
+        self.full.tr_picker_scroll = 0.0;
+        self.full.tr_picker_pending.clear();
+        let cur = if side == 1 { &self.full.tr_from } else { &self.full.tr_to };
+        let list = crate::translate::filter_languages("", side == 1);
+        self.full.tr_picker_highlight = list.iter()
+            .position(|l| l.code == cur).unwrap_or(0);
+        // Scroll awal ke bahasa terpilih supaya kelihatan.
+        let row = self.full.tr_picker_highlight / 2;
+        self.full.tr_picker_scroll = (row as f32 * 32.0 - 32.0).max(0.0);
+        self.focus_field("tr_search");
+    }
+    pub fn tr_close_picker(&mut self) {
+        self.full.tr_picker = 0;
+        self.full.tr_picker_pending.clear();
+        self.full.focus = "";
+        self.full.needs_draw = true;
+    }
+    fn tr_select_language(&mut self, code: &str) {
+        let Some(lang) = crate::translate::language(code) else { return };
+        if self.full.tr_picker == 1 {
+            self.full.tr_from = lang.code.into();
+            if lang.code != "auto" {
+                self.full.tr_detected.clear();
+            }
+        } else if self.full.tr_picker == 2 {
+            if lang.code == "auto" { return; }
+            self.full.tr_to = lang.code.into();
+        } else {
             return;
         }
-        let pad = 26.0;
-        let half = (w - pad * 2.0 - 52.0) / 2.0;
-        self.btn(LANGS[self.full.tr_from].1, x + pad + slide, 52.0, half, 36.0,
-                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.txt_c("⇄", x + pad + half + slide, 58.0, 52.0, 18.0, true,
-                   PAGE_COLORS[13], a);
-        self.btn(LANGS[self.full.tr_to].1, x + pad + half + 52.0 + slide, 52.0,
-                 half, 36.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        let box_y = 100.0;
-        let box_h = (self.content_bottom() - box_y - 52.0).max(60.0);
-        self.rrect(x + pad + slide, box_y, half, box_h, 14.0, color(0.11, 0.11, 0.12, a));
-        if self.full.tr_in.is_empty() {
-            self.txt("Paste or type text to translate…", x + pad + 14.0 + slide,
-                     box_y + 12.0, half - 28.0, 14.0, false, GREY, a);
-        } else {
-            let t = self.full.tr_in.clone();
-            self.text_wrap(&t, x + pad + 14.0 + slide, box_y + 12.0, half - 28.0,
-                           14.5, false, color(1.0, 1.0, 1.0, a));
+        crate::translate::push_recent(&mut self.full.tr_recent, lang.code);
+        self.full.tr_status.clear();
+        self.full.save();
+        self.tr_close_picker();
+    }
+    /* Rect picker + baris daftar; satu sumber draw+klik+wheel. */
+    fn tr_picker_geom(&self, x: f32, w: f32)
+        -> (f32, f32, f32, f32, f32, f32) {
+        // (px, py, pw, ph, list_y, list_h)
+        let px = x + 14.0;
+        let py = 46.0;
+        let pw = w - 28.0;
+        let ph = (self.content_bottom() - py).max(120.0);
+        (px, py, pw, ph, py + 86.0, (ph - 98.0).max(32.0))
+    }
+    fn tr_picker_list(&self) -> Vec<&'static crate::translate::Language> {
+        crate::translate::filter_languages(
+            &self.full.tr_search, self.full.tr_picker == 1)
+    }
+    fn tr_picker_max_scroll(&self, w: f32) -> f32 {
+        let (_, _, _, _, _, list_h) = self.tr_picker_geom(0.0, w);
+        let rows = (self.tr_picker_list().len() + 1) / 2;
+        (rows as f32 * 32.0 - list_h).max(0.0)
+    }
+    fn draw_tr_text_box(&mut self, text: &str, placeholder: &str,
+                        reading: &str, reading_label: &str,
+                        bx: f32, by: f32, bw: f32, bh: f32,
+                        scroll: &mut f32, a: f32, focused: bool) {
+        self.rrect(bx, by, bw, bh, 14.0, color(0.11, 0.11, 0.12, a));
+        if focused {
+            self.rrect(bx, by, bw, bh, 14.0,
+                       color(1.0, 1.0, 1.0, a * 0.05));
         }
-        let ox = x + pad + half + 52.0 + slide;
-        self.rrect(ox, box_y, half, box_h, 14.0, color(0.11, 0.11, 0.12, a));
-        let out = if self.full.tr_busy {
-            "Translating…".to_string()
-        } else if self.full.tr_out.is_empty() {
-            "Translation… you can edit it before copying".to_string()
+        let show_reading = self.full.on("trReading") && !reading.is_empty();
+        let text_h = if show_reading { (bh - 30.0).max(24.0) } else { bh };
+        if text.is_empty() {
+            self.txt(placeholder, bx + 14.0, by + 11.0, bw - 28.0,
+                     13.5, false, GREY, a);
         } else {
-            self.full.tr_out.clone()
+            let content_h = self.wrap_height(text, bw - 28.0, 14.0, false);
+            let max_scroll = (content_h - (text_h - 18.0)).max(0.0);
+            *scroll = scroll.clamp(0.0, max_scroll);
+            unsafe {
+                self.rt.PushAxisAlignedClip(
+                    &rect(bx + 6.0, by + 4.0, bw - 12.0, text_h - 8.0),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            self.text_wrap(text, bx + 14.0, by + 10.0 - *scroll,
+                           bw - 28.0, 14.0, false,
+                           color(1.0, 1.0, 1.0, a));
+            unsafe { self.rt.PopAxisAlignedClip(); }
+            if max_scroll > 0.0 {
+                let track_h = text_h - 16.0;
+                let thumb_h = (track_h * (text_h - 18.0) / content_h)
+                    .clamp(18.0, track_h);
+                let frac = *scroll / max_scroll;
+                self.rrect(bx + bw - 7.0, by + 8.0, 3.0, track_h, 1.5,
+                           color(1.0, 1.0, 1.0, a * 0.10));
+                self.rrect(bx + bw - 7.0,
+                           by + 8.0 + (track_h - thumb_h) * frac,
+                           3.0, thumb_h, 1.5,
+                           color(0.30, 0.85, 0.45, a * 0.8));
+            }
+        }
+        if show_reading {
+            let ry = by + bh - 27.0;
+            self.rrect(bx + 14.0, ry - 5.0, bw - 28.0, 1.0, 0.5,
+                       color(1.0, 1.0, 1.0, a * 0.10));
+            let label = format!("{reading_label}: ");
+            let lw = self.measure_text(&label, 11.0, true);
+            self.txt(&label, bx + 14.0, ry, lw + 2.0, 11.0, true,
+                     (0.45, 0.85, 0.55), a);
+            self.txt(&self.ellipsize(reading, 12.5, false,
+                                     (bw - 28.0 - lw).max(30.0)),
+                     bx + 14.0 + lw, ry - 1.0,
+                     (bw - 28.0 - lw).max(30.0), 12.5, false,
+                     (0.62, 0.92, 0.70), a);
+        }
+    }
+    fn draw_tr_picker(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let (px, py, pw, ph, list_y, list_h) =
+            self.tr_picker_geom(x + slide, w);
+        self.rrect(px, py, pw, ph, 20.0, color(0.055, 0.055, 0.06, a));
+        self.rrect_stroke(px, py, pw, ph, 20.0,
+                          color(1.0, 1.0, 1.0, a * 0.12), 1.0);
+        // Search + close
+        let search_w = pw - 24.0 - 42.0;
+        self.rrect(px + 12.0, py + 12.0, search_w, 34.0, 17.0,
+                   color(0.11, 0.11, 0.12, a));
+        if self.full.focus == "tr_search" {
+            self.rrect_stroke(px + 12.0, py + 12.0, search_w, 34.0, 17.0,
+                              color(0.30, 0.85, 0.45, a * 0.8), 1.4);
+        }
+        let side_name = if self.full.tr_picker == 1 { "source" } else { "target" };
+        if self.full.tr_search.is_empty() {
+            self.txt(&format!("Search {side_name} language…"),
+                     px + 26.0, py + 21.0, search_w - 28.0,
+                     13.5, false, GREY, a);
+        } else {
+            // Ekor teks + seleksi + caret (edit penuh di full_key).
+            let text = self.full.tr_search.clone();
+            let caret = self.full.tr_search_caret.min(text.len());
+            let anchor = self.full.tr_search_anchor.min(text.len());
+            let mut start = 0usize;
+            while start < caret
+                && self.measure_text(&text[start..caret], 13.5, false)
+                    > search_w - 34.0 {
+                start += text[start..].chars().next()
+                    .map(|c| c.len_utf8()).unwrap_or(1);
+            }
+            let shown = &text[start..];
+            let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+            if hi > lo && hi > start {
+                let sel_lo = lo.max(start);
+                let sx = px + 26.0
+                    + self.measure_text(&text[start..sel_lo], 13.5, false);
+                let sw = self.measure_text(&text[sel_lo..hi], 13.5, false);
+                self.rrect(sx, py + 18.0, sw.max(2.0), 22.0, 4.0,
+                           color(0.16, 0.45, 0.85, a * 0.75));
+            }
+            self.txt(shown, px + 26.0, py + 21.0, search_w - 28.0,
+                     13.5, false, (1.0, 1.0, 1.0), a);
+            if self.full.focus == "tr_search"
+                && (now_tick() / 530) % 2 == 0 {
+                let cx = px + 26.0
+                    + self.measure_text(&text[start..caret], 13.5, false);
+                self.line(cx + 1.0, py + 19.0, cx + 1.0, py + 39.0, 1.6,
+                          color(1.0, 1.0, 1.0, a));
+            }
+        }
+        self.pressable(px + pw - 46.0, py + 12.0, 34.0, 34.0, 17.0,
+                       (1.0, 0.27, 0.23));
+        self.circle(px + pw - 29.0, py + 29.0, 15.0,
+                    color(1.0, 1.0, 1.0, a * 0.10), true);
+        self.txt_c("×", px + pw - 43.0, py + 20.0, 28.0, 16.0, false,
+                   (0.85, 0.85, 0.88), a);
+        // Recent chips
+        let mut rx = px + 12.0;
+        self.txt("Recent", rx, py + 58.0, 52.0, 11.0, true, GREY, a);
+        rx += 54.0;
+        for code in self.full.tr_recent.clone().iter().take(4) {
+            let Some(lang) = crate::translate::language(code) else { continue };
+            if self.full.tr_picker == 2 && lang.code == "auto" { continue; }
+            let cw = (self.measure_text(lang.name, 11.5, true) + 22.0)
+                .min(px + pw - 12.0 - rx);
+            if cw < 44.0 { break; }
+            self.btn(&self.ellipsize(lang.name, 11.5, true, cw - 16.0),
+                     rx, py + 52.0, cw, 26.0,
+                     (0.05, 0.20, 0.10), (0.55, 0.95, 0.65), a);
+            rx += cw + 7.0;
+        }
+        // Daftar alfabetis 2 kolom, scroll.
+        let list = self.tr_picker_list();
+        let cur = if self.full.tr_picker == 1 {
+            self.full.tr_from.clone()
+        } else {
+            self.full.tr_to.clone()
         };
-        self.text_wrap(&out, ox + 14.0, box_y + 12.0, half - 28.0, 14.5, false,
-                       color(1.0, 1.0, 1.0, a));
-        let by = self.content_bottom() - 42.0;
-        self.btn("Translate", x + pad + slide, by, 120.0, 36.0,
+        let col_w = (pw - 24.0 - 8.0) / 2.0;
+        let max_scroll = self.tr_picker_max_scroll(self.w);
+        self.full.tr_picker_scroll =
+            self.full.tr_picker_scroll.clamp(0.0, max_scroll);
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &rect(px + 8.0, list_y, pw - 16.0, list_h),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        if list.is_empty() {
+            self.txt_c("No language matches your search.",
+                       px + 12.0, list_y + 12.0, pw - 24.0,
+                       13.0, false, GREY, a);
+        }
+        for (i, lang) in list.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let bx = px + 12.0 + col as f32 * (col_w + 8.0);
+            let by = list_y + row as f32 * 32.0
+                - self.full.tr_picker_scroll;
+            if by + 30.0 < list_y || by > list_y + list_h { continue; }
+            let sel = lang.code == cur;
+            let hl = i == self.full.tr_picker_highlight;
+            self.pressable(bx, by, col_w, 30.0, 12.0,
+                           (0.30, 0.85, 0.45));
+            self.rrect(bx, by, col_w, 30.0, 12.0,
+                       color(if sel { 0.08 } else if hl { 0.16 } else { 0.11 },
+                             if sel { 0.30 } else if hl { 0.17 } else { 0.11 },
+                             if sel { 0.16 } else if hl { 0.18 } else { 0.12 },
+                             a));
+            if sel || hl {
+                self.rrect_stroke(bx, by, col_w, 30.0, 12.0,
+                    color(0.30, 0.85, 0.45, a * if sel { 0.95 } else { 0.45 }),
+                    1.3);
+            }
+            self.txt(&self.ellipsize(lang.name, 13.0, sel, col_w - 42.0),
+                     bx + 12.0, by + 8.0, col_w - 42.0, 13.0, sel,
+                     (1.0, 1.0, 1.0), a);
+            if sel {
+                self.txt_c("✓", bx + col_w - 30.0, by + 7.0, 22.0,
+                           14.0, true, (0.45, 0.95, 0.60), a);
+            }
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+        if max_scroll > 0.0 {
+            let track_h = list_h - 6.0;
+            let content_h = ((list.len() + 1) / 2) as f32 * 32.0;
+            let thumb_h = (track_h * list_h / content_h).clamp(24.0, track_h);
+            let frac = self.full.tr_picker_scroll / max_scroll;
+            self.rrect(px + pw - 8.0, list_y + 3.0, 3.0, track_h, 1.5,
+                       color(1.0, 1.0, 1.0, a * 0.10));
+            self.rrect(px + pw - 8.0,
+                       list_y + 3.0 + (track_h - thumb_h) * frac,
+                       3.0, thumb_h, 1.5,
+                       color(0.30, 0.85, 0.45, a * 0.85));
+        }
+    }
+    fn draw_translate(&mut self, x: f32, w: f32, a: f32, slide: f32) {
+        let (pad, lang_y, lang_h, src_w, swap_w, box_y, box_h,
+             script_y, actions_y, actions_h, out_y, out_h) =
+            self.tr_geom(self.w);
+        let cx0 = x + pad + slide;
+        let content_w = self.w - pad * 2.0;
+        let from = self.tr_lang(&self.full.tr_from);
+        let to = self.tr_lang(&self.full.tr_to);
+        // Source / swap / target di kedua mode.
+        let from_label = if from.code == "auto"
+            && !self.full.tr_detected.is_empty() {
+            format!("Auto · {}",
+                    self.tr_lang(&self.full.tr_detected).name)
+        } else {
+            from.name.to_string()
+        };
+        self.btn(&format!("{} ⌄",
+                    self.ellipsize(&from_label, 13.0, true, src_w - 34.0)),
+                 cx0, lang_y, src_w, lang_h,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Paste clipboard", x + pad + 128.0 + slide, by, 120.0, 36.0,
+        let swap_x = cx0 + src_w + (content_w - src_w * 2.0 - swap_w) / 2.0;
+        self.pressable(swap_x, lang_y, swap_w, lang_h, lang_h / 2.0,
+                       PAGE_COLORS[13]);
+        self.circle(swap_x + swap_w / 2.0, lang_y + lang_h / 2.0,
+                    lang_h / 2.0 - 1.0,
+                    color(0.05, 0.20, 0.10, a), true);
+        self.txt_c("⇄", swap_x, lang_y + lang_h / 2.0 - 11.0, swap_w,
+                   17.0, true, (0.45, 0.95, 0.60), a);
+        self.btn(&format!("{} ⌄",
+                    self.ellipsize(to.name, 13.0, true, src_w - 34.0)),
+                 cx0 + content_w - src_w, lang_y, src_w, lang_h,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Copy result", ox, by, 110.0, 36.0, (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        self.btn("Clear", ox + 118.0, by, 84.0, 36.0,
-                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        // Kotak input/output.
+        let (in_x, in_w, out_x, out_w) = if self.page_full {
+            (cx0, src_w, cx0 + content_w - src_w, src_w)
+        } else {
+            (cx0, content_w, cx0, content_w)
+        };
+        let src_reading = if from.non_latin {
+            self.full.tr_in_reading.clone()
+        } else { String::new() };
+        let src_label = from.reading.unwrap_or("Reading");
+        let mut in_scroll = self.full.tr_in_scroll;
+        let in_text = self.full.tr_in.clone();
+        self.draw_tr_text_box(&in_text, "Paste or type text to translate…",
+            &src_reading, src_label, in_x, box_y, in_w, box_h,
+            &mut in_scroll, a, self.full.focus == "tr_in");
+        self.full.tr_in_scroll = in_scroll;
+        let out_text = if self.full.tr_busy || self.full.tr_out.is_empty() {
+            String::new()
+        } else {
+            self.tr_display_out()
+        };
+        let out_placeholder = if self.full.tr_busy {
+            "Translating…"
+        } else {
+            "Translation… you can edit it before copying"
+        };
+        let out_reading = if self.tr_reading_visible() {
+            if !self.full.tr_out_reading.is_empty() {
+                let stale = if self.full.tr_reading_stale {
+                    " (generated)"
+                } else { "" };
+                format!("{}{stale}", self.full.tr_out_reading)
+            } else {
+                self.full.tr_status.clone()
+            }
+        } else { String::new() };
+        let out_label = to.reading.unwrap_or("Reading");
+        let mut out_scroll = self.full.tr_out_scroll;
+        self.draw_tr_text_box(&out_text, out_placeholder, &out_reading, out_label,
+            out_x, out_y, out_w, out_h, &mut out_scroll, a,
+            self.full.focus == "tr_out");
+        self.full.tr_out_scroll = out_scroll;
+        // Baris script (Japanese/Chinese) + reading toggle/status.
+        if self.tr_has_script_row() || self.page_full {
+            let seg_w = if self.page_full { 340.0 } else { 300.0 };
+            if self.full.tr_to == "ja" {
+                let cur = self.full.value("trJapaneseScript");
+                let opts = [("mixed", "Kanji + Kana"),
+                            ("kana", "Kana only"), ("romaji", "Romaji")];
+                let ow = seg_w / 3.0;
+                self.rrect(cx0, script_y, seg_w, 28.0, 14.0,
+                           color(0.11, 0.11, 0.12, a));
+                for (i, (val, label)) in opts.iter().enumerate() {
+                    let bx = cx0 + i as f32 * ow;
+                    if cur == *val {
+                        self.rrect(bx + 2.0, script_y + 2.0, ow - 4.0,
+                                   24.0, 12.0, color(0.08, 0.45, 0.20, a));
+                    }
+                    self.pressable(bx, script_y, ow, 28.0, 14.0,
+                                   (0.30, 0.85, 0.45));
+                    self.txt_c(label, bx, script_y + 7.0, ow, 11.5,
+                               cur == *val, (1.0, 1.0, 1.0), a);
+                }
+            } else if self.full.tr_to == "zh-CN"
+                || self.full.tr_to == "zh-TW" {
+                let opts = [("zh-CN", "Simplified"),
+                            ("zh-TW", "Traditional")];
+                let ow = seg_w / 2.0;
+                self.rrect(cx0, script_y, seg_w, 28.0, 14.0,
+                           color(0.11, 0.11, 0.12, a));
+                for (i, (val, label)) in opts.iter().enumerate() {
+                    let bx = cx0 + i as f32 * ow;
+                    if self.full.tr_to == *val {
+                        self.rrect(bx + 2.0, script_y + 2.0, ow - 4.0,
+                                   24.0, 12.0, color(0.08, 0.45, 0.20, a));
+                    }
+                    self.pressable(bx, script_y, ow, 28.0, 14.0,
+                                   (0.30, 0.85, 0.45));
+                    self.txt_c(label, bx, script_y + 7.0, ow, 11.5,
+                               self.full.tr_to == *val,
+                               (1.0, 1.0, 1.0), a);
+                }
+            }
+            // Status detected / reading unavailable di tengah.
+            let status = if !self.full.tr_detected.is_empty()
+                && self.full.tr_from == "auto" {
+                format!("Detected: {}",
+                    self.tr_lang(&self.full.tr_detected).name)
+            } else if self.full.tr_from == self.full.tr_to
+                && self.full.tr_from != "auto" {
+                "Same language".to_string()
+            } else { String::new() };
+            if !status.is_empty() && self.page_full {
+                self.txt_c(&status, cx0 + seg_w + 8.0, script_y + 7.0,
+                           content_w - seg_w - 158.0, 11.5, false,
+                           GREY, a);
+            }
+            if self.page_full {
+                let on = self.full.on("trReading");
+                self.btn(if on { "Reading: On" } else { "Reading: Off" },
+                         cx0 + content_w - 142.0, script_y, 142.0, 28.0,
+                         if on { (0.05, 0.20, 0.10) }
+                         else { (0.17, 0.17, 0.18) },
+                         if on { (0.55, 0.95, 0.65) }
+                         else { (1.0, 1.0, 1.0) }, a);
+            }
+        }
+        // Baris aksi.
+        if self.page_full {
+            let labels: [(&str, f32); 6] = [
+                ("Translate", 112.0), ("Paste clipboard", 112.0),
+                ("Copy result", 92.0), ("Copy reading", 104.0),
+                ("Copy both", 92.0), ("Clear", 71.0)];
+            let mut bx = cx0;
+            for (label, bw) in labels {
+                let bg = if label == "Translate" {
+                    (0.08, 0.45, 0.20)
+                } else { (0.17, 0.17, 0.18) };
+                self.btn(label, bx, actions_y, bw, actions_h,
+                         bg, (1.0, 1.0, 1.0), a);
+                bx += bw + 9.0;
+            }
+        } else {
+            let on = self.full.on("trReading");
+            let labels: [(&str, f32); 7] = [
+                ("Translate", 78.0), ("Paste", 58.0), ("Copy", 52.0),
+                ("Copy reading", 88.0), ("Both", 50.0),
+                ("Clear", 52.0), (if on { "Aa ✓" } else { "Aa" }, 40.0)];
+            let mut bx = cx0;
+            for (label, bw) in labels {
+                let bg = if label == "Translate" {
+                    (0.08, 0.45, 0.20)
+                } else if label.starts_with("Aa") && on {
+                    (0.05, 0.20, 0.10)
+                } else { (0.17, 0.17, 0.18) };
+                self.btn(label, bx, actions_y, bw, actions_h,
+                         bg, (1.0, 1.0, 1.0), a);
+                bx += bw + 6.0;
+            }
+        }
+        if self.full.tr_picker != 0 {
+            self.draw_tr_picker(x, w, a, slide);
+        }
     }
 }
 
@@ -4376,6 +4922,39 @@ impl State {
         let x = (WIN_W as f32 - self.w) / 2.0;
         let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
         let (mx, my) = self.full.mouse;
+        // Picker bahasa Translate: wheel scroll daftar, bukan dock/page.
+        if self.page == 13 && self.full.tr_picker != 0 {
+            let max = self.tr_picker_max_scroll(self.w);
+            self.full.tr_picker_scroll =
+                (self.full.tr_picker_scroll - delta / 120.0 * 56.0)
+                    .clamp(0.0, max);
+            self.full.needs_draw = true;
+            return;
+        }
+        // Wheel di kotak input/output Translate: scroll teks panjang.
+        if self.page == 13 {
+            let (pad, _, _, src_w, _, box_y, box_h, _, _, _, out_y, out_h) =
+                self.tr_geom(self.w);
+            let cx0 = x + pad;
+            let content_w = self.w - pad * 2.0;
+            let (in_x, in_w, out_x, out_w) = if self.page_full {
+                (cx0, src_w, cx0 + content_w - src_w, src_w)
+            } else {
+                (cx0, content_w, cx0, content_w)
+            };
+            if hit(mx, my, in_x, box_y, in_w, box_h) {
+                self.full.tr_in_scroll =
+                    (self.full.tr_in_scroll - delta / 120.0 * 42.0).max(0.0);
+                self.full.needs_draw = true;
+                return;
+            }
+            if hit(mx, my, out_x, out_y, out_w, out_h) {
+                self.full.tr_out_scroll =
+                    (self.full.tr_out_scroll - delta / 120.0 * 42.0).max(0.0);
+                self.full.needs_draw = true;
+                return;
+            }
+        }
         // Wheel di atas tray lampiran = scroll tray horizontal.
         if self.page == 5 && self.full.ai_chat
             && !self.full.ai_attach.is_empty()
@@ -4411,7 +4990,8 @@ impl State {
        (akumulasi + cooldown, sama WebView). Delta positif =
        swipe kiri = halaman berikutnya. */
     pub fn full_hwheel(&mut self, delta: f32) {
-        if !self.expanded || self.full.all_open {
+        if !self.expanded || self.full.all_open
+            || (self.page == 13 && self.full.tr_picker != 0) {
             return;
         }
         let x = (WIN_W as f32 - self.w) / 2.0;
@@ -4479,6 +5059,11 @@ impl State {
             Drag::DockScroll => {
                 self.full.dock_scroll = (start + (sx - cx)).max(0.0);
             }
+            Drag::TranslatePicker => {
+                let max = self.tr_picker_max_scroll(self.w);
+                self.full.tr_picker_scroll =
+                    (start + (sy - cy)).clamp(0.0, max);
+            }
             Drag::ListScroll => {
                 if self.page == 3 {
                     self.full.shelf_scroll = (start + (sy - cy)).max(0.0);
@@ -4491,6 +5076,16 @@ impl State {
         self.full.needs_draw = true;
     }
     pub fn full_drag_end(&mut self) {
+        if self.drag == Drag::TranslatePicker {
+            if !self.full.drag_start.3
+                && !self.full.tr_picker_pending.is_empty() {
+                let code = self.full.tr_picker_pending.clone();
+                self.tr_select_language(&code);
+            } else {
+                self.full.tr_picker_pending.clear();
+            }
+            return;
+        }
         // Dipanggil dari drag_end utama lewat full_click ulang bila
         // dock tidak digeser (klik halaman).
         if self.drag == Drag::DockScroll && !self.full.drag_start.3 {
@@ -5170,80 +5765,196 @@ impl State {
                 false
             }
             13 => {
-                if !self.page_full {
-                    let pad = 20.0;
-                    if hit(cx, cy, x + pad, 52.0, w - pad * 2.0, 62.0) {
-                        self.focus_field("tr_in");
+                let (pad, lang_y, lang_h, src_w, swap_w, box_y, box_h,
+                     script_y, actions_y, actions_h, out_y, out_h) =
+                    self.tr_geom(self.w);
+                let cx0 = x + pad;
+                let content_w = self.w - pad * 2.0;
+                // Picker modal di atas semua kontrol Translate.
+                if self.full.tr_picker != 0 {
+                    let (px, py, pw, ph, list_y, list_h) =
+                        self.tr_picker_geom(x, w);
+                    if hit(cx, cy, px + pw - 46.0, py + 12.0, 34.0, 34.0) {
+                        self.tr_close_picker();
                         return true;
                     }
-                    let mut bx = x + pad;
-                    for (i, btn_w) in [84.0, 88.0, 104.0, 92.0, 60.0].iter().enumerate() {
-                        if hit(cx, cy, bx, 122.0, *btn_w, 34.0) {
-                            match i {
-                                0 => { self.full.tr_to =
-                                           (self.full.tr_to + 1) % LANGS.len();
-                                       self.full.save(); }
-                                1 => self.do_translate(),
-                                2 => { if let Some(t) = clip_get() {
-                                           self.full.tr_in = t; } }
-                                3 => { if !self.full.tr_out.is_empty() {
-                                           clip_set(&self.full.tr_out.clone());
-                                           self.toast("Copied", "Translation copied."); } }
-                                _ => { self.full.tr_in.clear();
-                                       self.full.tr_out.clear(); }
-                            }
+                    if hit(cx, cy, px + 12.0, py + 12.0, pw - 66.0, 34.0) {
+                        self.focus_field("tr_search");
+                        return true;
+                    }
+                    // Recent chips
+                    let mut rx = px + 12.0 + 54.0;
+                    for code in self.full.tr_recent.clone().iter().take(4) {
+                        let Some(lang) = crate::translate::language(code)
+                            else { continue };
+                        if self.full.tr_picker == 2 && lang.code == "auto" {
+                            continue;
+                        }
+                        let cw = (self.measure_text(lang.name, 11.5, true)
+                            + 22.0).min(px + pw - 12.0 - rx);
+                        if cw < 44.0 { break; }
+                        if hit(cx, cy, rx, py + 52.0, cw, 26.0) {
+                            self.tr_select_language(lang.code);
                             return true;
                         }
-                        bx += btn_w + 6.0;
+                        rx += cw + 7.0;
                     }
-                    return false;
-                }
-                let pad = 26.0;
-                let half = (w - pad * 2.0 - 52.0) / 2.0;
-                if hit(cx, cy, x + pad, 52.0, half, 36.0) {
-                    self.full.tr_from = (self.full.tr_from + 1) % LANGS.len();
-                    self.full.save();
+                    if cy >= list_y && cy <= list_y + list_h
+                        && cx >= px + 12.0 && cx <= px + pw - 12.0 {
+                        let list = self.tr_picker_list();
+                        let col_w = (pw - 24.0 - 8.0) / 2.0;
+                        let col = if cx >= px + 12.0 + col_w + 8.0 {
+                            1usize
+                        } else { 0usize };
+                        let row = ((cy - list_y
+                            + self.full.tr_picker_scroll) / 32.0) as usize;
+                        let idx = row * 2 + col;
+                        self.full.tr_picker_pending = list.get(idx)
+                            .map(|l| l.code.to_string())
+                            .unwrap_or_default();
+                        if idx < list.len() {
+                            self.full.tr_picker_highlight = idx;
+                        }
+                        self.drag = Drag::TranslatePicker;
+                        self.full.drag_start =
+                            (cx, cy, self.full.tr_picker_scroll, false);
+                        return true;
+                    }
+                    if hit(cx, cy, px, py, pw, ph) {
+                        return true; // modal: klik lain ditelan
+                    }
+                    self.tr_close_picker();
                     return true;
                 }
-                if hit(cx, cy, x + pad + half, 52.0, 52.0, 36.0) {
-                    std::mem::swap(&mut self.full.tr_from, &mut self.full.tr_to);
-                    std::mem::swap(&mut self.full.tr_in, &mut self.full.tr_out);
-                    self.full.save();
+                // Source / swap / target
+                if hit(cx, cy, cx0, lang_y, src_w, lang_h) {
+                    self.tr_open_picker(1);
                     return true;
                 }
-                if hit(cx, cy, x + pad + half + 52.0, 52.0, half, 36.0) {
-                    self.full.tr_to = (self.full.tr_to + 1) % LANGS.len();
-                    self.full.save();
+                let swap_x = cx0 + src_w
+                    + (content_w - src_w * 2.0 - swap_w) / 2.0;
+                if hit(cx, cy, swap_x, lang_y, swap_w, lang_h) {
+                    self.tr_swap();
                     return true;
                 }
-                let box_y = 100.0;
-                let by = self.content_bottom() - 42.0;
-                if hit(cx, cy, x + pad, box_y, half, by - box_y) {
+                if hit(cx, cy, cx0 + content_w - src_w, lang_y,
+                       src_w, lang_h) {
+                    self.tr_open_picker(2);
+                    return true;
+                }
+                let (in_x, in_w, out_x, out_w) = if self.page_full {
+                    (cx0, src_w, cx0 + content_w - src_w, src_w)
+                } else {
+                    (cx0, content_w, cx0, content_w)
+                };
+                if hit(cx, cy, in_x, box_y, in_w, box_h) {
                     self.focus_field("tr_in");
                     return true;
                 }
-                if hit(cx, cy, x + pad, by, 120.0, 36.0) {
-                    self.do_translate();
-                    return true;
-                }
-                if hit(cx, cy, x + pad + 128.0, by, 120.0, 36.0) {
-                    if let Some(t) = clip_get() {
-                        self.full.tr_in = t;
-                    }
-                    return true;
-                }
-                let ox = x + pad + half + 52.0;
-                if hit(cx, cy, ox, by, 110.0, 36.0) {
+                if hit(cx, cy, out_x, out_y, out_w, out_h) {
                     if !self.full.tr_out.is_empty() {
-                        clip_set(&self.full.tr_out.clone());
-                        self.toast("Copied", "Translation copied.");
+                        self.focus_field("tr_out");
                     }
                     return true;
                 }
-                if hit(cx, cy, ox + 118.0, by, 84.0, 36.0) {
-                    self.full.tr_in.clear();
-                    self.full.tr_out.clear();
-                    return true;
+                // Segmented script / reading toggle
+                if self.tr_has_script_row() || self.page_full {
+                    let seg_w = if self.page_full { 340.0 } else { 300.0 };
+                    if self.full.tr_to == "ja"
+                        && hit(cx, cy, cx0, script_y, seg_w, 28.0) {
+                        let idx = (((cx - cx0) / (seg_w / 3.0)) as usize)
+                            .min(2);
+                        let val = ["mixed", "kana", "romaji"][idx];
+                        self.full.val.insert(
+                            "trJapaneseScript".into(), val.into());
+                        self.full.save();
+                        self.full.needs_draw = true;
+                        return true;
+                    }
+                    if (self.full.tr_to == "zh-CN"
+                        || self.full.tr_to == "zh-TW")
+                        && hit(cx, cy, cx0, script_y, seg_w, 28.0) {
+                        let idx = (((cx - cx0) / (seg_w / 2.0)) as usize)
+                            .min(1);
+                        self.full.tr_to =
+                            ["zh-CN", "zh-TW"][idx].into();
+                        crate::translate::push_recent(
+                            &mut self.full.tr_recent,
+                            &self.full.tr_to.clone());
+                        self.full.save();
+                        self.full.needs_draw = true;
+                        return true;
+                    }
+                    if self.page_full
+                        && hit(cx, cy, cx0 + content_w - 142.0,
+                               script_y, 142.0, 28.0) {
+                        let on = self.full.on("trReading");
+                        self.full.set.insert("trReading".into(), !on);
+                        self.full.save();
+                        self.full.needs_draw = true;
+                        return true;
+                    }
+                }
+                // Baris aksi
+                if self.page_full {
+                    let widths = [112.0, 112.0, 92.0, 104.0, 92.0, 71.0];
+                    let mut bx = cx0;
+                    for (i, bw) in widths.iter().enumerate() {
+                        if hit(cx, cy, bx, actions_y, *bw, actions_h) {
+                            match i {
+                                0 => self.do_translate(),
+                                1 => {
+                                    if let Some(t) = clip_get() {
+                                        self.full.tr_in = t;
+                                        self.full.tr_in_reading.clear();
+                                        self.full.tr_detected.clear();
+                                        self.full.tr_in_scroll = 0.0;
+                                        self.focus_field("tr_in");
+                                    }
+                                }
+                                2 => self.tr_copy(0),
+                                3 => self.tr_copy(1),
+                                4 => self.tr_copy(2),
+                                _ => self.tr_clear(),
+                            }
+                            return true;
+                        }
+                        bx += bw + 9.0;
+                    }
+                } else {
+                    let widths = [78.0, 58.0, 52.0, 88.0, 50.0, 52.0, 40.0];
+                    let mut bx = cx0;
+                    for (i, bw) in widths.iter().enumerate() {
+                        if hit(cx, cy, bx, actions_y, *bw, actions_h) {
+                            match i {
+                                0 => self.do_translate(),
+                                1 => {
+                                    if let Some(t) = clip_get() {
+                                        self.full.tr_in = t;
+                                        self.full.tr_in_reading.clear();
+                                        self.full.tr_detected.clear();
+                                        self.full.tr_in_scroll = 0.0;
+                                        self.focus_field("tr_in");
+                                    }
+                                }
+                                2 => self.tr_copy(0),
+                                3 => self.tr_copy(1),
+                                4 => self.tr_copy(2),
+                                5 => self.tr_clear(),
+                                _ => {
+                                    let on = self.full.on("trReading");
+                                    self.full.set.insert(
+                                        "trReading".into(), !on);
+                                    self.full.save();
+                                    self.toast("Reading",
+                                        if on { "Reading line hidden." }
+                                        else { "Reading line shown for non-Latin scripts." });
+                                }
+                            }
+                            return true;
+                        }
+                        bx += bw + 6.0;
+                    }
                 }
                 false
             }
@@ -5769,6 +6480,56 @@ impl State {
         true
     }
 
+    fn tr_search_insert(&mut self, text: &str) {
+        let caret = self.full.tr_search_caret.min(self.full.tr_search.len());
+        let anchor = self.full.tr_search_anchor.min(self.full.tr_search.len());
+        let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+        self.full.tr_search.replace_range(lo..hi, text);
+        self.full.tr_search_caret = lo + text.len();
+        self.full.tr_search_anchor = self.full.tr_search_caret;
+        self.full.tr_picker_scroll = 0.0;
+        self.full.tr_picker_highlight = 0;
+    }
+    fn tr_search_delete(&mut self, forward: bool) {
+        let t = self.full.tr_search.clone();
+        let caret = self.full.tr_search_caret.min(t.len());
+        let anchor = self.full.tr_search_anchor.min(t.len());
+        let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+        let (a, b) = if hi > lo {
+            (lo, hi)
+        } else if forward {
+            (lo, t[lo..].chars().next()
+                .map(|c| lo + c.len_utf8()).unwrap_or(lo))
+        } else {
+            (t[..lo].chars().next_back()
+                .map(|c| lo - c.len_utf8()).unwrap_or(lo), lo)
+        };
+        if b > a {
+            self.full.tr_search.replace_range(a..b, "");
+            self.full.tr_search_caret = a;
+            self.full.tr_search_anchor = a;
+            self.full.tr_picker_scroll = 0.0;
+            self.full.tr_picker_highlight = 0;
+        }
+    }
+    fn tr_picker_move(&mut self, delta: i32) {
+        let list = self.tr_picker_list();
+        if list.is_empty() { return; }
+        let cur = self.full.tr_picker_highlight.min(list.len() - 1) as i32;
+        let next = (cur + delta).clamp(0, list.len() as i32 - 1) as usize;
+        self.full.tr_picker_highlight = next;
+        let row_y = (next / 2) as f32 * 32.0;
+        let (_, _, _, _, _, list_h) = self.tr_picker_geom(0.0, self.w);
+        if row_y < self.full.tr_picker_scroll {
+            self.full.tr_picker_scroll = row_y;
+        } else if row_y + 32.0 > self.full.tr_picker_scroll + list_h {
+            self.full.tr_picker_scroll = row_y + 32.0 - list_h;
+        }
+        let max = self.tr_picker_max_scroll(self.w);
+        self.full.tr_picker_scroll =
+            self.full.tr_picker_scroll.clamp(0.0, max);
+    }
+
     /* Keyboard: WM_CHAR + WM_KEYDOWN saat field fokus. */
     pub fn full_char(&mut self, code: u32) {
         if self.full.focus.is_empty() || code < 32 {
@@ -5791,7 +6552,18 @@ impl State {
                 let mut buf = [0u8; 4];
                 self.note_insert(ch.encode_utf8(&mut buf), true);
             }
-            "tr_in" => self.full.tr_in.push(ch),
+            "tr_in" => {
+                self.full.tr_in.push(ch);
+                self.full.tr_in_reading.clear();
+                self.full.tr_detected.clear();
+            }
+            "tr_out" => {
+                self.full.tr_out.push(ch);
+                if !self.full.tr_out_reading.is_empty() {
+                    self.full.tr_reading_stale = true;
+                }
+            }
+            "tr_search" => self.tr_search_insert(&ch.to_string()),
             "ocr" => self.full.ocr_text.push(ch),
             _ => {}
         }
@@ -5803,6 +6575,125 @@ impl State {
         // Quick Notes: shortcut edit notepad penuh.
         if self.full.focus == "note" && self.note_key(vk, ctrl, shift) {
             return;
+        }
+        // Picker bahasa: navigasi + edit search penuh.
+        if self.page == 13 && self.full.tr_picker != 0 {
+            let t = self.full.tr_search.clone();
+            let caret = self.full.tr_search_caret.min(t.len());
+            let anchor = self.full.tr_search_anchor.min(t.len());
+            let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+            let handled = if ctrl {
+                match vk {
+                    0x41 => { // Ctrl+A
+                        self.full.tr_search_anchor = 0;
+                        self.full.tr_search_caret = t.len();
+                        true
+                    }
+                    0x43 => { // Ctrl+C
+                        if hi > lo { clip_set(&t[lo..hi]); }
+                        true
+                    }
+                    0x58 => { // Ctrl+X
+                        if hi > lo {
+                            clip_set(&t[lo..hi]);
+                            self.tr_search_delete(false);
+                        }
+                        true
+                    }
+                    0x56 => { // Ctrl+V (satu baris)
+                        if let Some(txt) = clip_get() {
+                            let clean: String = txt.chars()
+                                .filter(|c| (*c as u32) >= 32)
+                                .take(80).collect();
+                            if !clean.is_empty() {
+                                self.tr_search_insert(&clean);
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                match vk {
+                    0x1B => { self.tr_close_picker(); true }
+                    0x08 => { self.tr_search_delete(false); true }
+                    0x2E => { self.tr_search_delete(true); true }
+                    0x25 => {
+                        let to = if !shift && hi > lo { lo }
+                            else { t[..caret].chars().next_back()
+                                .map(|c| caret - c.len_utf8())
+                                .unwrap_or(0) };
+                        self.full.tr_search_caret = to;
+                        if !shift { self.full.tr_search_anchor = to; }
+                        true
+                    }
+                    0x27 => {
+                        let to = if !shift && hi > lo { hi }
+                            else { t[caret..].chars().next()
+                                .map(|c| caret + c.len_utf8())
+                                .unwrap_or(t.len()) };
+                        self.full.tr_search_caret = to;
+                        if !shift { self.full.tr_search_anchor = to; }
+                        true
+                    }
+                    0x24 => {
+                        self.full.tr_search_caret = 0;
+                        if !shift { self.full.tr_search_anchor = 0; }
+                        true
+                    }
+                    0x23 => {
+                        self.full.tr_search_caret = t.len();
+                        if !shift { self.full.tr_search_anchor = t.len(); }
+                        true
+                    }
+                    0x26 => { self.tr_picker_move(-2); true }
+                    0x28 => { self.tr_picker_move(2); true }
+                    0x21 => { self.tr_picker_move(-8); true }
+                    0x22 => { self.tr_picker_move(8); true }
+                    0x0D => {
+                        let list = self.tr_picker_list();
+                        if let Some(lang) = list.get(
+                            self.full.tr_picker_highlight.min(
+                                list.len().saturating_sub(1))) {
+                            let code = lang.code.to_string();
+                            self.tr_select_language(&code);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if handled {
+                self.full.needs_draw = true;
+                return;
+            }
+        }
+        // Ctrl+A/C/X untuk kotak Translate (tanpa model seleksi
+        // per karakter: salin/potong seluruh isi kotak fokus).
+        if ctrl && matches!(self.full.focus, "tr_in" | "tr_out") {
+            match vk {
+                0x41 | 0x43 => {
+                    let text = if self.full.focus == "tr_in" {
+                        self.full.tr_in.clone()
+                    } else { self.tr_display_out() };
+                    if !text.is_empty() { clip_set(&text); }
+                    self.full.needs_draw = true;
+                    return;
+                }
+                0x58 => {
+                    let text = if self.full.focus == "tr_in" {
+                        std::mem::take(&mut self.full.tr_in)
+                    } else { std::mem::take(&mut self.full.tr_out) };
+                    if !text.is_empty() { clip_set(&text); }
+                    if self.full.focus == "tr_out"
+                        && !self.full.tr_out_reading.is_empty() {
+                        self.full.tr_reading_stale = true;
+                    }
+                    self.full.needs_draw = true;
+                    return;
+                }
+                _ => {}
+            }
         }
         // Ctrl+V: OCR page = OCR; Ask AI input = file/gambar
         // clipboard jadi lampiran, teks jadi teks (newline
@@ -5845,7 +6736,17 @@ impl State {
                         let i = self.full.note_idx;
                         if let Some(n) = self.full.notes.get_mut(i) { n.pop(); }
                     }
-                    "tr_in" => { self.full.tr_in.pop(); }
+                    "tr_in" => {
+                        self.full.tr_in.pop();
+                        self.full.tr_in_reading.clear();
+                        self.full.tr_detected.clear();
+                    }
+                    "tr_out" => {
+                        self.full.tr_out.pop();
+                        if !self.full.tr_out_reading.is_empty() {
+                            self.full.tr_reading_stale = true;
+                        }
+                    }
                     "ocr" => { self.full.ocr_text.pop(); }
                     _ => {}
                 }
@@ -5875,7 +6776,17 @@ impl State {
                         }
                         self.full.save();
                     }
-                    "tr_in" => self.full.tr_in.push('\n'),
+                    "tr_in" => {
+                        self.full.tr_in.push('\n');
+                        self.full.tr_in_reading.clear();
+                        self.full.tr_detected.clear();
+                    }
+                    "tr_out" => {
+                        self.full.tr_out.push('\n');
+                        if !self.full.tr_out_reading.is_empty() {
+                            self.full.tr_reading_stale = true;
+                        }
+                    }
                     "ocr" => self.full.ocr_text.push('\n'),
                     "ai_model" | "ai_key" => {
                         self.full.save();
@@ -6159,8 +7070,11 @@ impl State {
             return;
         }
         self.full.tr_busy = true;
-        let from = LANGS[self.full.tr_from];
-        let to = LANGS[self.full.tr_to];
+        self.full.tr_status.clear();
+        let from_code = self.full.tr_from.clone();
+        let to_code = self.full.tr_to.clone();
+        let from = self.tr_lang(&from_code);
+        let to = self.tr_lang(&to_code);
         let provider = self.full.ai_provider;
         let model = if self.full.ai_model.trim().is_empty() {
             DEFAULT_MODELS[provider].to_string()
@@ -6168,23 +7082,157 @@ impl State {
             self.full.ai_model.trim().to_string()
         };
         let key = self.full.ai_key.trim().to_string();
+        let reading_on = self.full.on("trReading");
         let tx = self.full.tr_tx.clone();
         std::thread::spawn(move || {
-            let out = if provider != 3 && !key.is_empty() {
+            let use_ai = provider == 3 || !key.is_empty();
+            let out = if use_ai {
+                let source_desc = if from_code == "auto" {
+                    "the detected source language".to_string()
+                } else {
+                    format!("{} ({})", from.ai_name, from.code)
+                };
                 let prompt = format!(
-                    "Translate this text from {} to {}. Reply with only the translation.\n\n{}",
-                    from.1, to.1, text);
+                    "Translate the text below from {source_desc} to {} ({}). \
+Reply with ONLY one JSON object, no markdown, with string keys: \
+\"translation\", \"reading\", \"source_reading\", \"detected_language\", \
+\"kana\", \"simplified\", \"traditional\". \
+translation = translation in the target script. \
+reading = {} for the translation when the target uses a non-Latin script, otherwise empty string. \
+source_reading = Latin transliteration/romanization of the source text when it uses a non-Latin script, otherwise empty string. \
+detected_language = ISO language code of the source text. \
+kana = Japanese translation in kana only when target is Japanese, otherwise empty string. \
+simplified/traditional = Chinese translation in Simplified/Traditional characters when target is Chinese, otherwise empty strings. \
+For Japanese reading use Hepburn romaji with macrons. For Chinese reading use Hanyu Pinyin with tone marks. \
+Preserve meaning, tone, line breaks and formatting. Do not explain.
+
+{}",
+                    to.ai_name, to.code,
+                    to.reading.unwrap_or("Latin transliteration"),
+                    text);
                 ai_request(provider, &model, &key, &[(true, prompt)])
+                    .and_then(|raw| crate::translate::parse_ai_translation(&raw))
+            } else if from_code == to_code {
+                // Pasangan sama tanpa AI: teks apa adanya, reading
+                // lokal bila deterministik.
+                Ok(crate::translate::TranslateOutcome {
+                    translation: text.clone(),
+                    reading: crate::translate::local_reading(&text, &to_code),
+                    source_reading: crate::translate::local_reading(
+                        &text, &from_code),
+                    detected_language: Some(from_code.clone()),
+                    ..Default::default()
+                })
             } else {
-                // MyMemory gratis tanpa key
-                let path = format!("/get?q={}&langpair={}|{}",
-                    url_encode(&text), from.0, to.0);
-                match https_get("api.mymemory.translated.net", &path) {
-                    Some(j) => json_string(&j, "translatedText")
-                        .ok_or_else(|| "Translation failed.".to_string()),
-                    None => Err("Translation failed. Check your connection.".into()),
+                // MyMemory gratis tanpa key. Auto detect memakai
+                // source literal "Autodetect" yang didukung API.
+                let src = if from_code == "auto" {
+                    "Autodetect".to_string()
+                } else {
+                    from_code.clone()
+                };
+                // Batas MyMemory ±500 karakter/request: potong
+                // per baris/kalimat, gabung lagi berurutan.
+                let mut chunks: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                for part in text.split_inclusive('\n') {
+                    let mut rest = part;
+                    while rest.chars().count() > 450 {
+                        let cut = rest.char_indices().nth(450)
+                            .map(|(i, _)| i).unwrap_or(rest.len());
+                        let (head, tail) = rest.split_at(cut);
+                        if !cur.is_empty() {
+                            chunks.push(std::mem::take(&mut cur));
+                        }
+                        chunks.push(head.to_string());
+                        rest = tail;
+                    }
+                    if cur.chars().count() + rest.chars().count() > 450
+                        && !cur.is_empty() {
+                        chunks.push(std::mem::take(&mut cur));
+                    }
+                    cur += rest;
+                }
+                if !cur.is_empty() || chunks.is_empty() {
+                    chunks.push(cur);
+                }
+                let mut translated = String::new();
+                let mut detected: Option<String> = None;
+                let mut failure: Option<String> = None;
+                for chunk in &chunks {
+                    if chunk.trim().is_empty() {
+                        translated += chunk;
+                        continue;
+                    }
+                    let path = format!("/get?q={}&langpair={}|{}",
+                        url_encode(chunk), src, to_code);
+                    match https_get("api.mymemory.translated.net", &path) {
+                        Some(j) => {
+                            let status = json_string(&j, "responseStatus")
+                                .unwrap_or_default();
+                            let body = json_string(&j, "translatedText")
+                                .unwrap_or_default();
+                            if !status.is_empty() && status != "200" {
+                                failure = Some(if body.is_empty() {
+                                    format!("Translation failed ({status}).")
+                                } else {
+                                    format!("Translation failed: {}",
+                                            truncate(&body, 300))
+                                });
+                                break;
+                            }
+                            if body.is_empty() {
+                                failure = Some(
+                                    "Translation failed. The free service returned no text.".into());
+                                break;
+                            }
+                            if detected.is_none() {
+                                detected = json_string(&j, "detectedLanguage")
+                                    .or_else(|| json_string(
+                                        &j, "sourceLanguage"));
+                            }
+                            translated += &body;
+                        }
+                        None => {
+                            failure = Some(
+                                "Translation failed. Check your connection.".into());
+                            break;
+                        }
+                    }
+                }
+                match failure {
+                    Some(e) => Err(e),
+                    None => Ok(crate::translate::TranslateOutcome {
+                        reading: crate::translate::local_reading(
+                            &translated, &to_code),
+                        source_reading: if from_code == "auto" {
+                            None
+                        } else {
+                            crate::translate::local_reading(&text, &from_code)
+                        },
+                        translation: translated,
+                        detected_language: detected,
+                        ..Default::default()
+                    }),
                 }
             };
+            // Reading lokal deterministik mengisi yang kosong
+            // (kana/Hangul/Cyrillic/Greek); script kontekstual
+            // dibiarkan kosong -> UI bilang unavailable.
+            let out = out.map(|mut o| {
+                if reading_on && o.reading.as_deref()
+                    .map(|r| r.trim().is_empty()).unwrap_or(true) {
+                    o.reading = crate::translate::local_reading(
+                        &o.translation, &to_code);
+                }
+                if reading_on && from_code != "auto"
+                    && o.source_reading.as_deref()
+                        .map(|r| r.trim().is_empty()).unwrap_or(true) {
+                    o.source_reading = crate::translate::local_reading(
+                        &text, &from_code);
+                }
+                o
+            });
             let _ = tx.send(out);
         });
         self.full.needs_draw = true;
@@ -6256,11 +7304,14 @@ impl State {
         let mime = mime.to_string();
         std::thread::spawn(move || {
             let out = match windows_ocr(&bytes) {
-                Ok(text) => Ok(text),
+                Ok(text) => Ok(crate::translate::TranslateOutcome {
+                    translation: text, ..Default::default() }),
                 Err(local_err) => {
                     if provider != 3 && !key.is_empty() {
                         let b64 = base64(&bytes);
                         ai_vision(provider, &model, &key, &b64, &mime)
+                            .map(|text| crate::translate::TranslateOutcome {
+                                translation: text, ..Default::default() })
                     } else {
                         Err(local_err)
                     }
@@ -6431,7 +7482,15 @@ impl State {
                 self.full.ai_tr_pending = false;
                 self.full.ai_busy = false;
                 match out {
-                    Ok(text) => self.full.ai_msgs.push((false, text)),
+                    Ok(o) => {
+                        let mut msg = o.translation;
+                        if let Some(r) = o.reading.as_deref()
+                            .filter(|r| !r.trim().is_empty()) {
+                            msg += &format!("
+Reading: {r}");
+                        }
+                        self.full.ai_msgs.push((false, msg));
+                    }
                     Err(e) => self.full.ai_msgs.push((false, e)),
                 }
                 self.full.page_scroll = f32::MAX / 2.0;
@@ -6439,19 +7498,58 @@ impl State {
                 continue;
             }
             match out {
-                Ok(text) => {
+                Ok(o) => {
                     if was_ocr {
-                        self.full.ocr_text = text;
-                        self.full.ocr_status = "Done. Edit the text below.".into();
+                        self.full.ocr_text = o.translation;
+                        self.full.ocr_status =
+                            "Done. Edit the text below.".into();
                     } else {
-                        self.full.tr_out = text;
+                        self.full.tr_out = o.translation;
+                        self.full.tr_out_reading =
+                            o.reading.unwrap_or_default();
+                        self.full.tr_in_reading =
+                            o.source_reading.unwrap_or_default();
+                        self.full.tr_kana = o.kana.unwrap_or_default();
+                        self.full.tr_simplified =
+                            o.simplified.unwrap_or_default();
+                        self.full.tr_traditional =
+                            o.traditional.unwrap_or_default();
+                        self.full.tr_detected = o.detected_language
+                            .and_then(|d| crate::translate::language(&d)
+                                .map(|l| l.code.to_string())
+                                .or_else(|| crate::translate::language_by_name(&d)
+                                    .map(|l| l.code.to_string())))
+                            .unwrap_or_default();
+                        self.full.tr_reading_stale = false;
+                        self.full.tr_out_scroll = 0.0;
+                        let to_code = self.full.tr_to.clone();
+                        let to = self.tr_lang(&to_code);
+                        self.full.tr_status = if self.full.on("trReading")
+                            && to.non_latin
+                            && self.full.tr_out_reading.trim().is_empty() {
+                            if self.full.ai_provider == 3
+                                || !self.full.ai_key.trim().is_empty() {
+                                "Reading unavailable for this result.".into()
+                            } else {
+                                "Reading unavailable without AI provider.".into()
+                            }
+                        } else if self.full.tr_from == self.full.tr_to {
+                            "Same language — text kept as-is.".into()
+                        } else {
+                            String::new()
+                        };
                     }
                 }
                 Err(e) => {
                     if was_ocr {
                         self.full.ocr_status = e;
                     } else {
-                        self.full.tr_out = e;
+                        self.full.tr_status = e.clone();
+                        if self.full.tr_out.trim().is_empty() {
+                            self.full.tr_out = e;
+                        } else {
+                            self.toast("Translation failed", &e);
+                        }
                     }
                 }
             }
