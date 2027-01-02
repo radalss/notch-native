@@ -23,6 +23,7 @@
 //! hover polling tetap jalan selama drag.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 use windows::core::{implement, w, Interface, Result, BOOL, HRESULT};
 // Makro #[implement] mengembang ke path windows_core::...
@@ -386,6 +387,25 @@ fn make_drag_bitmap(name: &str) -> Option<HBITMAP> {
 }
 
 static OLE_INIT: Once = Once::new();
+static OLE_OK: AtomicBool = AtomicBool::new(false);
+/* Penanda drag-out internal: drop target Notch sendiri
+   menolaknya, jadi file Shelf yang dijatuhkan balik ke
+   Shelf tidak terduplikasi / tidak membuka ulang Shelf. */
+static INTERNAL_DRAG: AtomicBool = AtomicBool::new(false);
+
+pub fn internal_drag_active() -> bool {
+    INTERNAL_DRAG.load(Ordering::SeqCst)
+}
+
+/* OleInitialize sekali untuk thread UI (drag-out + drop
+   target drag-in berbagi). S_FALSE (sudah init) = sukses.
+   Tidak di-uninitialize: seumur proses. */
+pub fn ensure_ole() -> bool {
+    OLE_INIT.call_once(|| unsafe {
+        OLE_OK.store(OleInitialize(None).is_ok(), Ordering::SeqCst);
+    });
+    OLE_OK.load(Ordering::SeqCst)
+}
 
 /* Jalankan drag OLE satu file. Panggil dari thread UI
    TANPA memegang borrow STATE (DoDragDrop modal memompa
@@ -394,16 +414,7 @@ pub fn shelf_drag_out(path: &str) -> ShelfDragResult {
     if !std::path::Path::new(path).exists() {
         return ShelfDragResult::Failed;
     }
-    let mut ole_ok = true;
-    OLE_INIT.call_once(|| unsafe {
-        // STA thread utama sudah CoInitializeEx; OleInitialize
-        // menambah dukungan clipboard/drag-drop. S_FALSE (sudah
-        // init) juga sukses. Tidak di-uninitialize: seumur proses.
-        if OleInitialize(None).is_err() {
-            ole_ok = false;
-        }
-    });
-    if !ole_ok {
+    if !ensure_ole() {
         return ShelfDragResult::Failed;
     }
     let data: IDataObject = ShelfDataObject {
@@ -459,6 +470,7 @@ pub fn shelf_drag_out(path: &str) -> ShelfDragResult {
         }
     }
     let mut effect = DROPEFFECT_NONE;
+    INTERNAL_DRAG.store(true, Ordering::SeqCst);
     let hr = unsafe {
         DoDragDrop(
             &data,
@@ -467,6 +479,7 @@ pub fn shelf_drag_out(path: &str) -> ShelfDragResult {
             &mut effect,
         )
     };
+    INTERNAL_DRAG.store(false, Ordering::SeqCst);
     if hr == DRAGDROP_S_DROP {
         if effect.0 & DROPEFFECT_COPY.0 != 0 {
             ShelfDragResult::Copied

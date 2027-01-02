@@ -2,9 +2,11 @@
 ; Build: makensis /DVERSION=x.y.z /DEXE_PATH=path\to\notch-native.exe installer.nsi
 Unicode True
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.5.14"
+  !define VERSION "0.5.33"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "..\target\release\notch-native.exe"
@@ -17,6 +19,26 @@ InstallDirRegKey HKCU "Software\NotchNative" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 BrandingText "Notch Island ${VERSION}"
+
+Var RelaunchAfterInstall
+
+Function .onInit
+  StrCpy $RelaunchAfterInstall "0"
+  ${GetOptions} $CMDLINE "/RELAUNCH" $R0
+  ${IfNot} ${Errors}
+    StrCpy $RelaunchAfterInstall "1"
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  ; Auto-update path: installer was launched explicitly from
+  ; Settings > About with /S /RELAUNCH. Relaunch the new exe
+  ; only after a successful install. Interactive installs use
+  ; the finish-page Launch checkbox instead.
+  ${If} $RelaunchAfterInstall == "1"
+    Exec '"$INSTDIR\notch-native.exe"'
+  ${EndIf}
+FunctionEnd
 
 !define MUI_ICON "..\assets\icon.ico"
 !define MUI_UNICON "..\assets\icon.ico"

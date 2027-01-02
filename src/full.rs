@@ -19,6 +19,7 @@ pub enum ToastAction {
     Prayer(String, String), // nama, jam (snooze mengingatkan yang sama)
     Timer(f32),              // durasi asal untuk Restart
     Todo,
+    Update(String),          // versi baru (sekali per versi)
 }
 impl ToastAction {
     pub fn labels(&self, todo_snooze: &str) -> Vec<String> {
@@ -34,6 +35,8 @@ impl ToastAction {
                 vec!["Restart".into(), "Snooze 5 min".into()],
             ToastAction::Todo =>
                 vec!["Open Todo".into(), format!("Snooze {todo_snooze} min")],
+            ToastAction::Update(_) =>
+                vec!["Open About".into(), "Later".into()],
         }
     }
     pub fn accent(&self) -> (f32, f32, f32) {
@@ -44,6 +47,7 @@ impl ToastAction {
             ToastAction::Prayer(..) => PAGE_COLORS[7],
             ToastAction::Timer(_) => PAGE_COLORS[10],
             ToastAction::Todo => PAGE_COLORS[4],
+            ToastAction::Update(_) => (0.04, 0.52, 1.00),
         }
     }
     pub fn same_kind(&self, other: &ToastAction) -> bool {
@@ -53,7 +57,8 @@ impl ToastAction {
             | (ToastAction::Water, ToastAction::Water)
             | (ToastAction::Prayer(..), ToastAction::Prayer(..))
             | (ToastAction::Timer(_), ToastAction::Timer(_))
-            | (ToastAction::Todo, ToastAction::Todo))
+            | (ToastAction::Todo, ToastAction::Todo)
+            | (ToastAction::Update(_), ToastAction::Update(_)))
     }
 }
 #[derive(Clone)]
@@ -72,6 +77,25 @@ pub struct QueuedToast {
     pub action: Option<ToastAction>,
 }
 
+pub struct AiOutcome {
+    pub send_id: u64,
+    pub ids: Vec<u64>,
+    pub prompt: String,
+    pub error_id: Option<u64>,
+    pub result: std::result::Result<String, String>,
+}
+pub struct PendingAiSend {
+    pub send_id: u64,
+    pub ids: Vec<u64>,
+    pub prompt: String,
+    pub bubble: usize,
+}
+pub enum UpdateEvent {
+    Checked(std::result::Result<crate::update::ReleaseInfo, String>, bool),
+    Progress(u64, u64),
+    Downloaded(std::result::Result<(String, String), String>),
+}
+
 pub struct Full {
     pub all_open: bool,
     pub dock_scroll: f32,
@@ -84,7 +108,10 @@ pub struct Full {
     pub shelf: Vec<String>,
     pub shelf_scroll: f32,
     pub shelf_confirm: bool, // konfirmasi Clear/Cancel di dalam kotak
-    pub shelf_drag_over: bool, // drag-over (butuh OLE hover; lihat roadmap)
+    pub shelf_drag_over: bool, // drag-over OLE eksternal aktif
+    pub drop_route: u8, // 0 none, 1 Shelf, 2 Ask AI, 3 OCR
+    pub drop_count: usize, // jumlah file drag eksternal (0 = belum tahu)
+    pub drop_probe: bool, // tombol kiri turun di atas pill: hit-test HTCLIENT supaya OLE menemukan drop target walau click-through
     pub shelf_success_at: u64, // pulse hijau sukses drop
     pub shelf_new_at: u64, // drop-in baris baru (stagger 70ms)
     pub shelf_new_count: usize,
@@ -140,11 +167,16 @@ pub struct Full {
     pub ai_busy: bool,
     pub ai_chat: bool,
     pub ai_key_open: bool, // baris key tersembunyi, toggle tombol Key
-    pub ai_attach: Option<String>, // lampiran staging tray
+    pub ai_attach: Vec<crate::attachments::AiAttachment>, // tray multi-lampiran
+    pub ai_attach_scroll: f32,
+    pub ai_attach_next_id: u64,
+    pub ai_send_next_id: u64,
+    pub ai_pending: Option<PendingAiSend>,
+    pub ai_failed_bubble: Option<usize>,
     pub ai_copied_until: u64, // feedback Copy -> Copied
     pub ai_tr_pending: bool, // hasil translate masuk chat
-    pub ai_rx: Receiver<std::result::Result<String, String>>,
-    pub ai_tx: Sender<std::result::Result<String, String>>,
+    pub ai_rx: Receiver<AiOutcome>,
+    pub ai_tx: Sender<AiOutcome>,
     pub tr_from: usize,
     pub tr_to: usize,
     pub tr_in: String,
@@ -202,6 +234,17 @@ pub struct Full {
     pub pomo_anim_from_running: bool,
     pub toggle_anim: Option<(u64, u64, bool)>, // (hash key, mulai, ke on) knob geser
     pub shortcut_down: bool,
+    // Auto-update (GitHub releases resmi saja)
+    pub update_release: Option<crate::update::ReleaseInfo>,
+    pub update_status: String,
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_progress: f32, // 0..1, -1 = ukuran belum tahu
+    pub update_downloaded: Option<String>, // path installer terverifikasi
+    pub update_rx: Receiver<UpdateEvent>,
+    pub update_tx: Sender<UpdateEvent>,
+    pub update_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub update_next_check: u64, // tick cek otomatis berikutnya
 }
 
 pub const PROVIDERS: [&str; 4] = ["Gemini", "OpenAI", "Claude", "Ollama"];
@@ -244,12 +287,14 @@ impl Full {
         let (prayer_tx, prayer_rx) = channel();
         let (ai_tx, ai_rx) = channel();
         let (tr_tx, tr_rx) = channel();
+        let (update_tx, update_rx) = channel();
         let mut f = Full {
             all_open: false, dock_scroll: 0.0, mouse: (-1.0, -1.0),
             focus: "", page_scroll: 0.0, needs_draw: false,
             drag_start: (0.0, 0.0, 0.0, false),
             shelf: Vec::new(), shelf_scroll: 0.0, shelf_confirm: false,
-            shelf_drag_over: false, shelf_success_at: 0, shelf_new_at: 0,
+            shelf_drag_over: false, drop_route: 0, drop_count: 0,
+            drop_probe: false, shelf_success_at: 0, shelf_new_at: 0,
             shelf_new_count: 0, shelf_ghosts: Vec::new(), shelf_clear_at: None,
             shelf_drag_idx: None, shelf_ole_started: false, pill_toast: None,
             pill_toast_queue: Vec::new(),
@@ -270,7 +315,10 @@ impl Full {
             ai_provider: 0, ai_model: DEFAULT_MODELS[0].into(),
             ai_key: String::new(), ai_input: String::new(),
             ai_msgs: Vec::new(), ai_busy: false, ai_chat: false,
-            ai_key_open: false, ai_attach: None, ai_copied_until: 0,
+            ai_key_open: false, ai_attach: Vec::new(),
+            ai_attach_scroll: 0.0, ai_attach_next_id: 1,
+            ai_send_next_id: 1, ai_pending: None, ai_failed_bubble: None,
+            ai_copied_until: 0,
             ai_tr_pending: false,
             ai_rx, ai_tx,
             tr_from: 0, tr_to: 1, tr_in: String::new(), tr_out: String::new(),
@@ -289,6 +337,14 @@ impl Full {
             water_snooze_at: 0, prayer_snooze: None, todo_snooze_at: 0,
             pomo_anim_at: 0, pomo_anim_from_running: false, toggle_anim: None,
             shortcut_down: false,
+            update_release: None,
+            update_status: "Not checked yet.".into(),
+            update_checking: false, update_downloading: false,
+            update_progress: 0.0, update_downloaded: None,
+            update_rx, update_tx,
+            update_cancel: std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false)),
+            update_next_check: 0,
         };
         // Default fresh install: extras/reminder off (aturan Aru).
         for (k, v) in [
@@ -302,7 +358,7 @@ impl Full {
             // Gate baru untuk perilaku yang sudah jalan: default
             // on supaya pilihan tersimpan tidak berubah diam-diam.
             ("windowsToast", true), ("notifPreview", true),
-            ("fullscreen", true),
+            ("fullscreen", true), ("autoUpdate", true),
         ] {
             f.set.insert(k.into(), v);
         }
@@ -375,6 +431,19 @@ impl Full {
             f.shelf.clear();
         }
         f.shelf.truncate(30);
+        // Installer update yang sudah terunduh+terverifikasi
+        // sesi lalu: tawarkan lagi di About bila masih lebih
+        // baru dan file-nya masih ada (tidak pernah auto-jalan).
+        {
+            let ver = f.value("updateDownloadedVersion");
+            let path = f.value("updateDownloadedPath");
+            if crate::update::is_newer(&ver, crate::VERSION)
+                && std::path::Path::new(&path).is_file() {
+                f.update_status = format!(
+                    "Update v{ver} downloaded and verified. Ready to install.");
+                f.update_downloaded = Some(path);
+            }
+        }
         f
     }
 
@@ -1434,6 +1503,19 @@ impl State {
                     self.full.todo_remind_at = now;
                 }
             }
+            ToastAction::Update(version) => {
+                if idx == 0 {
+                    self.full.settings_menu = 17;
+                    self.full.settings_scroll = 0.0;
+                    self.open_settings();
+                } else {
+                    // Later: jangan toast versi ini lagi;
+                    // About tetap menunjukkannya manual.
+                    self.full.val.insert(
+                        "updateDismissedVersion".into(), version);
+                    self.full.save();
+                }
+            }
         }
     }
     /* Kursor di atas tombol/x toast aksi (pill atau panel)? */
@@ -1583,6 +1665,662 @@ impl State {
             self.full.hud_pending = None;
         }
         self.full.needs_draw = true;
+    }
+}
+
+/* ================= Ask AI multi-attachment ================= */
+
+impl State {
+    pub fn attachment_error(&self,
+        att: &crate::attachments::AiAttachment) -> Option<String> {
+        crate::attachments::effective_error(att, self.full.ai_provider)
+    }
+
+    /* Rect chip tray satu sumber draw+klik: chip 148x38,
+       gap 8, viewport selebar konten chat, scroll horizontal.
+       Return (id, chip rect, close rect). */
+    pub fn ai_tray_rects(&self, x: f32, w: f32)
+        -> Vec<(u64, (f32, f32, f32, f32), (f32, f32, f32, f32))> {
+        let pad = 34.0;
+        let view_w = w - pad * 2.0;
+        let content_w = if self.full.ai_attach.is_empty() {
+            0.0
+        } else {
+            self.full.ai_attach.len() as f32 * 156.0 - 8.0
+        };
+        let scroll = self.full.ai_attach_scroll
+            .clamp(0.0, (content_w - view_w).max(0.0));
+        let ty = self.h - 132.0;
+        self.full.ai_attach.iter().enumerate().map(|(i, att)| {
+            let cx = x + pad + i as f32 * 156.0 - scroll;
+            (att.id, (cx, ty, 148.0, 38.0),
+             (cx + 122.0, ty + 5.0, 28.0, 28.0))
+        }).collect()
+    }
+
+    fn ai_tray_scroll_to_end(&mut self) {
+        let content_w = if self.full.ai_attach.is_empty() {
+            0.0
+        } else {
+            self.full.ai_attach.len() as f32 * 156.0 - 8.0
+        };
+        self.full.ai_attach_scroll =
+            (content_w - (FULL_W - 68.0)).max(0.0);
+    }
+
+    fn make_attachment(&mut self, name: String, path: Option<String>,
+                       bytes: Option<std::sync::Arc<Vec<u8>>>,
+                       size: u64, head: &[u8],
+                       full_text: Option<&[u8]>, is_dir: bool,
+                       image_bytes: Option<&[u8]>)
+        -> crate::attachments::AiAttachment {
+        use crate::attachments::*;
+        let (kind, mut error) = classify(&name, size, head, full_text, is_dir);
+        let mut thumb = None;
+        if error.is_none() {
+            if let AttachKind::Image(_) = kind {
+                if let Some(data) = image_bytes {
+                    thumb = decode_thumb(data).map(std::sync::Arc::new);
+                    if thumb.is_none() {
+                        error = Some("Could not decode this image".into());
+                    }
+                }
+            }
+        }
+        // Total tray cap: chip tetap tampil sebagai error,
+        // bukan dibuang diam-diam.
+        let total: u64 = self.full.ai_attach.iter().map(|a| a.size).sum();
+        if error.is_none() && total.saturating_add(size) > MAX_TOTAL_BYTES {
+            error = Some("Tray total over 20 MB".into());
+        }
+        let id = self.full.ai_attach_next_id;
+        self.full.ai_attach_next_id += 1;
+        AiAttachment {
+            id, name, path, bytes, kind, size, error, thumb,
+        }
+    }
+
+    /* Tambah file path ke tray. Return (added, duplicates,
+       errors, over_cap). */
+    pub fn add_attachment_paths(&mut self, paths: Vec<String>)
+        -> (usize, usize, usize, usize) {
+        use crate::attachments::*;
+        let (mut added, mut dup, mut errors, mut over) = (0, 0, 0, 0);
+        for path in paths {
+            if self.full.ai_attach.len() >= MAX_ATTACHMENTS {
+                over += 1;
+                continue;
+            }
+            let key = format!("path:{}", normalize_path(&path));
+            if self.full.ai_attach.iter().any(|a| a.dedupe_key() == key) {
+                dup += 1;
+                continue;
+            }
+            let name = std::path::Path::new(&path).file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let meta = std::fs::metadata(&path);
+            let (size, is_dir) = match &meta {
+                Ok(m) => (m.len(), m.is_dir()),
+                Err(_) => (0, false),
+            };
+            if meta.is_err() {
+                let att = self.make_attachment(
+                    name, Some(path), None, 0, &[], None, false, None);
+                let mut att = att;
+                att.error = Some("File not found".into());
+                errors += 1;
+                self.full.ai_attach.push(att);
+                added += 1;
+                continue;
+            }
+            // Baca seperlunya untuk validasi/thumbnail saja:
+            // teks <=1MB penuh, gambar <=10MB penuh, PDF head.
+            let lower = path.to_lowercase();
+            let is_text = [".txt", ".md", ".markdown", ".csv", ".json", ".log"]
+                .iter().any(|e| lower.ends_with(e));
+            let data: Option<Vec<u8>> = if is_dir {
+                None
+            } else if is_text && size <= MAX_TEXT_BYTES {
+                std::fs::read(&path).ok()
+            } else if !is_text && size <= MAX_IMAGE_PDF_BYTES
+                && !lower.ends_with(".pdf") {
+                std::fs::read(&path).ok()
+            } else {
+                // Head 32 byte untuk sniff PDF/tipe besar.
+                use std::io::Read;
+                std::fs::File::open(&path).and_then(|mut f| {
+                    let mut buf = vec![0u8; 32];
+                    let n = f.read(&mut buf)?;
+                    buf.truncate(n);
+                    Ok(buf)
+                }).ok()
+            };
+            let head: &[u8] = data.as_deref().unwrap_or(&[]);
+            let att = self.make_attachment(
+                name, Some(path), None, size, head,
+                if is_text { data.as_deref() } else { None },
+                is_dir,
+                if is_text { None } else { data.as_deref() });
+            if self.attachment_error(&att).is_some() {
+                errors += 1;
+            }
+            self.full.ai_attach.push(att);
+            added += 1;
+        }
+        if added > 0 {
+            self.ai_tray_scroll_to_end();
+            self.full.ai_chat = true;
+            self.full.needs_draw = true;
+        }
+        (added, dup, errors, over)
+    }
+
+    pub fn add_attachment_bytes(&mut self, name: String, path: String,
+                                data: Vec<u8>) -> bool {
+        use crate::attachments::*;
+        if self.full.ai_attach.len() >= MAX_ATTACHMENTS {
+            self.toast("Attachment tray full",
+                       "Remove one first (max 10).");
+            return false;
+        }
+        let arc = std::sync::Arc::new(data);
+        let probe = AiAttachment {
+            id: 0, name: name.clone(), path: None,
+            bytes: Some(arc.clone()), kind: AttachKind::Unsupported,
+            size: arc.len() as u64, error: None, thumb: None,
+        };
+        if self.full.ai_attach.iter()
+            .any(|a| a.dedupe_key() == probe.dedupe_key()) {
+            self.toast("Already attached", &name);
+            return false;
+        }
+        let att = self.make_attachment(
+            name, Some(path), Some(arc.clone()), arc.len() as u64,
+            &arc, None, false, Some(&arc));
+        self.full.ai_attach.push(att);
+        self.ai_tray_scroll_to_end();
+        self.full.ai_chat = true;
+        self.full.needs_draw = true;
+        true
+    }
+
+    pub fn remove_attachment(&mut self, id: u64) {
+        self.full.ai_attach.retain(|a| a.id != id);
+        self.attach_bmps.remove(&id);
+        let content_w = if self.full.ai_attach.is_empty() {
+            0.0
+        } else {
+            self.full.ai_attach.len() as f32 * 156.0 - 8.0
+        };
+        self.full.ai_attach_scroll = self.full.ai_attach_scroll
+            .clamp(0.0, (content_w - (FULL_W - 68.0)).max(0.0));
+        self.full.needs_draw = true;
+    }
+
+    /* Thumbnail lampiran: bitmap D2D cache per id, cover-crop
+       ke kotak tujuan dari thumbnail aspect-asli. */
+    pub fn draw_attachment_thumb(&mut self,
+        att: &crate::attachments::AiAttachment,
+        x: f32, y: f32, w: f32, h: f32, a: f32) -> bool {
+        let Some(thumb) = att.thumb.clone() else { return false };
+        if !self.attach_bmps.contains_key(&att.id) {
+            unsafe {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let Ok(bmp) = self.rt.cast::<ID2D1RenderTarget>()
+                    .and_then(|rt| rt.CreateBitmap(
+                        D2D_SIZE_U { width: thumb.width, height: thumb.height },
+                        Some(thumb.px.as_ptr() as *const std::ffi::c_void),
+                        thumb.width * 4, &props)) else {
+                    return false;
+                };
+                self.attach_bmps.insert(att.id, bmp);
+            }
+        }
+        let Some(bmp) = self.attach_bmps.get(&att.id).cloned() else {
+            return false;
+        };
+        // Cover: potong tengah sumber mengikuti aspect tujuan.
+        let (tw, th) = (thumb.width as f32, thumb.height as f32);
+        let scale = (w / tw).max(h / th);
+        let (sw, sh) = (w / scale, h / scale);
+        let src = rect((tw - sw) / 2.0, (th - sh) / 2.0, sw, sh);
+        unsafe {
+            self.rt.DrawBitmap(&bmp, Some(&rect(x, y, w, h)), a,
+                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                               Some(&src));
+        }
+        true
+    }
+
+    /* Shelf tambah path (drop OLE / WM_DROPFILES): dedupe
+       ternormalisasi, cap 30, toast hasil jujur. */
+    pub fn shelf_add_paths(&mut self, paths: Vec<String>) {
+        use crate::attachments::normalize_path;
+        let existing: std::collections::HashSet<String> = self.full.shelf
+            .iter().map(|p| normalize_path(p)).collect();
+        let mut seen = existing;
+        let mut fresh: Vec<String> = Vec::new();
+        let mut dup = 0usize;
+        for path in paths {
+            let key = normalize_path(&path);
+            if seen.contains(&key) {
+                dup += 1;
+            } else {
+                seen.insert(key);
+                fresh.push(path);
+            }
+        }
+        let room = 30usize.saturating_sub(self.full.shelf.len());
+        let take = fresh.len().min(room);
+        let overflow = fresh.len() - take;
+        if take > 0 {
+            let mut next: Vec<String> = fresh[..take].to_vec();
+            next.extend(self.full.shelf.iter().cloned());
+            self.full.shelf = next;
+            self.full.shelf_success_at = now_tick();
+            self.full.shelf_new_at = now_tick();
+            self.full.shelf_new_count = take;
+            self.full.shelf_scroll = 0.0;
+            self.full.save();
+            let title = if take == 1 {
+                "Added to Shelf".to_string()
+            } else {
+                format!("Added {take} files to Shelf")
+            };
+            let mut body = "Originals unchanged".to_string();
+            if dup > 0 {
+                body += &format!(" · {dup} already there");
+            }
+            if overflow > 0 {
+                body += &format!(" · Shelf full, {overflow} skipped");
+            }
+            self.toast(&title, &body);
+        } else if dup > 0 && overflow == 0 {
+            self.toast("Already on Shelf",
+                       "Originals unchanged · nothing duplicated");
+        } else if overflow > 0 {
+            self.toast("Shelf is full",
+                       "Remove a file first (max 30). Originals unchanged.");
+        } else {
+            self.toast("Could not add to Shelf",
+                       "No files were received. Originals unchanged.");
+        }
+        self.page = 3;
+        self.full.all_open = false;
+        self.expanded = true;
+        self.full.needs_draw = true;
+    }
+
+    /* Routing drop bersama OLE + WM_DROPFILES fallback. */
+    pub fn drop_paths_route(&mut self, paths: Vec<String>, route: u8) {
+        match route {
+            2 => {
+                if self.full.ai_busy {
+                    self.toast("Ask AI is sending",
+                               "Wait for the reply, then drop again.");
+                    return;
+                }
+                let (added, dup, errors, over) =
+                    self.add_attachment_paths(paths);
+                self.page = 5;
+                self.full.ai_chat = true;
+                self.expanded = true;
+                if added > 0 && errors == 0 {
+                    self.toast(
+                        &format!("Attached {added} file{}", if added == 1 { "" } else { "s" }),
+                        "Review the tray, then press Send.");
+                } else if added > 0 {
+                    self.toast(
+                        &format!("Attached {added} file{}", if added == 1 { "" } else { "s" }),
+                        &format!("{errors} marked with an error in the tray."));
+                } else if dup > 0 {
+                    self.toast("Already attached", "Nothing was duplicated.");
+                } else if over > 0 {
+                    self.toast("Attachment tray full",
+                               "Remove one first (max 10).");
+                }
+            }
+            3 => {
+                if let Some(path) = paths.first() {
+                    self.ocr_file(&path.clone());
+                }
+            }
+            _ => self.shelf_add_paths(paths),
+        }
+        self.full.needs_draw = true;
+    }
+
+    /* Ctrl+V di Ask AI: file clipboard -> lampiran path;
+       gambar/screenshot -> PNG tersimpan di app data +
+       lampiran; teks ditangani pemanggil. True = tertangani. */
+    pub fn paste_ai_clipboard(&mut self) -> bool {
+        if self.full.ai_busy {
+            self.toast("Ask AI is sending",
+                       "Wait for the reply, then paste again.");
+            return true;
+        }
+        if let Some(files) = clipboard_files() {
+            if !files.is_empty() {
+                self.drop_paths_route(files, 2);
+                return true;
+            }
+        }
+        if let Some((name, path, data)) = clipboard_image_png_file() {
+            if self.add_attachment_bytes(name.clone(), path, data) {
+                self.toast("Screenshot attached", &name);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/* Decode thumbnail gambar via WIC: aspect asli, sisi maks
+   96, PBGRA premultiplied. Cap dimensi sebelum alokasi
+   supaya gambar raksasa tidak meledakkan memori. */
+pub fn decode_thumb(bytes: &[u8]) -> Option<crate::attachments::Thumb> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA,
+        IWICBitmapSource, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None,
+                             CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory.CreateDecoderFromStream(
+            &stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192
+            || (w as u64) * (h as u64) > 40_000_000 {
+            return None;
+        }
+        let scale = (96.0 / w as f32).min(96.0 / h as f32).min(1.0);
+        let tw = ((w as f32 * scale).round() as u32).max(1);
+        let th = ((h as f32 * scale).round() as u32).max(1);
+        let source: IWICBitmapSource = if (tw, th) != (w, h) {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&frame, tw, th,
+                              WICBitmapInterpolationModeFant).ok()?;
+            scaler.cast().ok()?
+        } else {
+            frame.cast().ok()?
+        };
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter.Initialize(&source, &GUID_WICPixelFormat32bppPBGRA,
+                             WICBitmapDitherTypeNone, None, 0.0,
+                             WICBitmapPaletteTypeCustom).ok()?;
+        let stride = tw * 4;
+        let mut px = vec![0u8; (stride * th) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut px).ok()?;
+        Some(crate::attachments::Thumb { width: tw, height: th, px })
+    }
+}
+
+/* File di clipboard (CF_HDROP, copy dari Explorer). */
+pub fn clipboard_files() -> Option<Vec<String>> {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(15) {
+            let size = GlobalSize(HGLOBAL(h.0));
+            let ptr = GlobalLock(HGLOBAL(h.0));
+            if !ptr.is_null() && size >= 20 {
+                let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
+                let offset = u32::from_le_bytes(
+                    bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
+                let wide = u32::from_le_bytes(
+                    bytes[16..20].try_into().unwrap_or([0; 4])) != 0;
+                let mut paths = Vec::new();
+                if offset < size && wide {
+                    let units: Vec<u16> = bytes[offset..].chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let mut start = 0usize;
+                    for i in 0..units.len() {
+                        if units[i] == 0 {
+                            if i == start { break; }
+                            paths.push(String::from_utf16_lossy(&units[start..i]));
+                            start = i + 1;
+                        }
+                    }
+                }
+                if !paths.is_empty() {
+                    out = Some(paths);
+                }
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn attachments_dir() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&base).join("NotchNative").join("attachments")
+}
+
+fn screenshot_path() -> (String, std::path::PathBuf) {
+    let (y, m, d, hh, mm) = today_ymd();
+    let sec = unsafe { GetLocalTime().wSecond };
+    let dir = attachments_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    for n in 0..100 {
+        let name = if n == 0 {
+            format!("Screenshot {y}{m:02}{d:02}-{hh:02}{mm:02}{sec:02}.png")
+        } else {
+            format!("Screenshot {y}{m:02}{d:02}-{hh:02}{mm:02}{sec:02}-{n}.png")
+        };
+        let path = dir.join(&name);
+        if !path.exists() {
+            return (name, path);
+        }
+    }
+    let name = format!("Screenshot {y}{m:02}{d:02}-{hh:02}{mm:02}{sec:02}-x.png");
+    (name.clone(), dir.join(name))
+}
+
+/* Transcode gambar (BMP dari DIB clipboard) ke file PNG via
+   WIC encoder, sisi terpanjang maks 2048. */
+fn transcode_to_png_file(bytes: &[u8], out_path: &std::path::Path) -> bool {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatPng,
+        GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+        IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(factory) = CoCreateInstance::<_, IWICImagingFactory>(
+            &CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else {
+            return false;
+        };
+        let Some(stream) = SHCreateMemStream(Some(bytes)) else {
+            return false;
+        };
+        let Ok(decoder) = factory.CreateDecoderFromStream(
+            &stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand) else {
+            return false;
+        };
+        let Ok(frame) = decoder.GetFrame(0) else { return false };
+        let (mut w, mut h) = (0u32, 0u32);
+        if frame.GetSize(&mut w, &mut h).is_err() || w == 0 || h == 0
+            || w > 8192 || h > 8192 || (w as u64) * (h as u64) > 40_000_000 {
+            return false;
+        }
+        let longest = w.max(h);
+        let (tw, th) = if longest > 2048 {
+            ((w * 2048 / longest).max(1), (h * 2048 / longest).max(1))
+        } else {
+            (w, h)
+        };
+        let source: IWICBitmapSource = if (tw, th) != (w, h) {
+            let Ok(scaler) = factory.CreateBitmapScaler() else {
+                return false;
+            };
+            if scaler.Initialize(&frame, tw, th,
+                                 WICBitmapInterpolationModeFant).is_err() {
+                return false;
+            }
+            match scaler.cast() { Ok(s) => s, Err(_) => return false }
+        } else {
+            match frame.cast() { Ok(s) => s, Err(_) => return false }
+        };
+        let Ok(converter) = factory.CreateFormatConverter() else {
+            return false;
+        };
+        if converter.Initialize(&source, &GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, None, 0.0,
+                                WICBitmapPaletteTypeCustom).is_err() {
+            return false;
+        }
+        let Ok(encoder) = factory.CreateEncoder(
+            &GUID_ContainerFormatPng, std::ptr::null()) else {
+            return false;
+        };
+        let Ok(out_stream) = factory.CreateStream() else { return false };
+        let wide: Vec<u16> = out_path.to_string_lossy().encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        // GENERIC_WRITE = 0x40000000
+        if out_stream.InitializeFromFilename(
+            PCWSTR(wide.as_ptr()), 0x4000_0000).is_err() {
+            return false;
+        }
+        if encoder.Initialize(&out_stream, WICBitmapEncoderNoCache).is_err() {
+            return false;
+        }
+        let mut frame_out = None;
+        let mut options = None;
+        if encoder.CreateNewFrame(&mut frame_out, &mut options).is_err() {
+            return false;
+        }
+        let Some(frame_out) = frame_out else { return false };
+        if frame_out.Initialize(options.as_ref()).is_err()
+            || frame_out.SetSize(tw, th).is_err() {
+            return false;
+        }
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        if frame_out.SetPixelFormat(&mut fmt).is_err()
+            || frame_out.WriteSource(&converter, std::ptr::null()).is_err()
+            || frame_out.Commit().is_err()
+            || encoder.Commit().is_err() {
+            return false;
+        }
+        true
+    }
+}
+
+/* Gambar clipboard -> file PNG di app data attachments +
+   bytes-nya. Urutan: format terdaftar "PNG" (alpha utuh),
+   lalu CF_DIBV5/CF_DIB dibungkus BMP (offset piksel benar
+   termasuk color table + mask) lalu transcode WIC. */
+pub fn clipboard_image_png_file() -> Option<(String, String, Vec<u8>)> {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut png: Option<Vec<u8>> = None;
+        let mut bmp: Option<Vec<u8>> = None;
+        let png_format = RegisterClipboardFormatW(w!("PNG"));
+        if png_format != 0 {
+            if let Ok(h) = GetClipboardData(png_format) {
+                let size = GlobalSize(HGLOBAL(h.0));
+                let ptr = GlobalLock(HGLOBAL(h.0));
+                if !ptr.is_null() && size > 8 && size < 20_000_000 {
+                    let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
+                    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                        png = Some(bytes.to_vec());
+                    }
+                    let _ = GlobalUnlock(HGLOBAL(h.0));
+                }
+            }
+        }
+        if png.is_none() {
+            for format in [17u32, 8] {
+                if let Ok(h) = GetClipboardData(format) {
+                    let size = GlobalSize(HGLOBAL(h.0));
+                    let ptr = GlobalLock(HGLOBAL(h.0));
+                    if !ptr.is_null() && size > 40 && size < 20_000_000 {
+                        let dib = std::slice::from_raw_parts(
+                            ptr as *const u8, size);
+                        let header = u32::from_le_bytes(
+                            dib[0..4].try_into().unwrap_or([40, 0, 0, 0]))
+                            as usize;
+                        let bpp = if size >= 16 {
+                            u16::from_le_bytes(
+                                dib[14..16].try_into().unwrap_or([32, 0]))
+                        } else { 32 };
+                        let compression = if size >= 20 {
+                            u32::from_le_bytes(
+                                dib[16..20].try_into().unwrap_or([0; 4]))
+                        } else { 0 };
+                        let clr_used = if header >= 40 && size >= 36 {
+                            u32::from_le_bytes(
+                                dib[32..36].try_into().unwrap_or([0; 4]))
+                        } else { 0 };
+                        let table_entries = if bpp <= 8 {
+                            if clr_used > 0 { clr_used } else { 1u32 << bpp }
+                        } else { 0 };
+                        let masks = if compression == 3 && header == 40 {
+                            12
+                        } else { 0 };
+                        let pixel_offset = 14 + header
+                            + table_entries as usize * 4 + masks;
+                        let mut out = Vec::with_capacity(size + 14);
+                        out.extend_from_slice(b"BM");
+                        out.extend_from_slice(&((size + 14) as u32).to_le_bytes());
+                        out.extend_from_slice(&[0, 0, 0, 0]);
+                        out.extend_from_slice(&(pixel_offset as u32).to_le_bytes());
+                        out.extend_from_slice(dib);
+                        bmp = Some(out);
+                        let _ = GlobalUnlock(HGLOBAL(h.0));
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        let (name, path) = screenshot_path();
+        if let Some(data) = png {
+            if std::fs::write(&path, &data).is_ok() {
+                return Some((name, path.to_string_lossy().into_owned(), data));
+            }
+            return None;
+        }
+        let bmp = bmp?;
+        if transcode_to_png_file(&bmp, &path) {
+            if let Ok(data) = std::fs::read(&path) {
+                if !data.is_empty() {
+                    return Some((name, path.to_string_lossy().into_owned(), data));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        None
     }
 }
 
@@ -2039,9 +2777,19 @@ impl State {
             } else { 0.0 };
             self.txt_c("⬇", dx, dy + dh / 2.0 - 42.0 + bob, dw, 26.0, true,
                        (1.0, 0.76, 0.20), a);
-            self.txt_c("Drop files here", dx, dy + dh / 2.0 - 10.0, dw, 15.0,
+            let title = if drag_over && self.full.drop_count > 0 {
+                format!("Drop {} file{} here", self.full.drop_count,
+                        if self.full.drop_count == 1 { "" } else { "s" })
+            } else {
+                "Drop files here".to_string()
+            };
+            self.txt_c(&title, dx, dy + dh / 2.0 - 10.0, dw, 15.0,
                        true, (1.0, 1.0, 1.0), a);
-            self.txt_c("Drag out anytime · click to open or copy",
+            self.txt_c(if drag_over {
+                           "Originals unchanged · copy only"
+                       } else {
+                           "Drag out anytime · click to open or copy"
+                       },
                        dx, dy + dh / 2.0 + 12.0, dw, 12.0, false, GREY, a);
         } else {
             // Daftar DI DALAM kotak, scroll, baris h30.
@@ -2101,7 +2849,8 @@ impl State {
             unsafe { self.rt.PopAxisAlignedClip(); }
             // Hint hover drag-out (mockup): tooltip kecil di
             // bawah baris, pindah ke atas bila mentok kotak.
-            if !self.full.shelf_ole_started && !self.full.shelf_confirm {
+            if !self.full.shelf_ole_started && !self.full.shelf_confirm
+                && !drag_over {
                 if let Some(i) = self.shelf_hover_row() {
                     let ry = list_top + i as f32 * 30.0 - scroll;
                     let label = "Drag out to another app";
@@ -2129,6 +2878,27 @@ impl State {
                        color(1.0, 1.0, 1.0, a * if thov { 0.16 } else { 0.08 }));
             self.shelf_trash(trash_c.0, trash_c.1,
                              color(0.82, 0.82, 0.84, a));
+        }
+        // Overlay drag-in di atas daftar terisi: banner tengah
+        // kotak, daftar tetap terlihat di sekelilingnya.
+        if drag_over && !self.full.shelf.is_empty() {
+            let label = if self.full.drop_count > 0 {
+                format!("Drop {} file{} here · Originals unchanged",
+                        self.full.drop_count,
+                        if self.full.drop_count == 1 { "" } else { "s" })
+            } else {
+                "Drop files here · Originals unchanged".to_string()
+            };
+            let bw = (self.measure_text(&label, 13.0, true) + 36.0)
+                .min(dw - 24.0);
+            let bx = dx + (dw - bw) / 2.0;
+            let by = dy + dh / 2.0 - 19.0;
+            self.rrect(bx, by, bw, 38.0, 19.0,
+                       color(0.10, 0.10, 0.11, a * 0.96));
+            self.rrect_stroke(bx, by, bw, 38.0, 19.0,
+                              color(1.0, 0.76, 0.20, a), 1.4);
+            self.txt_c(&label, bx, by + 11.0, bw, 13.0, true,
+                       (1.0, 1.0, 1.0), a);
         }
         // Ghost vacuum hapus satu baris: lurus ke trash, tanpa muter.
         let trash_c = (dx + dw - 23.0, dy + 23.0);
@@ -2997,6 +3767,32 @@ impl State {
                         color(0.36, 0.36, 0.84, send_a), true);
             self.txt_c("↑", x + w - 61.0, 28.0, 38.0, 17.0, true,
                        (1.0, 1.0, 1.0), send_a);
+            // Badge jumlah lampiran di tombol attach pill.
+            if !self.full.ai_attach.is_empty() {
+                let has_err = self.full.ai_attach.iter()
+                    .any(|att| self.attachment_error(att).is_some());
+                let bg = if has_err { (1.0, 0.27, 0.23) }
+                         else { (0.75, 0.35, 0.95) };
+                self.circle(x + 122.0 + slide, 23.0, 9.0,
+                            color(bg.0, bg.1, bg.2, a), true);
+                self.txt_c(&self.full.ai_attach.len().to_string(),
+                           x + 113.0 + slide, 17.0, 18.0, 10.5, true,
+                           (1.0, 1.0, 1.0), a);
+            }
+            if self.full.drop_route == 2 {
+                self.rrect(x + 14.0 + slide, 8.0, w - 28.0, 62.0, 20.0,
+                           color(0.75, 0.35, 0.95, a * 0.16));
+                self.rrect_stroke(x + 14.0 + slide, 8.0, w - 28.0, 62.0,
+                                  20.0, color(0.75, 0.35, 0.95, a), 1.6);
+                let label = if self.full.drop_count > 0 {
+                    format!("Drop {} file{} to attach", self.full.drop_count,
+                            if self.full.drop_count == 1 { "" } else { "s" })
+                } else {
+                    "Drop files to attach".to_string()
+                };
+                self.txt_c(&label, x + slide, 31.0, w, 14.0, true,
+                           (1.0, 1.0, 1.0), a);
+            }
             return;
         }
         // Chat chrome preview.
@@ -3043,7 +3839,7 @@ impl State {
                          g[5].0, g[5].1, g[5].2, g[5].3, 9.0, a);
         let list_top = 110.0;
         // Pesan; empty = kosong (preview).
-        let tray_h = if self.full.ai_attach.is_some() { 44.0 } else { 0.0 };
+        let tray_h = if self.full.ai_attach.is_empty() { 0.0 } else { 44.0 };
         let list_bottom = self.h - 96.0 - tray_h;
         if !self.full.ai_msgs.is_empty() || self.full.ai_busy {
             unsafe {
@@ -3110,33 +3906,77 @@ impl State {
             }
             unsafe { self.rt.PopAxisAlignedClip(); }
         }
-        // Attachment staging tray.
-        if let Some(path) = self.full.ai_attach.clone() {
+        // Attachment tray multi-chip: scroll horizontal,
+        // thumbnail gambar / badge format, error merah per chip.
+        if !self.full.ai_attach.is_empty() {
             let ty = self.h - 132.0;
-            let name = std::path::Path::new(&path).file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone());
-            let ext = std::path::Path::new(&path).extension()
-                .map(|e| e.to_string_lossy().to_uppercase())
-                .unwrap_or_else(|| "FILE".into());
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            self.rrect(x + pad + slide, ty, 220.0, 38.0, 10.0,
-                       color(0.15, 0.15, 0.17, a));
-            self.rrect(x + pad + 4.0 + slide, ty + 4.0, 30.0, 30.0, 7.0,
-                       color(0.20, 0.20, 0.22, a));
-            self.txt_c(&truncate(&ext, 4), x + pad + 4.0 + slide, ty + 12.0,
-                       30.0, 9.0, true, (1.0, 1.0, 1.0), a);
-            self.txt(&truncate(&name, 24), x + pad + 42.0 + slide, ty + 5.0,
-                     140.0, 11.5, false, (0.93, 0.93, 0.95), a);
-            self.txt(&format!("{} KB", (size + 1023) / 1024),
-                     x + pad + 42.0 + slide, ty + 21.0, 140.0, 10.0, false,
-                     GREY, a);
-            self.pressable(x + pad + 194.0 + slide, ty + 5.0, 28.0, 28.0,
-                           14.0, (1.0, 0.27, 0.23));
-            self.circle(x + pad + 204.0 + slide, ty + 19.0, 10.0,
-                        color(0.23, 0.23, 0.24, a), true);
-            self.txt_c("×", x + pad + 194.0 + slide, ty + 11.0, 20.0, 12.0,
-                       false, (1.0, 1.0, 1.0), a);
+            let rects = self.ai_tray_rects(x + slide, w);
+            let atts = self.full.ai_attach.clone();
+            unsafe {
+                self.rt.PushAxisAlignedClip(
+                    &rect(x + pad + slide, ty - 2.0, w - pad * 2.0, 42.0),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            for (att, (_, r, close)) in atts.iter().zip(rects.iter()) {
+                let err = self.attachment_error(att);
+                self.rrect(r.0, r.1, r.2, r.3, 10.0,
+                           color(0.15, 0.15, 0.17, a));
+                if err.is_some() {
+                    self.rrect_stroke(r.0, r.1, r.2, r.3, 10.0,
+                                      color(1.0, 0.27, 0.23, a), 1.4);
+                }
+                // Thumbnail / badge format 30x30.
+                self.rrect(r.0 + 4.0, r.1 + 4.0, 30.0, 30.0, 7.0,
+                           color(0.20, 0.20, 0.22, a));
+                if !self.draw_attachment_thumb(att, r.0 + 4.0, r.1 + 4.0,
+                                               30.0, 30.0, a) {
+                    self.txt_c(att.kind.label(), r.0 + 4.0, r.1 + 13.0,
+                               30.0, 8.5, true, (1.0, 1.0, 1.0), a);
+                }
+                if err.is_some() {
+                    self.circle(r.0 + 34.0, r.1 + 4.0, 7.0,
+                                color(1.0, 0.27, 0.23, a), true);
+                    self.txt_c("!", r.0 + 27.0, r.1 - 1.0, 14.0, 10.0,
+                               true, (1.0, 1.0, 1.0), a);
+                }
+                self.txt(&self.ellipsize(&att.name, 11.5, false, 78.0),
+                         r.0 + 40.0, r.1 + 5.0, 78.0, 11.5, false,
+                         (0.93, 0.93, 0.95), a);
+                let second = match &err {
+                    Some(e) => self.ellipsize(e, 9.5, false, 78.0),
+                    None => crate::attachments::format_size(att.size),
+                };
+                self.txt(&second, r.0 + 40.0, r.1 + 21.0, 78.0, 9.5,
+                         false,
+                         if err.is_some() { (1.0, 0.55, 0.52) } else { GREY },
+                         a);
+                self.pressable(close.0, close.1, close.2, close.3, 14.0,
+                               (1.0, 0.27, 0.23));
+                self.circle(close.0 + 14.0, close.1 + 14.0, 10.0,
+                            color(0.23, 0.23, 0.24, a), true);
+                self.txt_c("×", close.0 + 4.0, close.1 + 7.0, 20.0, 12.0,
+                           false, (1.0, 1.0, 1.0), a);
+            }
+            unsafe { self.rt.PopAxisAlignedClip(); }
+            // Scrollbar tipis + hitungan bila tray overflow.
+            let content_w = atts.len() as f32 * 156.0 - 8.0;
+            let view_w = w - pad * 2.0;
+            if content_w > view_w {
+                let track_w = view_w - 44.0;
+                let thumb_w = (track_w * view_w / content_w).max(36.0);
+                let max_scroll = content_w - view_w;
+                let frac = self.full.ai_attach_scroll.clamp(0.0, max_scroll)
+                    / max_scroll;
+                self.rrect(x + pad + slide, ty + 40.0, track_w, 3.0, 1.5,
+                           color(1.0, 1.0, 1.0, a * 0.12));
+                self.rrect(x + pad + slide + (track_w - thumb_w) * frac,
+                           ty + 40.0, thumb_w, 3.0, 1.5,
+                           color(0.75, 0.35, 0.95, a * 0.85));
+                self.txt_r(&format!("{}/{}", atts.len(),
+                                    crate::attachments::MAX_ATTACHMENTS),
+                           x + w - pad - 40.0 + slide, ty + 38.0, 40.0,
+                           10.0, false, GREY, a);
+            }
         }
         // Form: attach + input pill + translate/search/expand + send.
         self.ai_icon_btn("📎", g[8], a);
@@ -3154,8 +3994,10 @@ impl State {
                    (1.0, 1.0, 1.0), send_a);
         // Footer: provider label + Copy/New chat pill.
         let foot_y = self.h - 40.0;
-        self.txt(&format!("{} · Enter to ask a follow-up",
-                          PROVIDERS[self.full.ai_provider]),
+        self.txt(&format!("{} · Enter to ask a follow-up{}",
+                          PROVIDERS[self.full.ai_provider],
+                          if self.full.ai_attach.is_empty() { "" }
+                          else { " · max 10 files, 20 MB" }),
                  x + pad + slide, foot_y + 6.0, 300.0, 12.5, false, GREY, a);
         let copied = now_tick() < self.full.ai_copied_until;
         self.btn(if copied { "Copied" } else { "Copy" },
@@ -3163,6 +4005,22 @@ impl State {
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
         self.btn("New chat", x + w - pad - 96.0 + slide, foot_y, 96.0, 30.0,
                  (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        // Overlay drag-in Ask AI: zona composer/tray menyala.
+        if self.full.drop_route == 2 {
+            let oy = self.h - 140.0;
+            self.rrect(x + 22.0 + slide, oy, w - 44.0, 96.0, 18.0,
+                       color(0.75, 0.35, 0.95, a * 0.14));
+            self.rrect_stroke(x + 22.0 + slide, oy, w - 44.0, 96.0, 18.0,
+                              color(0.75, 0.35, 0.95, a), 1.6);
+            let label = if self.full.drop_count > 0 {
+                format!("Drop {} file{} to attach", self.full.drop_count,
+                        if self.full.drop_count == 1 { "" } else { "s" })
+            } else {
+                "Drop files to attach".to_string()
+            };
+            self.txt_c(&label, x + slide, oy + 14.0, w, 14.0, true,
+                       (1.0, 1.0, 1.0), a);
+        }
         // Chooser sheet mockup v2: provider segmented, model
         // list, API key + Save. Overlay di bawah header.
         if self.full.ai_key_open {
@@ -3518,6 +4376,19 @@ impl State {
         let x = (WIN_W as f32 - self.w) / 2.0;
         let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
         let (mx, my) = self.full.mouse;
+        // Wheel di atas tray lampiran = scroll tray horizontal.
+        if self.page == 5 && self.full.ai_chat
+            && !self.full.ai_attach.is_empty()
+            && my >= self.h - 134.0 && my <= self.h - 88.0
+            && mx >= x + 34.0 && mx <= x + self.w - 34.0 {
+            let content_w = self.full.ai_attach.len() as f32 * 156.0 - 8.0;
+            let max_scroll = (content_w - (self.w - 68.0)).max(0.0);
+            self.full.ai_attach_scroll =
+                (self.full.ai_attach_scroll - delta / 120.0 * 62.0)
+                    .clamp(0.0, max_scroll);
+            self.full.needs_draw = true;
+            return;
+        }
         if my >= dy && my <= dy + 58.0 && mx >= dx && mx <= dx + dock_w && self.page != 5 {
             self.full.dock_scroll = (self.full.dock_scroll - delta / 120.0 * 62.0).max(0.0);
         } else if self.page == 0 && self.lyrics_on
@@ -3546,6 +4417,20 @@ impl State {
         let x = (WIN_W as f32 - self.w) / 2.0;
         let (dx, dy, dock_w) = self.dock_geom(x, self.w, self.h);
         let (mx, my) = self.full.mouse;
+        // Swipe horizontal di atas tray = scroll tray, bukan
+        // ganti halaman.
+        if self.page == 5 && self.full.ai_chat
+            && !self.full.ai_attach.is_empty()
+            && my >= self.h - 134.0 && my <= self.h - 88.0
+            && mx >= x + 34.0 && mx <= x + self.w - 34.0 {
+            let content_w = self.full.ai_attach.len() as f32 * 156.0 - 8.0;
+            let max_scroll = (content_w - (self.w - 68.0)).max(0.0);
+            self.full.ai_attach_scroll =
+                (self.full.ai_attach_scroll + delta / 120.0 * 62.0)
+                    .clamp(0.0, max_scroll);
+            self.full.needs_draw = true;
+            return;
+        }
         if self.page != 5 && my >= dy && my <= dy + 58.0
             && mx >= dx && mx <= dx + dock_w {
             self.full.dock_scroll =
@@ -4591,17 +5476,46 @@ impl State {
             return true;
         }
         if hitr(g[7]) {
-            // Clear: kosongkan chat, tetap di chat (beda New chat).
+            // Clear: kosongkan chat, tetap di chat (beda New
+            // chat). Tray lampiran tidak ikut terhapus.
+            if self.full.ai_busy {
+                self.toast("Ask AI is sending",
+                           "Wait for the reply first.");
+                return true;
+            }
             self.full.ai_msgs.clear();
+            self.full.ai_failed_bubble = None;
             self.full.page_scroll = 0.0;
             return true;
         }
-        // Tray lampiran: X hapus staging.
-        if self.full.ai_attach.is_some() {
-            let ty = self.h - 132.0;
-            if (cx - (x + 34.0 + 204.0)).hypot(cy - (ty + 19.0)) <= 14.0 {
-                self.full.ai_attach = None;
-                return true;
+        // Tray multi-lampiran: x hapus satu chip, badan chip
+        // error menjelaskan masalahnya. Terkunci saat kirim.
+        if !self.full.ai_attach.is_empty() {
+            let rects = self.ai_tray_rects(x, w);
+            for (id, chip, close) in rects {
+                if hitr(close) {
+                    if self.full.ai_busy {
+                        self.toast("Ask AI is sending",
+                                   "Attachments unlock after the reply.");
+                    } else {
+                        self.remove_attachment(id);
+                    }
+                    return true;
+                }
+                if hitr(chip) {
+                    if let Some(att) = self.full.ai_attach.iter()
+                        .find(|a| a.id == id).cloned() {
+                        if let Some(err) = self.attachment_error(&att) {
+                            self.toast(&att.name, &err);
+                        } else {
+                            self.toast(&att.name, &format!(
+                                "{} · {} · ready to send",
+                                att.kind.label(),
+                                crate::attachments::format_size(att.size)));
+                        }
+                    }
+                    return true;
+                }
             }
         }
         if hitr(g[8]) {
@@ -4628,10 +5542,18 @@ impl State {
             return true;
         }
         if hit(cx, cy, x + w - 34.0 - 96.0, foot_y, 96.0, 30.0) {
+            if self.full.ai_busy {
+                self.toast("Ask AI is sending",
+                           "Wait for the reply first.");
+                return true;
+            }
             // New chat: bersih total + balik pill.
             self.full.ai_msgs.clear();
             self.full.ai_input.clear();
-            self.full.ai_attach = None;
+            self.full.ai_attach.clear();
+            self.full.ai_attach_scroll = 0.0;
+            self.full.ai_failed_bubble = None;
+            self.attach_bmps.clear();
             self.full.ai_chat = false;
             self.full.page_scroll = 0.0;
             self.hover_hold_w = 720.0;
@@ -4882,14 +5804,24 @@ impl State {
         if self.full.focus == "note" && self.note_key(vk, ctrl, shift) {
             return;
         }
-        // Ctrl+V paste di field teks / OCR
+        // Ctrl+V: OCR page = OCR; Ask AI input = file/gambar
+        // clipboard jadi lampiran, teks jadi teks (newline
+        // jadi spasi supaya paste tidak mengirim di tengah);
+        // field lain seperti lama.
         if ctrl && vk == 0x56 {
-            if self.page == 9 {
+            if self.page == 9 && self.full.focus != "ai" {
                 self.ocr_paste();
+            } else if self.page == 5 && self.full.focus == "ai"
+                && self.paste_ai_clipboard() {
+                // tertangani sebagai lampiran
             } else if let Some(t) = clip_get() {
                 for ch in t.chars().take(4000) {
-                    if ch == '\n' {
-                        self.full_key(0x0D);
+                    if ch == '\n' || ch == '\r' {
+                        if self.full.focus == "ai" {
+                            self.full_char(' ' as u32);
+                        } else if ch == '\n' {
+                            self.full_key(0x0D);
+                        }
                     } else if (ch as u32) >= 32 {
                         self.full_char(ch as u32);
                     }
@@ -4975,6 +5907,12 @@ impl State {
         let mut paths: Vec<String> = Vec::new();
         unsafe {
             let hd = HDROP(hdrop as *mut std::ffi::c_void);
+            // OLE IDropTarget aktif = jalur utama; WM_DROPFILES
+            // yang ikut masuk tidak boleh menambah dua kali.
+            if self.drop_target.is_some() {
+                DragFinish(hd);
+                return;
+            }
             let count = DragQueryFileW(hd, 0xFFFFFFFF, None);
             for i in 0..count {
                 let len = DragQueryFileW(hd, i, None);
@@ -4987,37 +5925,24 @@ impl State {
             DragFinish(hd);
         }
         self.full.shelf_drag_over = false;
-        if self.page == 9 {
-            if let Some(path) = paths.first() {
-                self.ocr_file(&path.clone());
-            }
-        } else if self.page == 5 {
-            // Drop ke Ask AI: staging tray lampiran.
-            if let Some(path) = paths.into_iter().next() {
-                self.full.ai_attach = Some(path);
-                self.full.ai_chat = true;
-            }
-        } else {
-            // Shelf: unshift urutan drop, dedupe, cap 30,
-            // pulse sukses + drop-in stagger 70ms.
-            let mut added = 0usize;
-            for path in paths.into_iter().rev() {
-                if !self.full.shelf.contains(&path) {
-                    self.full.shelf.insert(0, path);
-                    added += 1;
-                }
-            }
-            self.full.shelf.truncate(30);
-            if added > 0 {
-                self.full.shelf_success_at = now_tick();
-                self.full.shelf_new_at = now_tick();
-                self.full.shelf_new_count = added;
-                self.full.shelf_scroll = 0.0;
-            }
-            self.full.save();
-            self.goto(3);
-            self.expanded = true;
+        self.full.drop_route = 0;
+        self.full.drop_count = 0;
+        if paths.is_empty() {
+            self.toast("Could not add files",
+                       "No files were received. Originals unchanged.");
+            return;
         }
+        let route = if self.expanded && self.page == 5
+            && !self.full.all_open {
+            2
+        } else if self.expanded && self.page == 9
+            && !self.full.all_open {
+            3
+        } else {
+            1
+        };
+        self.expanded = true;
+        self.drop_paths_route(paths, route);
         self.full.needs_draw = true;
     }
 }
@@ -5105,20 +6030,10 @@ impl State {
 
     pub fn send_ai(&mut self) {
         if self.full.ai_busy {
+            self.toast("Ask AI is sending",
+                       "Wait for the reply, then send again.");
             return;
         }
-        if let Some(path) = self.full.ai_attach.take() {
-            self.send_ai_attached(&path);
-            return;
-        }
-        let prompt = self.full.ai_input.trim().to_string();
-        if prompt.is_empty() {
-            return;
-        }
-        self.full.ai_input.clear();
-        self.full.ai_chat = true;
-        self.full.ai_msgs.push((true, prompt.clone()));
-        self.full.page_scroll = f32::MAX / 2.0;
         let provider = self.full.ai_provider;
         let model = if self.full.ai_model.trim().is_empty() {
             DEFAULT_MODELS[provider].to_string()
@@ -5126,22 +6041,118 @@ impl State {
             self.full.ai_model.trim().to_string()
         };
         let key = self.full.ai_key.trim().to_string();
-        if provider != 3 && key.is_empty() {
-            self.full.ai_msgs.push((false,
-                "Add an API key above to start. It is stored only on this PC.".into()));
+        let user_prompt = self.full.ai_input.trim().to_string();
+        let (sendable, retained) =
+            crate::attachments::sendable_ids(&self.full.ai_attach, provider);
+        if user_prompt.is_empty() && sendable.is_empty() {
+            let first_bad = self.full.ai_attach.iter()
+                .find(|a| retained.contains(&a.id)).cloned();
+            if let Some(att) = first_bad {
+                let err = self.attachment_error(&att)
+                    .unwrap_or_else(|| "Cannot be sent".into());
+                self.full.ai_chat = true;
+                self.toast(&att.name, &err);
+            }
             return;
         }
+        self.full.ai_chat = true;
+        if provider != 3 && key.is_empty() {
+            self.full.ai_msgs.push((false,
+                "Add an API key above to start. It is stored only on this PC. Attachments stay in the tray.".into()));
+            self.full.page_scroll = f32::MAX / 2.0;
+            self.full.needs_draw = true;
+            return;
+        }
+        if key.contains('\r') || key.contains('\n') {
+            self.full.ai_msgs.push((false,
+                "That API key contains a line break. Paste it again without spaces or new lines. Attachments stay in the tray.".into()));
+            self.full.page_scroll = f32::MAX / 2.0;
+            self.full.needs_draw = true;
+            return;
+        }
+        let prompt = if user_prompt.is_empty() {
+            "Please review the attached file(s).".to_string()
+        } else {
+            user_prompt.clone()
+        };
+        // Lampiran tidak valid/tidak didukung provider tetap
+        // di tray dan disebut eksplisit, tidak dibuang diam.
+        if !retained.is_empty() {
+            let names: Vec<String> = self.full.ai_attach.iter()
+                .filter(|a| retained.contains(&a.id))
+                .map(|a| a.name.clone()).collect();
+            self.toast(
+                &format!("{} attachment{} not sent", retained.len(),
+                         if retained.len() == 1 { "" } else { "s" }),
+                &format!("{} stays in the tray. Remove or switch provider, then send again.",
+                         names.join(", ")));
+        }
+        let sent_atts: Vec<crate::attachments::AiAttachment> =
+            self.full.ai_attach.iter()
+                .filter(|a| sendable.contains(&a.id)).cloned().collect();
+        let mut bubble = prompt.clone();
+        for att in &sent_atts {
+            bubble += &format!("\n📎 {}", att.name);
+        }
+        // Retry sesudah gagal dengan prompt sama memakai ulang
+        // bubble user yang sama (error lama dibuang), bukan
+        // menduplikasi percakapan.
+        let reuse = self.full.ai_failed_bubble.filter(|&idx| {
+            idx < self.full.ai_msgs.len()
+                && self.full.ai_msgs[idx].0
+                && (self.full.ai_msgs[idx].1 == bubble
+                    || self.full.ai_msgs[idx].1.starts_with(&prompt))
+        });
+        let history: Vec<(bool, String)> = if self.full.on("aiKeepHistory") {
+            let upto = reuse.unwrap_or(self.full.ai_msgs.len());
+            self.full.ai_msgs[..upto].iter().rev().take(12)
+                .rev().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let bubble_idx = if let Some(idx) = reuse {
+            self.full.ai_msgs.truncate(idx + 1);
+            self.full.ai_msgs[idx].1 = bubble;
+            idx
+        } else {
+            self.full.ai_msgs.push((true, bubble));
+            self.full.ai_msgs.len() - 1
+        };
+        self.full.ai_failed_bubble = None;
+        self.full.page_scroll = f32::MAX / 2.0;
         self.full.ai_busy = true;
-        let keep = if self.full.on("aiKeepHistory") { 12 } else { 1 };
-        let history: Vec<(bool, String)> = self.full.ai_msgs.iter()
-            .rev().take(keep).rev().cloned().collect();
+        let send_id = self.full.ai_send_next_id;
+        self.full.ai_send_next_id += 1;
+        self.full.ai_pending = Some(PendingAiSend {
+            send_id,
+            ids: sendable.clone(),
+            prompt: user_prompt.clone(),
+            bubble: bubble_idx,
+        });
         let tx = self.full.ai_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(ai_request(provider, &model, &key, &history));
+            let outcome = match prepare_attachments(&sent_atts, provider) {
+                Ok(prepared) => AiOutcome {
+                    send_id,
+                    ids: sendable.clone(),
+                    prompt: user_prompt.clone(),
+                    error_id: None,
+                    result: ai_request_multimodal(
+                        provider, &model, &key, &history, &prompt,
+                        &prepared),
+                },
+                Err((error_id, message)) => AiOutcome {
+                    send_id,
+                    ids: sendable.clone(),
+                    prompt: user_prompt.clone(),
+                    error_id,
+                    result: Err(message),
+                },
+            };
+            let _ = tx.send(outcome);
         });
         self.full.needs_draw = true;
     }
-
     pub fn do_translate(&mut self) {
         let text = self.full.tr_in.trim().to_string();
         if text.is_empty() || self.full.tr_busy {
@@ -5264,6 +6275,7 @@ impl State {
     /* Dipanggil tiap tick dari step utama. */
     pub fn full_step(&mut self, hwnd: HWND, dt: f32) {
         let now = now_tick();
+        self.update_step();
         // Animasi Shelf: vacuum clear selesai -> kosongkan;
         // ghost kedaluwarsa dibuang; selama animasi redraw terus.
         if let Some(start) = self.full.shelf_clear_at {
@@ -5351,10 +6363,62 @@ impl State {
             self.full.needs_draw = true;
         }
         while let Ok(out) = self.full.ai_rx.try_recv() {
+            let pending = self.full.ai_pending.take();
+            let matches = pending.as_ref()
+                .map(|p| p.send_id == out.send_id).unwrap_or(false);
+            if !matches {
+                // Hasil basi (chat dibersihkan dsb): jangan
+                // mengubah tray/input kiriman yang lebih baru.
+                if pending.is_some() {
+                    self.full.ai_pending = pending;
+                }
+                continue;
+            }
             self.full.ai_busy = false;
-            match out {
-                Ok(text) => self.full.ai_msgs.push((false, text)),
-                Err(e) => self.full.ai_msgs.push((false, e)),
+            match out.result {
+                Ok(text) => {
+                    // Sukses saja yang membersihkan tray (id
+                    // terkirim) + prompt yang belum berubah.
+                    for id in &out.ids {
+                        self.full.ai_attach.retain(|a| a.id != *id);
+                        self.attach_bmps.remove(id);
+                    }
+                    let content_w = if self.full.ai_attach.is_empty() {
+                        0.0
+                    } else {
+                        self.full.ai_attach.len() as f32 * 156.0 - 8.0
+                    };
+                    self.full.ai_attach_scroll = self.full.ai_attach_scroll
+                        .clamp(0.0, (content_w - (FULL_W - 68.0)).max(0.0));
+                    if self.full.ai_input.trim() == out.prompt
+                        || self.full.ai_input.trim().is_empty() {
+                        self.full.ai_input.clear();
+                    }
+                    self.full.ai_failed_bubble = None;
+                    self.full.ai_msgs.push((false, text));
+                }
+                Err(e) => {
+                    // Gagal: tray + prompt tetap untuk retry;
+                    // chip penyebab ditandai bila diketahui.
+                    if let Some(id) = out.error_id {
+                        if let Some(att) = self.full.ai_attach.iter_mut()
+                            .find(|a| a.id == id) {
+                            att.error = Some(e.clone());
+                        }
+                        if let Some(pos) = self.full.ai_attach.iter()
+                            .position(|a| a.id == id) {
+                            self.full.ai_attach_scroll =
+                                (pos as f32 * 156.0)
+                                    .min((self.full.ai_attach.len() as f32
+                                        * 156.0 - 8.0
+                                        - (FULL_W - 68.0)).max(0.0));
+                        }
+                    }
+                    if let Some(p) = &pending {
+                        self.full.ai_failed_bubble = Some(p.bubble);
+                    }
+                    self.full.ai_msgs.push((false, e));
+                }
             }
             self.full.page_scroll = f32::MAX / 2.0;
             self.full.needs_draw = true;
@@ -5781,6 +6845,11 @@ impl State {
             out += &format!("\"set_{k}\": {}", if *v { 1 } else { 0 });
         }
         for (k, v) in &self.full.val {
+            // Update bookkeeping is machine/version specific:
+            // never restore a stale downloaded-installer path.
+            if k.starts_with("update") || k == "lastRunVersion" {
+                continue;
+            }
             if !first { out += ", "; }
             first = false;
             out += &format!("\"val_{k}\": \"{}\"", json_escape(v));
@@ -5812,6 +6881,9 @@ pub fn json_array_first(json: &str, key: &str) -> Option<f32> {
 
 pub fn ai_request(provider: usize, model: &str, key: &str,
                   history: &[(bool, String)]) -> std::result::Result<String, String> {
+    if key.contains('\r') || key.contains('\n') {
+        return Err("That API key contains a line break. Paste it again without spaces or new lines.".into());
+    }
     match provider {
         0 => {
             // Gemini
@@ -5822,7 +6894,7 @@ pub fn ai_request(provider: usize, model: &str, key: &str,
                     if *is_user { "user" } else { "model" }, json_escape(msg));
             }
             let body = format!("{{\"contents\":[{parts}]}}");
-            let path = format!("/v1beta/models/{model}:generateContent");
+            let path = format!("/v1beta/models/{}:generateContent", url_encode(model));
             let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
             let json = https_post("generativelanguage.googleapis.com", &path,
                                   &headers, &body)
@@ -6038,12 +7110,15 @@ pub fn windows_ocr(bytes: &[u8]) -> std::result::Result<String, String> {
 
 pub fn ai_vision(provider: usize, model: &str, key: &str,
                  b64: &str, mime: &str) -> std::result::Result<String, String> {
+    if key.contains('\r') || key.contains('\n') {
+        return Err("That API key contains a line break. Paste it again without spaces or new lines.".into());
+    }
     let prompt = "Read all text in this image exactly. Reply with only the text.";
     match provider {
         0 => {
             let body = format!(
                 "{{\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":\"{prompt}\"}},{{\"inline_data\":{{\"mime_type\":\"{mime}\",\"data\":\"{b64}\"}}}}]}}]}}");
-            let path = format!("/v1beta/models/{model}:generateContent");
+            let path = format!("/v1beta/models/{}:generateContent", url_encode(model));
             let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
             let json = https_post("generativelanguage.googleapis.com", &path,
                                   &headers, &body)
@@ -6195,6 +7270,752 @@ pub fn parse_ics_time(v: &str) -> Option<i64> {
     Some(days_from_civil(y, m, d) * 1440 + hh * 60 + mm + offset)
 }
 
+/* ================= Auto-update =================
+   Sumber hanya release resmi GitHub radalss/notch-native.
+   Download tidak pernah auto-jalan; install hanya klik
+   eksplisit sesudah size + SHA-256 terverifikasi. */
+
+pub fn update_notes_short(notes: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in notes.lines() {
+        let mut line = raw.trim().trim_start_matches('#').trim()
+            .trim_start_matches(['-', '*']).trim().to_string();
+        line = line.replace("**", "").replace('`', "");
+        if line.is_empty() || line.starts_with("http") {
+            continue;
+        }
+        lines.push(line);
+        if lines.len() >= 5 {
+            break;
+        }
+    }
+    let mut out = lines.join("\n");
+    if out.chars().count() > 520 {
+        out = out.chars().take(517).collect::<String>() + "…";
+    }
+    out
+}
+
+fn update_now_display() -> String {
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November",
+        "December",
+    ];
+    let (y, m, d, hh, mm) = today_ymd();
+    format!("{d} {} {y}, {hh:02}:{mm:02}",
+            MONTHS[((m - 1).clamp(0, 11)) as usize])
+}
+
+fn update_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn updates_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("APPDATA"))
+        .unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&base).join("NotchNative").join("updates")
+}
+
+fn github_host_allowed(host: &str) -> bool {
+    matches!(host,
+        "api.github.com" | "github.com"
+        | "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com")
+}
+
+fn parse_https_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h.to_string(), format!("/{p}")),
+        None => (rest.to_string(), "/".to_string()),
+    };
+    if host.is_empty() || host.contains('@') || host.contains(':') {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), path))
+}
+
+fn resolve_redirect(current: &str, location: &str) -> Option<String> {
+    if location.starts_with("https://") {
+        return Some(location.to_string());
+    }
+    let (host, path) = parse_https_url(current)?;
+    if let Some(rest) = location.strip_prefix("//") {
+        return Some(format!("https://{rest}"));
+    }
+    if location.starts_with('/') {
+        return Some(format!("https://{host}{location}"));
+    }
+    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    Some(format!("https://{host}{dir}/{location}"))
+}
+
+struct GithubResponse {
+    session: *mut std::ffi::c_void,
+    conn: *mut std::ffi::c_void,
+    req: *mut std::ffi::c_void,
+    status: u32,
+    location: Option<String>,
+    content_length: Option<u64>,
+}
+impl Drop for GithubResponse {
+    fn drop(&mut self) {
+        use windows::Win32::Networking::WinHttp::WinHttpCloseHandle;
+        unsafe {
+            if !self.req.is_null() { let _ = WinHttpCloseHandle(self.req); }
+            if !self.conn.is_null() { let _ = WinHttpCloseHandle(self.conn); }
+            if !self.session.is_null() {
+                let _ = WinHttpCloseHandle(self.session);
+            }
+        }
+    }
+}
+
+fn github_open(url: &str) -> std::result::Result<GithubResponse, String> {
+    use windows::Win32::Networking::WinHttp::*;
+    let (host, path) = parse_https_url(url)
+        .ok_or("Update URL is not valid HTTPS.")?;
+    if !github_host_allowed(&host) {
+        return Err(format!("Refused update host {host}."));
+    }
+    unsafe {
+        let ua = format!("NotchIsland/{}", crate::VERSION);
+        let ua_w: Vec<u16> = ua.encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        let session = WinHttpOpen(PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, None, None, 0);
+        if session.is_null() {
+            return Err("Could not start the update check. Check your connection.".into());
+        }
+        let _ = WinHttpSetTimeouts(session, 8000, 8000, 8000, 30000);
+        let host_w: Vec<u16> = host.encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        if conn.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("Could not reach GitHub. Check your connection.".into());
+        }
+        let path_w: Vec<u16> = path.encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        let req = WinHttpOpenRequest(conn, w!("GET"),
+            PCWSTR(path_w.as_ptr()), None, None,
+            std::ptr::null(), WINHTTP_FLAG_SECURE);
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("Could not reach GitHub. Check your connection.".into());
+        }
+        // Redirect manual: host tujuan divalidasi ulang.
+        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
+        let _ = WinHttpSetOption(Some(req),
+            WINHTTP_OPTION_REDIRECT_POLICY, Some(&never));
+        let headers = "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+        let headers_w: Vec<u16> = headers.encode_utf16().collect();
+        let sent = WinHttpSendRequest(req, Some(&headers_w),
+            None, 0, 0, 0);
+        if sent.is_err()
+            || WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("Could not reach GitHub. Check your connection.".into());
+        }
+        let mut status = 0u32;
+        let mut len = 4u32;
+        let mut index = 0u32;
+        let _ = WinHttpQueryHeaders(req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            None, Some(&mut status as *mut u32 as *mut std::ffi::c_void),
+            &mut len, &mut index);
+        let mut content_length = None;
+        let mut cl = 0u32;
+        let mut len2 = 4u32;
+        let mut index2 = 0u32;
+        if WinHttpQueryHeaders(req,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            None, Some(&mut cl as *mut u32 as *mut std::ffi::c_void),
+            &mut len2, &mut index2).is_ok() {
+            content_length = Some(cl as u64);
+        }
+        let mut location = None;
+        let mut loc_len = 0u32;
+        let mut loc_index = 0u32;
+        let _ = WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION,
+            None, None, &mut loc_len, &mut loc_index);
+        if loc_len > 0 && loc_len < 16_384 {
+            let mut buf = vec![0u16; (loc_len as usize / 2) + 1];
+            let mut got_len = loc_len;
+            let mut got_index = 0u32;
+            if WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION,
+                None, Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                &mut got_len, &mut got_index).is_ok() {
+                let units = (got_len as usize / 2).min(buf.len());
+                let text = String::from_utf16_lossy(&buf[..units]);
+                location = Some(text.trim_end_matches('\0').to_string());
+            }
+        }
+        Ok(GithubResponse {
+            session, conn, req, status, location, content_length,
+        })
+    }
+}
+
+fn github_status_error(status: u32) -> String {
+    match status {
+        403 | 429 => "GitHub rate limit reached. Try again later.".into(),
+        404 => "No stable Notch Island release was found on GitHub.".into(),
+        500..=599 => format!("GitHub returned an error ({status}). Try again later."),
+        _ => format!("GitHub returned an error ({status})."),
+    }
+}
+
+fn github_read_chunk(resp: &GithubResponse, buf: &mut [u8])
+    -> std::result::Result<usize, String> {
+    use windows::Win32::Networking::WinHttp::*;
+    unsafe {
+        let mut avail = 0u32;
+        if WinHttpQueryDataAvailable(resp.req, &mut avail).is_err() {
+            return Err("The GitHub download was interrupted.".into());
+        }
+        if avail == 0 {
+            return Ok(0);
+        }
+        let want = (avail as usize).min(buf.len()) as u32;
+        let mut read = 0u32;
+        if WinHttpReadData(resp.req,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            want, &mut read).is_err() {
+            return Err("The GitHub download was interrupted.".into());
+        }
+        Ok(read as usize)
+    }
+}
+
+fn github_get_text(url: &str, max_bytes: usize)
+    -> std::result::Result<String, String> {
+    let mut current = url.to_string();
+    for _ in 0..6 {
+        let resp = github_open(&current)?;
+        if (300..400).contains(&resp.status) {
+            let Some(loc) = resp.location.clone() else {
+                return Err("GitHub sent a redirect without a destination.".into());
+            };
+            current = resolve_redirect(&current, &loc)
+                .ok_or("GitHub sent an invalid redirect.")?;
+            continue;
+        }
+        if resp.status != 200 {
+            return Err(github_status_error(resp.status));
+        }
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 16_384];
+        loop {
+            let n = github_read_chunk(&resp, &mut buf)?;
+            if n == 0 { break; }
+            bytes.extend_from_slice(&buf[..n]);
+            if bytes.len() > max_bytes {
+                return Err("The GitHub response was unexpectedly large.".into());
+            }
+        }
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Err("Too many redirects from GitHub.".into())
+}
+
+fn github_check_latest()
+    -> std::result::Result<crate::update::ReleaseInfo, String> {
+    let json = github_get_text(
+        "https://api.github.com/repos/radalss/notch-native/releases/latest",
+        1024 * 1024)?;
+    let mut release = crate::update::parse_latest_release(&json)
+        .map_err(|e| format!("Could not read the latest GitHub release: {e}"))?;
+    // Checksum asset sebagai pembanding/cadangan digest API.
+    if let Some(url) = release.checksum_url.clone() {
+        if let Ok(text) = github_get_text(&url, 64 * 1024) {
+            if let Some(sum) = crate::update::parse_checksum_file(
+                &text, &release.asset_name) {
+                match &release.sha256 {
+                    Some(digest) if *digest != sum => {
+                        return Err("GitHub checksum sources disagree. Update was not downloaded.".into());
+                    }
+                    None => release.sha256 = Some(sum),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(release)
+}
+
+fn github_download_installer(
+    release: &crate::update::ReleaseInfo,
+    cancel: &std::sync::atomic::AtomicBool,
+    tx: &Sender<UpdateEvent>)
+    -> std::result::Result<(String, String), String> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    if release.asset_size == 0 {
+        return Err("GitHub did not report the installer size. Update was not downloaded.".into());
+    }
+    let Some(expected_sha) = release.sha256.clone() else {
+        return Err("No SHA-256 checksum is available for this release, so it was not downloaded.".into());
+    };
+    let dir = updates_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| "Could not create the updates folder.".to_string())?;
+    let final_path = dir.join(crate::update::installer_name(&release.version));
+    let part_path = dir.join(format!("{}.part",
+        crate::update::installer_name(&release.version)));
+    let _ = std::fs::remove_file(&part_path);
+    let result = (|| -> std::result::Result<(u64, String), String> {
+        let mut current = release.asset_url.clone();
+        let resp = loop {
+            let resp = github_open(&current)?;
+            if (300..400).contains(&resp.status) {
+                let Some(loc) = resp.location.clone() else {
+                    return Err("GitHub sent a redirect without a destination.".into());
+                };
+                current = resolve_redirect(&current, &loc)
+                    .ok_or("GitHub sent an invalid redirect.")?;
+                continue;
+            }
+            if resp.status != 200 {
+                return Err(github_status_error(resp.status));
+            }
+            break resp;
+        };
+        if let Some(cl) = resp.content_length {
+            if cl != release.asset_size {
+                return Err("The installer size from GitHub does not match the release. Download stopped.".into());
+            }
+        }
+        let mut file = std::fs::File::create(&part_path)
+            .map_err(|_| "Could not create the update file.".to_string())?;
+        let mut hasher = crate::update::Sha256::new();
+        let mut done = 0u64;
+        let mut last_sent = 0u64;
+        let mut buf = [0u8; 32_768];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Download cancelled.".into());
+            }
+            let n = github_read_chunk(&resp, &mut buf)?;
+            if n == 0 { break; }
+            done += n as u64;
+            if done > release.asset_size {
+                return Err("The download was larger than the GitHub release size. Download stopped.".into());
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(|_| "Could not write the update file.".to_string())?;
+            if done - last_sent >= 65_536 || done == release.asset_size {
+                last_sent = done;
+                let _ = tx.send(UpdateEvent::Progress(
+                    done, release.asset_size));
+            }
+        }
+        file.flush().map_err(|_| "Could not finish the update file.".to_string())?;
+        Ok((done, hasher.finish_hex()))
+    })();
+    let (done, sha) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e);
+        }
+    };
+    if done != release.asset_size {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("The download ended early. Nothing was installed.".into());
+    }
+    if sha != expected_sha {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("SHA-256 verification failed. The download was deleted and nothing was installed.".into());
+    }
+    let _ = std::fs::remove_file(&final_path);
+    std::fs::rename(&part_path, &final_path)
+        .map_err(|_| "Could not move the verified installer into place.".to_string())?;
+    Ok((final_path.to_string_lossy().into_owned(), sha))
+}
+
+fn sha256_file(path: &std::path::Path)
+    -> std::result::Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| "The downloaded installer could not be opened.".to_string())?;
+    let mut hasher = crate::update::Sha256::new();
+    let mut buf = [0u8; 32_768];
+    loop {
+        let n = file.read(&mut buf)
+            .map_err(|_| "The downloaded installer could not be read.".to_string())?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+impl State {
+    pub fn update_card_height(&self) -> f32 {
+        let mut h = 118.0;
+        h += self.wrap_height(&self.full.update_status, 460.0, 12.5, false)
+            .min(54.0);
+        if let Some(rel) = &self.full.update_release {
+            if crate::update::is_newer(&rel.version, crate::VERSION) {
+                h += 22.0;
+                let notes = update_notes_short(&rel.notes);
+                if !notes.is_empty() {
+                    h += self.wrap_height(&notes, 460.0, 12.0, false)
+                        .min(86.0) + 6.0;
+                }
+            }
+        }
+        if self.full.update_downloading {
+            h += 26.0;
+        }
+        h
+    }
+
+    /* Tombol update satu sumber draw+klik:
+       (action, label, rect, primary). */
+    pub fn update_buttons(&self, ry: f32)
+        -> Vec<(&'static str, String, (f32, f32, f32, f32), bool)> {
+        let by = ry + self.update_card_height() - 56.0;
+        let mut out: Vec<(&'static str, String,
+                          (f32, f32, f32, f32), bool)> = Vec::new();
+        let mut x = 283.0f32;
+        let mut push = |out: &mut Vec<(&'static str, String,
+                                       (f32, f32, f32, f32), bool)>,
+                        action: &'static str, label: &str,
+                        w: f32, primary: bool| {
+            out.push((action, label.to_string(), (x, by, w, 36.0), primary));
+            x += w + 8.0;
+        };
+        if self.full.update_downloading {
+            push(&mut out, "cancel", "Cancel download", 150.0, false);
+        } else if self.full.update_downloaded.is_some() {
+            push(&mut out, "install", "Install & restart", 150.0, true);
+            push(&mut out, "later", "Later", 76.0, false);
+            push(&mut out, "check",
+                 if self.full.update_checking { "Checking…" }
+                 else { "Check now" }, 104.0, false);
+        } else if self.full.update_release.as_ref()
+            .map(|r| crate::update::is_newer(&r.version, crate::VERSION))
+            .unwrap_or(false) {
+            push(&mut out, "download", "Download update", 150.0, true);
+            push(&mut out, "later", "Later", 76.0, false);
+            push(&mut out, "check",
+                 if self.full.update_checking { "Checking…" }
+                 else { "Check now" }, 104.0, false);
+        } else {
+            push(&mut out, "check",
+                 if self.full.update_checking { "Checking…" }
+                 else { "Check now" }, 116.0, true);
+        }
+        out
+    }
+
+    pub fn update_action(&mut self, action: &str) {
+        match action {
+            "check" => self.start_update_check(true),
+            "download" => self.start_update_download(),
+            "cancel" => {
+                self.full.update_cancel.store(
+                    true, std::sync::atomic::Ordering::Relaxed);
+                self.full.update_status = "Cancelling download…".into();
+            }
+            "later" => {
+                let version = self.full.value("updateDownloadedVersion");
+                let version = if !version.is_empty() {
+                    version
+                } else {
+                    self.full.update_release.as_ref()
+                        .map(|r| r.version.clone()).unwrap_or_default()
+                };
+                if !version.is_empty() {
+                    self.full.val.insert(
+                        "updateDismissedVersion".into(), version.clone());
+                    self.full.update_status = format!(
+                        "Update v{version} postponed. It stays available here.");
+                    self.full.save();
+                }
+            }
+            "install" => self.install_downloaded_update(),
+            _ => {}
+        }
+        self.full.needs_draw = true;
+    }
+
+    pub fn start_update_check(&mut self, manual: bool) {
+        if self.full.update_checking || self.full.update_downloading {
+            return;
+        }
+        self.full.update_checking = true;
+        self.full.update_status =
+            "Checking GitHub for the latest stable release…".into();
+        self.full.needs_draw = true;
+        let tx = self.full.update_tx.clone();
+        std::thread::spawn(move || {
+            let result = github_check_latest();
+            let _ = tx.send(UpdateEvent::Checked(result, manual));
+        });
+    }
+
+    pub fn start_update_download(&mut self) {
+        if self.full.update_downloading || self.full.update_checking {
+            return;
+        }
+        let Some(release) = self.full.update_release.clone() else {
+            self.full.update_status =
+                "Check for updates first.".into();
+            return;
+        };
+        if !crate::update::is_newer(&release.version, crate::VERSION) {
+            self.full.update_status = format!(
+                "You are up to date (v{}).", crate::VERSION);
+            return;
+        }
+        if self.full.update_downloaded.is_some()
+            && self.full.value("updateDownloadedVersion") == release.version {
+            self.full.update_status = format!(
+                "Update v{} is already downloaded and verified. Ready to install.",
+                release.version);
+            return;
+        }
+        self.full.update_downloading = true;
+        self.full.update_progress = 0.0;
+        self.full.update_cancel.store(
+            false, std::sync::atomic::Ordering::Relaxed);
+        self.full.update_status = format!(
+            "Downloading Notch Island v{} from GitHub…",
+            release.version);
+        self.full.needs_draw = true;
+        let cancel = self.full.update_cancel.clone();
+        let tx = self.full.update_tx.clone();
+        std::thread::spawn(move || {
+            let result = github_download_installer(&release, &cancel, &tx);
+            let _ = tx.send(UpdateEvent::Downloaded(result));
+        });
+    }
+
+    pub fn install_downloaded_update(&mut self) {
+        let Some(path_text) = self.full.update_downloaded.clone() else {
+            self.full.update_status =
+                "Download the update first.".into();
+            return;
+        };
+        let version = self.full.value("updateDownloadedVersion");
+        let expected_sha = self.full.value("updateDownloadedSha256");
+        let path = std::path::PathBuf::from(&path_text);
+        if !crate::update::is_newer(&version, crate::VERSION)
+            || expected_sha.len() != 64 || !path.is_file() {
+            self.full.update_status =
+                "The downloaded installer is missing or no longer valid. Download it again.".into();
+            self.full.update_downloaded = None;
+            return;
+        }
+        match sha256_file(&path) {
+            Ok(sha) if sha == expected_sha => {}
+            Ok(_) => {
+                self.full.update_status =
+                    "SHA-256 verification failed before install. Nothing was installed.".into();
+                return;
+            }
+            Err(e) => {
+                self.full.update_status = e;
+                return;
+            }
+        }
+        // Simpan semua state sebelum installer mengganti exe.
+        // Installer per-user tidak menyentuh %APPDATA% data.
+        self.full.save();
+        save_state(self.water_ml, &self.todos);
+        save_history(&self.history);
+        // Launch tertunda 2 detik lewat PowerShell helper:
+        // proses ini harus benar-benar keluar dulu supaya exe
+        // tidak terkunci saat installer menimpanya dan mutex
+        // single-instance sudah lepas saat /RELAUNCH jalan.
+        // Thread internal tidak bisa dipakai (ikut mati saat
+        // proses keluar). Path di-escape untuk string PS.
+        let ps_path = path_text.replace('\'', "''");
+        let helper = format!(
+            "Start-Sleep -Seconds 2; Start-Process -FilePath '{ps_path}' -ArgumentList '/S','/RELAUNCH'");
+        let launched = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden",
+                   "-Command", &helper])
+            .spawn()
+            .or_else(|_| std::process::Command::new(&path)
+                .args(["/S", "/RELAUNCH"]).spawn());
+        match launched {
+            Ok(_) => {
+                self.full.update_status = format!(
+                    "Installing v{version}. Notch Island will restart.");
+                self.full.needs_draw = true;
+                unsafe {
+                    let main = HWND(self.main_hwnd
+                        as *mut std::ffi::c_void);
+                    let _ = DestroyWindow(main);
+                }
+            }
+            Err(e) => {
+                self.full.update_status = format!(
+                    "Could not start the installer ({e}). The verified file is kept at {path_text}.");
+                self.toast("Could not start installer",
+                           "The verified download is kept in Settings > About.");
+            }
+        }
+    }
+
+    /* Dipanggil dari full_step: jadwal cek harian, hasil
+       jaringan, toast sekali per versi, cleanup sesudah
+       update terpasang. */
+    pub fn update_step(&mut self) {
+        let now = now_tick();
+        if self.full.update_next_check == 0 {
+            // Pertama jalan versi ini: cleanup + toast Updated.
+            let last_run = self.full.value("lastRunVersion");
+            if !last_run.is_empty() && last_run != crate::VERSION {
+                let downloaded_version =
+                    self.full.value("updateDownloadedVersion");
+                if !crate::update::is_newer(&downloaded_version,
+                                            crate::VERSION) {
+                    if let Some(path) = self.full.update_downloaded.take() {
+                        let p = std::path::PathBuf::from(&path);
+                        if p.starts_with(updates_dir()) {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    self.full.val.remove("updateDownloadedVersion");
+                    self.full.val.remove("updateDownloadedPath");
+                    self.full.val.remove("updateDownloadedSha256");
+                }
+                if crate::update::is_newer(crate::VERSION, &last_run) {
+                    self.toast(&format!("Updated to v{}", crate::VERSION),
+                               "Settings and data were kept.");
+                }
+            }
+            self.full.val.insert("lastRunVersion".into(),
+                                 crate::VERSION.into());
+            self.full.save();
+            // Cek pertama ditunda 20 detik supaya startup
+            // tidak menunggu jaringan; sesudah itu maks harian.
+            let last_epoch: u64 = self.full.value("updateLastCheckedEpoch")
+                .parse().unwrap_or(0);
+            let age = update_epoch_secs().saturating_sub(last_epoch);
+            self.full.update_next_check = if age >= 86_400 {
+                now + 20_000
+            } else {
+                now + ((86_400 - age) * 1000).min(86_400_000)
+            };
+        }
+        if self.full.on("autoUpdate")
+            && now >= self.full.update_next_check
+            && !self.full.update_checking
+            && !self.full.update_downloading {
+            self.full.update_next_check = now + 86_400_000;
+            self.start_update_check(false);
+        }
+        while let Ok(event) = self.full.update_rx.try_recv() {
+            match event {
+                UpdateEvent::Progress(done, total) => {
+                    self.full.update_progress = if total > 0 {
+                        done as f32 / total as f32
+                    } else {
+                        -1.0
+                    };
+                    self.full.needs_draw = true;
+                }
+                UpdateEvent::Checked(result, manual) => {
+                    self.full.update_checking = false;
+                    self.full.val.insert(
+                        "updateLastCheckedEpoch".into(),
+                        update_epoch_secs().to_string());
+                    self.full.val.insert(
+                        "updateLastCheckedDisplay".into(),
+                        update_now_display());
+                    match result {
+                        Ok(release) => {
+                            if crate::update::is_newer(
+                                &release.version, crate::VERSION) {
+                                let version = release.version.clone();
+                                self.full.update_release = Some(release);
+                                if self.full.update_downloaded.is_some()
+                                    && self.full.value(
+                                        "updateDownloadedVersion") == version {
+                                    self.full.update_status = format!(
+                                        "Update v{version} downloaded and verified. Ready to install.");
+                                } else {
+                                    self.full.update_status = format!(
+                                        "Update v{version} is available from GitHub.");
+                                    let notified = self.full.value(
+                                        "updateNotifiedVersion");
+                                    let dismissed = self.full.value(
+                                        "updateDismissedVersion");
+                                    if notified != version
+                                        && dismissed != version
+                                        && (!manual
+                                            || self.full.settings_hwnd == 0) {
+                                        self.toast_action(
+                                            &format!("Update v{version} available"),
+                                            "Download it from Settings > About.",
+                                            ToastAction::Update(version.clone()));
+                                    }
+                                    self.full.val.insert(
+                                        "updateNotifiedVersion".into(),
+                                        version);
+                                }
+                            } else {
+                                self.full.update_release = None;
+                                self.full.update_status = format!(
+                                    "You are up to date (v{}).",
+                                    crate::VERSION);
+                            }
+                        }
+                        Err(e) => {
+                            self.full.update_status = e;
+                        }
+                    }
+                    self.full.save();
+                    self.full.needs_draw = true;
+                }
+                UpdateEvent::Downloaded(result) => {
+                    self.full.update_downloading = false;
+                    match result {
+                        Ok((path, sha)) => {
+                            let version = self.full.update_release
+                                .as_ref().map(|r| r.version.clone())
+                                .unwrap_or_default();
+                            self.full.update_progress = 1.0;
+                            self.full.update_downloaded = Some(path.clone());
+                            self.full.val.insert(
+                                "updateDownloadedVersion".into(),
+                                version.clone());
+                            self.full.val.insert(
+                                "updateDownloadedPath".into(), path);
+                            self.full.val.insert(
+                                "updateDownloadedSha256".into(), sha);
+                            self.full.update_status = format!(
+                                "Update v{version} downloaded and SHA-256 verified. Ready to install.");
+                            self.toast(
+                                &format!("Update v{version} downloaded"),
+                                "Press Install & restart in Settings > About when ready.");
+                        }
+                        Err(e) => {
+                            self.full.update_progress = 0.0;
+                            self.full.update_status = e;
+                        }
+                    }
+                    self.full.save();
+                    self.full.needs_draw = true;
+                }
+            }
+        }
+    }
+}
+
 /* ================= Settings dedicated window ================= */
 
 /* 18 menu urutan + glyph + warna persis preview SET_MENUS
@@ -6234,6 +8055,7 @@ pub enum Row {
     AiProvider,
     AiModel,
     AiKey,
+    Update,
     Info(&'static str),
     InfoDyn(String),
 }
@@ -6438,8 +8260,9 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
         15 => vec![
             Row::Info("Hover the pill to open it. Pin keeps it open. The grid button in the dock shows all pages; the dock scrolls sideways. Swipe two fingers sideways to change page."),
             Row::Info("Music: quote button toggles synced lyrics; click a lyric line to seek. Volume slider is on the right."),
-            Row::Info("Shelf: drag files onto the pill. Clipboard: turn on capture first. OCR: copy a screenshot, then Ctrl+V on the OCR page."),
-            Row::Info("Ask AI: pick a provider and paste your own API key. Everything else stays on this PC."),
+            Row::Info("Shelf: drag files from Explorer over the pill to open Shelf, then drop. Originals are never moved. Drag a Shelf file out to copy it to another app."),
+            Row::Info("Ask AI: attach up to 10 files (20 MB total) with the paperclip, drag and drop, or Ctrl+V for a screenshot. Gemini and Claude accept PDF; OpenAI accepts images and text in this app; Ollama is text-only here."),
+            Row::Info("Updates: Settings > About checks the official GitHub releases. Downloads are verified with SHA-256 and never install until you press Install & restart."),
         ],
         16 => vec![
             Row::Toggle("Clipboard capture", "Keep a local clipboard history (max 60).", "clipboardCapture"),
@@ -6449,7 +8272,11 @@ pub fn settings_rows(menu: usize, backup_dir: &str) -> Vec<Row> {
         ],
         _ => vec![
             Row::InfoDyn(format!("Notch Island — native v{}. Free, made by Aru.", crate::VERSION)),
-            Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer). No account, no tracking; data stays on this PC."),
+            Row::Toggle("Automatically check for updates",
+                        "Check GitHub once a day. Nothing downloads or installs without your click.",
+                        "autoUpdate"),
+            Row::Update,
+            Row::Info("Sources: LRCLIB (lyrics), Open-Meteo (weather), Aladhan (prayer), GitHub (updates). No account and no tracking. Settings, API keys and files stay on this PC unless you send them to a service you choose."),
             Row::Action("Exit Notch Island", "exit"),
         ],
     }
@@ -6630,6 +8457,7 @@ impl State {
                 Row::AiProvider => 96.0,
                 Row::AiModel => 176.0,
                 Row::AiKey => 116.0,
+                Row::Update => self.update_card_height(),
                 Row::Info(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
                 Row::InfoDyn(text) => self.wrap_height(text, 460.0, 13.0, false) + 38.0,
             }).sum();
@@ -6805,6 +8633,86 @@ impl State {
                         self.txt("Stored only on this PC. Never enters backups.",
                                  283.0, ry + 82.0, 460.0, 11.5, false, GREY, a);
                         ry += 116.0;
+                    }
+                    Row::Update => {
+                        let h = self.update_card_height() - 10.0;
+                        self.rrect(263.0, ry, 500.0, h, 16.0,
+                                   color(1.0, 1.0, 1.0, 0.05));
+                        self.txt("Software update", 283.0, ry + 12.0,
+                                 260.0, 15.0, true, (1.0, 1.0, 1.0), a);
+                        self.txt_r(&format!("Current v{}", crate::VERSION),
+                                   543.0, ry + 13.0, 200.0, 12.5, false,
+                                   GREY, a);
+                        let mut cy = ry + 38.0;
+                        let status_h = self.wrap_height(
+                            &self.full.update_status, 460.0, 12.5, false)
+                            .min(54.0);
+                        self.text_wrap(&self.full.update_status.clone(),
+                                       283.0, cy, 460.0, 12.5, false,
+                                       color(0.88, 0.88, 0.90, a));
+                        cy += status_h + 4.0;
+                        let last = self.full.value("updateLastCheckedDisplay");
+                        self.txt(&if last.is_empty() {
+                                     "Last checked: never".to_string()
+                                 } else {
+                                     format!("Last checked: {last}")
+                                 },
+                                 283.0, cy, 460.0, 11.5, false, GREY, a);
+                        cy += 22.0;
+                        if let Some(rel) = self.full.update_release.clone() {
+                            if crate::update::is_newer(&rel.version,
+                                                       crate::VERSION) {
+                                self.txt(&format!("Notch Island v{} is available",
+                                                  rel.version),
+                                         283.0, cy, 460.0, 13.5, true,
+                                         (0.35, 0.75, 1.0), a);
+                                cy += 22.0;
+                                let notes = update_notes_short(&rel.notes);
+                                if !notes.is_empty() {
+                                    let nh = self.wrap_height(
+                                        &notes, 460.0, 12.0, false).min(86.0);
+                                    self.text_wrap(&notes, 283.0, cy,
+                                                   460.0, 12.0, false,
+                                                   color(GREY.0, GREY.1,
+                                                         GREY.2, a));
+                                    cy += nh + 6.0;
+                                }
+                            }
+                        }
+                        if self.full.update_downloading {
+                            let pct = if self.full.update_progress >= 0.0 {
+                                format!("{}%",
+                                        (self.full.update_progress * 100.0)
+                                            .round() as i32)
+                            } else {
+                                "…".to_string()
+                            };
+                            self.rrect(283.0, cy + 4.0, 400.0, 8.0, 4.0,
+                                       color(1.0, 1.0, 1.0, a * 0.12));
+                            if self.full.update_progress > 0.0 {
+                                self.rrect(283.0, cy + 4.0,
+                                           (400.0 * self.full.update_progress
+                                               .clamp(0.0, 1.0)).max(8.0),
+                                           8.0, 4.0,
+                                           color(0.04, 0.52, 1.0, a));
+                            }
+                            self.txt_r(&pct, 691.0, cy, 52.0, 12.5,
+                                       true, (1.0, 1.0, 1.0), a);
+                            cy += 26.0;
+                        }
+                        for (action, label, r, primary) in
+                            self.update_buttons(ry) {
+                            let _ = action;
+                            self.btn(&label, r.0, r.1, r.2, r.3,
+                                     if primary {
+                                         (0.04, 0.52, 1.0)
+                                     } else {
+                                         (0.20, 0.20, 0.22)
+                                     },
+                                     (1.0, 1.0, 1.0), a);
+                        }
+                        let _ = cy;
+                        ry += h + 10.0;
                     }
                     Row::Action(label, _) => {
                         self.btn(label, 263.0, ry, 260.0, 40.0,
@@ -6992,6 +8900,15 @@ impl State {
                     }
                     ry += 116.0;
                 }
+                Row::Update => {
+                    for (action, _, r, _) in self.update_buttons(ry) {
+                        if hit(cx, cy, r.0, r.1, r.2, r.3) {
+                            self.update_action(action);
+                            return;
+                        }
+                    }
+                    ry += self.update_card_height();
+                }
                 Row::Action(_, action) => {
                     if hit(cx, cy, 263.0, ry, 260.0, 40.0) {
                         self.settings_action(action);
@@ -7010,6 +8927,11 @@ impl State {
     }
 
     fn apply_setting(&mut self, key: &str, on: bool) {
+        if key == "autoUpdate" && on {
+            // Baru dinyalakan: cek sebentar lagi, bukan
+            // menunggu jadwal harian berikutnya.
+            self.full.update_next_check = now_tick() + 3_000;
+        }
         if key == "autostart" {
             set_autostart(on);
         }
@@ -7477,7 +9399,10 @@ impl State {
                     if let Some(k2) = k.strip_prefix("set_") {
                         self.full.set.insert(k2.into(), v == "1");
                     } else if let Some(k2) = k.strip_prefix("val_") {
-                        self.full.val.insert(k2.into(), v.into());
+                        if !k2.starts_with("update")
+                            && k2 != "lastRunVersion" {
+                            self.full.val.insert(k2.into(), v.into());
+                        }
                     }
                 }
                 if part.contains("notifications") { break; }
@@ -7540,119 +9465,332 @@ pub fn pick_folder() -> Option<String> {
     }
 }
 
-impl State {
-    pub fn attach_ai(&mut self) {
-        // Staging tray dulu (preview): file belum terkirim
-        // sampai Send; X di tray membatalkan.
-        let Some(path) = pick_file(
-            "Images and text\0*.png;*.jpg;*.jpeg;*.txt;*.md\0All files\0*.*\0") else {
-            return;
+/* Picker multi-file Ask AI (IFileOpenDialog). Filter
+   didukung + All files; file tidak didukung tetap masuk
+   tray sebagai chip error supaya user melihat alasannya. */
+pub fn pick_files_ai(owner: isize) -> Vec<String> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+        SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(
+            &FileOpenDialog, None, CLSCTX_INPROC_SERVER) else {
+            return Vec::new();
         };
-        self.full.ai_attach = Some(path);
-        self.full.ai_chat = true;
-        self.full.needs_draw = true;
-    }
-    fn send_ai_attached(&mut self, path: &str) {
-        let name = std::path::Path::new(path).file_name()
-            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let lower = path.to_lowercase();
-        self.full.ai_chat = true;
-        if lower.ends_with(".txt") || lower.ends_with(".md") {
-            match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    let prompt = if self.full.ai_input.trim().is_empty() {
-                        format!("Summarize this file ({name}):\n\n{}",
-                                truncate(&text, 6000))
-                    } else {
-                        format!("{}\n\nFile {name}:\n{}",
-                                self.full.ai_input.trim(), truncate(&text, 6000))
-                    };
-                    self.full.ai_input = prompt;
-                    self.send_ai();
+        let names: Vec<Vec<u16>> = [
+            "Images, PDF and text",
+            "All files",
+        ].iter().map(|t| t.encode_utf16().chain(std::iter::once(0)).collect())
+            .collect();
+        let specs: Vec<Vec<u16>> = [
+            "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.pdf;*.txt;*.md;*.markdown;*.csv;*.json;*.log",
+            "*.*",
+        ].iter().map(|t| t.encode_utf16().chain(std::iter::once(0)).collect())
+            .collect();
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(names[0].as_ptr()),
+                pszSpec: PCWSTR(specs[0].as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(names[1].as_ptr()),
+                pszSpec: PCWSTR(specs[1].as_ptr()),
+            },
+        ];
+        let _ = dlg.SetFileTypes(&filters);
+        if let Ok(opts) = dlg.GetOptions() {
+            let _ = dlg.SetOptions(opts | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST);
+        }
+        let _ = dlg.SetTitle(w!("Attach files to Ask AI"));
+        let owner_hwnd = if owner != 0 {
+            Some(HWND(owner as *mut std::ffi::c_void))
+        } else {
+            None
+        };
+        if dlg.Show(owner_hwnd).is_err() {
+            return Vec::new();
+        }
+        let Ok(items) = dlg.GetResults() else { return Vec::new() };
+        let count = items.GetCount().unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count {
+            if let Ok(item) = items.GetItemAt(i) {
+                if let Ok(path) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(text) = path.to_string() {
+                        if !text.is_empty() {
+                            out.push(text);
+                        }
+                    }
+                    CoTaskMemFree(Some(path.as_ptr()
+                        as *const std::ffi::c_void));
                 }
-                Err(_) => self.toast("Could not read file", &name),
             }
-            return;
         }
-        let provider = self.full.ai_provider;
-        let key = self.full.ai_key.trim().to_string();
-        if provider == 3 || key.is_empty() {
-            self.full.ai_msgs.push((false,
-                "Add an API key above to send image attachments.".into()));
-            return;
-        }
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let prompt = if self.full.ai_input.trim().is_empty() {
-                    format!("Describe this image ({name}).")
-                } else {
-                    self.full.ai_input.trim().to_string()
-                };
-                self.full.ai_input.clear();
-                self.full.ai_msgs.push((true, format!("📎 {name}\n{prompt}")));
-                self.full.ai_busy = true;
-                self.full.page_scroll = f32::MAX / 2.0;
-                let model = if self.full.ai_model.trim().is_empty() {
-                    DEFAULT_MODELS[provider].to_string()
-                } else {
-                    self.full.ai_model.trim().to_string()
-                };
-                let mime = if lower.ends_with(".png") { "image/png" } else { "image/jpeg" };
-                let b64 = base64(&bytes);
-                let tx = self.full.ai_tx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(ai_vision_prompt(
-                        provider, &model, &key, &b64, mime, &prompt));
-                });
-            }
-            Err(_) => self.toast("Could not read file", &name),
-        }
-        self.full.needs_draw = true;
+        out
     }
 }
 
-pub fn ai_vision_prompt(provider: usize, model: &str, key: &str,
-                        b64: &str, mime: &str, prompt: &str)
-                        -> std::result::Result<String, String> {
-    // Sama ai_vision tapi prompt bebas: pakai ulang lewat OCR prompt
-    // bila prompt default, selain itu bangun body per provider.
-    if prompt.starts_with("Read all text") {
-        return ai_vision(provider, model, key, b64, mime);
+impl State {
+    pub fn attach_ai(&mut self) {
+        if self.full.ai_busy {
+            self.toast("Ask AI is sending",
+                       "Wait for the reply, then attach more.");
+            return;
+        }
+        let paths = pick_files_ai(self.main_hwnd);
+        if paths.is_empty() {
+            return;
+        }
+        self.drop_paths_route(paths, 2);
+        self.focus_field("ai");
     }
-    let p = json_escape(prompt);
+}
+/* ===== Ask AI multi-attachment: persiapan + payload =====
+   Worker thread membaca/memvalidasi ulang file (file bisa
+   berubah sesudah masuk tray), excerpt teks dibatasi, biner
+   di-base64. Error per file membawa id chip penyebabnya. */
+pub struct PreparedAttachment {
+    pub name: String,
+    pub kind: crate::attachments::AttachKind,
+    pub text: Option<String>,
+    pub mime: Option<&'static str>,
+    pub b64: Option<String>,
+}
+
+pub fn prepare_attachments(
+    atts: &[crate::attachments::AiAttachment], provider: usize)
+    -> std::result::Result<Vec<PreparedAttachment>, (Option<u64>, String)> {
+    use crate::attachments::*;
+    let mut out = Vec::new();
+    let mut text_budget = MAX_TEXT_CHARS_TOTAL;
+    for att in atts {
+        let bytes: Vec<u8> = if let Some(b) = &att.bytes {
+            (**b).clone()
+        } else if let Some(path) = &att.path {
+            std::fs::read(path).map_err(|_| (Some(att.id),
+                format!("Could not read {}. It may have moved or been deleted. Attachment kept in the tray.", att.name)))?
+        } else {
+            return Err((Some(att.id),
+                format!("{} has no readable file. Attachment kept in the tray.", att.name)));
+        };
+        let size = bytes.len() as u64;
+        let is_text_name = matches!(att.kind, AttachKind::Text);
+        let (kind, error) = classify(
+            &att.name, size, &bytes,
+            if is_text_name { Some(&bytes) } else { None }, false);
+        if let Some(err) = error.or_else(|| provider_error(kind, provider)) {
+            return Err((Some(att.id),
+                format!("{}: {}. Attachment kept in the tray.", att.name, err)));
+        }
+        match kind {
+            AttachKind::Text => {
+                let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf])
+                    .unwrap_or(&bytes);
+                let full = String::from_utf8_lossy(raw).into_owned();
+                let take = MAX_TEXT_CHARS_PER_FILE.min(text_budget);
+                let excerpt: String = full.chars().take(take).collect();
+                let truncated = excerpt.chars().count() < full.chars().count();
+                text_budget = text_budget.saturating_sub(excerpt.chars().count());
+                let mut text = format!("Attached text file: {}\n\n{}", att.name, excerpt);
+                if truncated {
+                    text += "\n\n[Text truncated by Notch Island to fit the attachment limit.]";
+                }
+                out.push(PreparedAttachment {
+                    name: att.name.clone(), kind,
+                    text: Some(text), mime: None, b64: None,
+                });
+            }
+            AttachKind::Image(mime) => {
+                out.push(PreparedAttachment {
+                    name: att.name.clone(), kind, text: None,
+                    mime: Some(mime), b64: Some(base64(&bytes)),
+                });
+            }
+            AttachKind::Pdf => {
+                out.push(PreparedAttachment {
+                    name: att.name.clone(), kind, text: None,
+                    mime: Some("application/pdf"),
+                    b64: Some(base64(&bytes)),
+                });
+            }
+            AttachKind::Unsupported => {
+                return Err((Some(att.id),
+                    format!("{} is not a supported attachment. It stays in the tray.", att.name)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn ai_request_multimodal(
+    provider: usize, model: &str, key: &str,
+    history: &[(bool, String)], prompt: &str,
+    atts: &[PreparedAttachment]) -> std::result::Result<String, String> {
+    use crate::attachments::AttachKind;
+    if key.contains('\r') || key.contains('\n') {
+        return Err("That API key contains a line break. Paste it again without spaces or new lines.".into());
+    }
     match provider {
         0 => {
-            let body = format!(
-                "{{\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":\"{p}\"}},{{\"inline_data\":{{\"mime_type\":\"{mime}\",\"data\":\"{b64}\"}}}}]}}]}}");
-            let path = format!("/v1beta/models/{model}:generateContent");
-            let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
-            let json = https_post("generativelanguage.googleapis.com", &path,
-                                  &headers, &body)
-                .ok_or("Could not reach Gemini.")?;
+            // Gemini: riwayat teks + turn sekarang (teks +
+            // inline_data gambar/PDF). GIF sudah ditandai
+            // tidak didukung di tray, tidak sampai sini.
+            let mut contents = String::new();
+            for (is_user, msg) in history {
+                if !contents.is_empty() { contents += ","; }
+                contents += &format!(
+                    "{{\"role\":\"{}\",\"parts\":[{{\"text\":\"{}\"}}]}}",
+                    if *is_user { "user" } else { "model" },
+                    json_escape(msg));
+            }
+            let mut parts = format!("{{\"text\":\"{}\"}}", json_escape(prompt));
+            for att in atts {
+                if let Some(text) = &att.text {
+                    parts += &format!(",{{\"text\":\"{}\"}}",
+                                      json_escape(text));
+                } else if let (Some(mime), Some(b64)) = (att.mime, &att.b64) {
+                    parts += &format!(
+                        ",{{\"inline_data\":{{\"mime_type\":\"{mime}\",\"data\":\"{b64}\"}}}}");
+                }
+            }
+            if !contents.is_empty() { contents += ","; }
+            contents += &format!(
+                "{{\"role\":\"user\",\"parts\":[{parts}]}}");
+            let body = format!("{{\"contents\":[{contents}]}}");
+            let path = format!("/v1beta/models/{}:generateContent",
+                               url_encode(model));
+            let headers = format!(
+                "Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
+            let json = https_post("generativelanguage.googleapis.com",
+                                  &path, &headers, &body)
+                .ok_or("Could not reach Gemini. Check your connection. Attachments stay in the tray.")?;
             gemini_text(&json).ok_or_else(|| ai_error(&json, "Gemini"))
         }
         1 => {
+            // OpenAI chat completions: teks + image_url data
+            // URL. PDF ditandai tidak didukung di tray.
+            let mut msgs = String::new();
+            for (is_user, msg) in history {
+                if !msgs.is_empty() { msgs += ","; }
+                msgs += &format!(
+                    "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                    if *is_user { "user" } else { "assistant" },
+                    json_escape(msg));
+            }
+            let mut content = format!(
+                "{{\"type\":\"text\",\"text\":\"{}\"}}",
+                json_escape(prompt));
+            for att in atts {
+                if let Some(text) = &att.text {
+                    content += &format!(
+                        ",{{\"type\":\"text\",\"text\":\"{}\"}}",
+                        json_escape(text));
+                } else if let (Some(mime), Some(b64)) = (att.mime, &att.b64) {
+                    content += &format!(
+                        ",{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:{mime};base64,{b64}\"}}}}");
+                }
+            }
+            if !msgs.is_empty() { msgs += ","; }
+            msgs += &format!(
+                "{{\"role\":\"user\",\"content\":[{content}]}}");
             let body = format!(
-                "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{p}\"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:{mime};base64,{b64}\"}}}}]}}]}}",
+                "{{\"model\":\"{}\",\"messages\":[{msgs}]}}",
                 json_escape(model));
             let headers = format!(
                 "Content-Type: application/json\r\nAuthorization: Bearer {key}\r\n");
             let json = https_post("api.openai.com", "/v1/chat/completions",
                                   &headers, &body)
-                .ok_or("Could not reach OpenAI.")?;
-            json_string(&json, "content").ok_or_else(|| ai_error(&json, "OpenAI"))
+                .ok_or("Could not reach OpenAI. Check your connection. Attachments stay in the tray.")?;
+            json_string(&json, "content")
+                .ok_or_else(|| ai_error(&json, "OpenAI"))
         }
         2 => {
+            // Claude: blok image/document base64 + teks.
+            let mut msgs = String::new();
+            for (is_user, msg) in history {
+                if !msgs.is_empty() { msgs += ","; }
+                msgs += &format!(
+                    "{{\"role\":\"{}\",\"content\":\"{}\"}}",
+                    if *is_user { "user" } else { "assistant" },
+                    json_escape(msg));
+            }
+            let mut content = String::new();
+            for att in atts {
+                if !content.is_empty() { content += ","; }
+                match att.kind {
+                    AttachKind::Pdf => {
+                        if let Some(b64) = &att.b64 {
+                            content += &format!(
+                                "{{\"type\":\"document\",\"source\":{{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"{b64}\"}}}}");
+                        }
+                    }
+                    AttachKind::Image(_) => {
+                        if let (Some(mime), Some(b64)) = (att.mime, &att.b64) {
+                            content += &format!(
+                                "{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{mime}\",\"data\":\"{b64}\"}}}}");
+                        }
+                    }
+                    _ => {
+                        if let Some(text) = &att.text {
+                            content += &format!(
+                                "{{\"type\":\"text\",\"text\":\"{}\"}}",
+                                json_escape(text));
+                        }
+                    }
+                }
+            }
+            if !content.is_empty() { content += ","; }
+            content += &format!(
+                "{{\"type\":\"text\",\"text\":\"{}\"}}",
+                json_escape(prompt));
+            if !msgs.is_empty() { msgs += ","; }
+            msgs += &format!(
+                "{{\"role\":\"user\",\"content\":[{content}]}}");
             let body = format!(
-                "{{\"model\":\"{}\",\"max_tokens\":1024,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"{mime}\",\"data\":\"{b64}\"}}}},{{\"type\":\"text\",\"text\":\"{p}\"}}]}}]}}",
+                "{{\"model\":\"{}\",\"max_tokens\":1024,\"messages\":[{msgs}]}}",
                 json_escape(model));
             let headers = format!(
                 "Content-Type: application/json\r\nx-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n");
             let json = https_post("api.anthropic.com", "/v1/messages",
                                   &headers, &body)
-                .ok_or("Could not reach Claude.")?;
-            json_string(&json, "text").ok_or_else(|| ai_error(&json, "Claude"))
+                .ok_or("Could not reach Claude. Check your connection. Attachments stay in the tray.")?;
+            json_string(&json, "text")
+                .ok_or_else(|| ai_error(&json, "Claude"))
         }
-        _ => Err("Image attachments need a cloud AI key.".into()),
+        _ => {
+            // Ollama /api/generate teks saja: lampiran teks
+            // digabung ke prompt; gambar/PDF ditandai di tray.
+            let mut full_prompt = String::new();
+            for (is_user, msg) in history {
+                full_prompt += if *is_user { "User: " } else { "Assistant: " };
+                full_prompt += msg;
+                full_prompt += "\n\n";
+            }
+            full_prompt += prompt;
+            for att in atts {
+                if let Some(text) = &att.text {
+                    full_prompt += "\n\n";
+                    full_prompt += text;
+                }
+            }
+            let body = format!(
+                "{{\"model\":\"{}\",\"prompt\":\"{}\",\"stream\":false}}",
+                json_escape(model), json_escape(&full_prompt));
+            match http_post_local(11434, "/api/generate", &body) {
+                Some(json) => json_string(&json, "response")
+                    .ok_or_else(|| ai_error(&json, "Ollama")),
+                None => Err("Could not reach Ollama at localhost:11434. Is it running? Attachments stay in the tray.".into()),
+            }
+        }
     }
 }

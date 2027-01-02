@@ -100,8 +100,11 @@ unsafe fn monitor_ui_scale(monitor: HMONITOR, dpi: u32) -> (f32, MONITORINFO) {
 fn scale_matrix(s: f32) -> Matrix3x2 {
     Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 }
 }
+mod attachments;
 mod dragout;
+mod droptarget;
 mod full;
+mod update;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
 pub const VERSION: &str = env!("CARGO_PKG_VERSION"); // ikut Cargo.toml, terlihat di About + tray
 const IDLE_H: f32 = 55.0; // tinggi pill idle preview
@@ -363,6 +366,23 @@ enum Drag {
     ShelfDragOut, // kandidat/aktif drag file Shelf keluar (OLE)
 }
 
+/* Sesi drag file eksternal (OLE IDropTarget): snapshot
+   keadaan sebelum drag supaya DragLeave/Esc/cancel bisa
+   mengembalikan persis halaman/panel sebelumnya. */
+#[derive(Clone, Copy)]
+struct DropSession {
+    expanded: bool,
+    page: usize,
+    all_open: bool,
+    page_full: bool,
+    notif_full: bool,
+    ai_chat: bool,
+    pinned: bool,
+    focus: &'static str,
+    route: u8, // 1 Shelf, 2 Ask AI, 3 OCR
+    leave_at: u64, // 0 = kursor di zona; >0 = grace restore
+}
+
 struct State {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -459,6 +479,9 @@ struct State {
     grad_start: u64,
     full: full::Full,
     main_hwnd: isize,
+    drop_session: Option<DropSession>,
+    drop_target: Option<windows::Win32::System::Ole::IDropTarget>,
+    attach_bmps: std::collections::HashMap<u64, ID2D1Bitmap>,
 }
 
 thread_local! {
@@ -3952,6 +3975,7 @@ impl State {
             // Bitmap D2D lama terikat DC/device lama: buat ulang.
             self.art_bmp = None;
             self.icon_bmps.clear();
+            self.attach_bmps.clear();
             let _ = DeleteDC(old_dc);
             let _ = DeleteObject(old_dib.into());
             // Jendela pill: tengah atas monitor yang sama.
@@ -4054,6 +4078,7 @@ impl State {
                     }
                     self.expanded = inside_target || self.hover_hold_w > 0.0
                         || self.pinned || self.drag != Drag::None
+                        || self.drop_session.is_some()
                         || !self.full.focus.is_empty() || self.full.all_open;
                     if !self.expanded {
                         self.hover_latch = true;
@@ -4081,6 +4106,7 @@ impl State {
                     self.expanded = (hover_opens && inside_pill
                         && !self.hover_latch && moved && !action_toast)
                         || self.pinned || self.drag != Drag::None
+                        || self.drop_session.is_some()
                         || !self.full.focus.is_empty();
                 }
                 if self.expanded && self.last_cursor != (pt.x, pt.y) {
@@ -4114,6 +4140,29 @@ impl State {
                 let _ = GetWindowRect(hwnd, &mut wr2);
                 self.full.mouse = ((pt.x - wr2.left) as f32 / sc,
                                    (pt.y - wr2.top) as f32 / sc);
+                /* Click-through idle: WM_NCHITTEST HTTRANSPARENT
+                   membuat OLE drag manager melewati pill.
+                   Selama tombol kiri turun (drag file dari
+                   Explorer) dan kursor di siluet, hit-test
+                   jadi HTCLIENT khusus area pill supaya
+                   IDropTarget ditemukan; klik biasa tidak
+                   berubah karena tombol belum turun saat
+                   hit-test klik. */
+                let ldown = GetAsyncKeyState(0x01) < 0;
+                self.full.drop_probe = ldown
+                    && !self.full.shelf_ole_started
+                    && (in_current || self.drop_session.is_some());
+            }
+        }
+        // Grace restore drag eksternal: kursor keluar zona
+        // tapi masih di jendela transparan >350ms = batal,
+        // kembalikan snapshot (DragLeave juga mengembalikan).
+        if let Some(sess) = self.drop_session {
+            if sess.leave_at > 0 {
+                let now = full::now_tick();
+                if now.saturating_sub(sess.leave_at) > 350 {
+                    self.restore_drop_session();
+                }
             }
         }
         /* Esc = collapse expand (mockup). Jendela tidak fokus
@@ -4123,6 +4172,7 @@ impl State {
             // Selama drag-out OLE modal, Esc milik DoDragDrop
             // (cancel drag), bukan collapse panel.
             let esc = !self.full.shelf_ole_started
+                && self.drop_session.is_none()
                 && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
             if esc && !self.esc_down && self.full.focus == "todo" {
                 // Esc batalkan Add/Edit inline, panel tetap terbuka.
@@ -4949,6 +4999,182 @@ fn exit_menu(hwnd: HWND) {
     }
 }
 
+
+impl State {
+    /* Titik layar fisik di dalam siluet pill/panel saat ini
+       atau siluet tujuan expand (panel sedang morph membuka
+       karena drag: area tujuan sudah zona drop). Cutout bahu
+       concave tidak memicu. */
+    fn drop_point_inside(&mut self, sx: i32, sy: i32) -> bool {
+        let hwnd = HWND(self.main_hwnd as *mut std::ffi::c_void);
+        let mut wr = RECT::default();
+        unsafe { let _ = GetWindowRect(hwnd, &mut wr); }
+        let sc = ui_scale();
+        let lx = (sx - wr.left) as f32 / sc;
+        let ly = (sy - wr.top) as f32 / sc;
+        self.full.mouse = (lx, ly);
+        let x = (WIN_W as f32 - self.w) / 2.0;
+        if self.current_silhouette().contains(lx - x, ly, self.w, self.h) {
+            return true;
+        }
+        if self.expanded || self.drop_session.is_some() {
+            let (tw, th) = self.open_size();
+            let tx = (WIN_W as f32 - tw) / 2.0;
+            return self.target_silhouette(true)
+                .contains(lx - tx, ly, tw, th);
+        }
+        false
+    }
+
+    fn restore_drop_session(&mut self) {
+        if let Some(sess) = self.drop_session.take() {
+            self.expanded = sess.expanded;
+            self.page = sess.page;
+            self.full.all_open = sess.all_open;
+            self.page_full = sess.page_full;
+            self.notif_full = sess.notif_full;
+            self.full.ai_chat = sess.ai_chat;
+            self.pinned = sess.pinned;
+            self.full.focus = sess.focus;
+            self.prev_page = None;
+            self.page_t = 1.0;
+            // Kursor masih di pill sesudah cancel: jangan
+            // langsung membuka lagi karena hover.
+            self.hover_latch = !sess.expanded;
+        }
+        self.full.drop_route = 0;
+        self.full.drop_count = 0;
+        self.full.shelf_drag_over = false;
+        self.full.needs_draw = true;
+    }
+
+    /* Handler OLE drag-in eksternal. Routing: Ask AI terbuka
+       -> lampiran; OCR terbuka -> OCR; selain itu Shelf
+       (termasuk pill idle tertutup dan halaman lain). */
+    fn external_drop(&mut self, event: droptarget::DropEvent) -> bool {
+        use droptarget::DropEvent;
+        match event {
+            DropEvent::Leave => {
+                if self.drop_session.is_some() {
+                    self.restore_drop_session();
+                }
+                false
+            }
+            DropEvent::Enter { paths, x, y }
+            | DropEvent::Over { paths, x, y } => {
+                if self.fs_hidden || self.full.settings_hwnd != 0 {
+                    return false;
+                }
+                if !self.drop_point_inside(x, y) {
+                    if let Some(sess) = &mut self.drop_session {
+                        if sess.leave_at == 0 {
+                            sess.leave_at = full::now_tick();
+                        }
+                    }
+                    return false;
+                }
+                if self.drop_session.is_none() {
+                    let route = if self.expanded && self.page == 5
+                        && !self.full.all_open {
+                        2
+                    } else if self.expanded && self.page == 9
+                        && !self.full.all_open {
+                        3
+                    } else {
+                        1
+                    };
+                    if route == 2 && self.full.ai_busy {
+                        return false;
+                    }
+                    self.drop_session = Some(DropSession {
+                        expanded: self.expanded,
+                        page: self.page,
+                        all_open: self.full.all_open,
+                        page_full: self.page_full,
+                        notif_full: self.notif_full,
+                        ai_chat: self.full.ai_chat,
+                        pinned: self.pinned,
+                        focus: self.full.focus,
+                        route,
+                        leave_at: 0,
+                    });
+                    self.expanded = true;
+                    self.hover_latch = false;
+                    self.prev_page = None;
+                    self.page_t = 1.0;
+                    self.full.shelf_confirm = false;
+                    if route == 2 {
+                        self.full.ai_key_open = false;
+                    }
+                    match route {
+                        1 => {
+                            self.page = 3;
+                            self.full.all_open = false;
+                            self.page_full = false;
+                            self.notif_full = false;
+                        }
+                        2 => {
+                            self.full.ai_chat = true;
+                            self.full.all_open = false;
+                        }
+                        _ => {}
+                    }
+                    self.full.drop_route = route;
+                }
+                if let Some(sess) = &mut self.drop_session {
+                    sess.leave_at = 0;
+                }
+                if !paths.is_empty() {
+                    self.full.drop_count = paths.len();
+                }
+                self.full.shelf_drag_over = self.full.drop_route == 1;
+                self.full.needs_draw = true;
+                true
+            }
+            DropEvent::Drop { paths, x, y } => {
+                let route = self.drop_session.map(|s| s.route)
+                    .unwrap_or(if self.expanded && self.page == 5 {
+                        2
+                    } else if self.expanded && self.page == 9 {
+                        3
+                    } else {
+                        1
+                    });
+                if paths.is_empty() || !self.drop_point_inside(x, y) {
+                    if self.drop_session.is_some() {
+                        self.restore_drop_session();
+                    }
+                    return false;
+                }
+                // Sesi selesai: panel tujuan tetap terbuka.
+                self.drop_session = None;
+                self.full.drop_route = 0;
+                self.full.drop_count = 0;
+                self.full.shelf_drag_over = false;
+                self.expanded = true;
+                self.hover_latch = false;
+                self.drop_paths_route(paths, route);
+                self.full.needs_draw = true;
+                true
+            }
+        }
+    }
+}
+
+/* Callback IDropTarget (thread UI). STATE sedang di-borrow
+   (dialog/modal lain) = tolak sesaat; DragOver berikutnya
+   mencoba lagi, tidak panic. */
+fn external_drop_event(event: droptarget::DropEvent) -> bool {
+    STATE.with(|s| {
+        if let Ok(mut g) = s.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                return st.external_drop(event);
+            }
+        }
+        false
+    })
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(msg, WM_GETMINMAXINFO | WM_NCCREATE | WM_NCCALCSIZE | WM_CREATE) {
         CREATE_LOG.with(|l| {
@@ -5009,7 +5235,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         // pengecualian ikut hilang (tidak nyangkut).
                         let action = st.full.pill_toast.as_ref()
                             .map(|t| t.action.is_some()).unwrap_or(false);
-                        return action && inside;
+                        return (action || st.full.drop_probe) && inside;
                     }
                     inside
                 }))
@@ -5116,7 +5342,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let grab = STATE.with(|s| {
                 s.try_borrow().ok().and_then(|g| {
                     g.as_ref().map(|st| {
-                        (st.expanded && st.shelf_hover_row().is_some())
+                        (st.expanded && st.full.drop_route == 0
+                            && st.shelf_hover_row().is_some())
                             || st.action_toast_hover()
                     })
                 }).unwrap_or(false)
@@ -5275,6 +5502,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
+            droptarget::unregister(hwnd);
             tray_icon(hwnd, false);
             PostQuitMessage(0);
             LRESULT(0)
@@ -5642,13 +5870,30 @@ fn run() -> std::result::Result<(), String> {
                 grad_start: 0,
                 full: full::Full::load(),
                 main_hwnd: hwnd.0 as isize,
+                drop_session: None,
+                drop_target: None,
+                attach_bmps: std::collections::HashMap::new(),
             });
         });
         /* Tampilkan dulu baru present: UpdateLayeredWindow pada
            jendela yang belum pernah ditampilkan bisa tidak
            menghasilkan apa-apa di sebagian konfigurasi. */
         tray_icon(hwnd, true);
-        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        /* Drag-in OLE asli (hover membuka Shelf/Ask AI).
+           Gagal register = fallback WM_DROPFILES lama
+           (drop tanpa hover), app tetap jalan. */
+        match droptarget::register(hwnd, external_drop_event) {
+            Ok(target) => {
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        st.drop_target = Some(target);
+                    }
+                });
+            }
+            Err(_) => {
+                windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+            }
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
