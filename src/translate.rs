@@ -1525,6 +1525,44 @@ pub fn copy_text(mode: u8, translation: &str, reading: Option<&str>) -> Option<S
     }
 }
 
+/// What pressing Enter should do on the Translate page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterAction { Translate, Newline, SelectLanguage, Ignore }
+
+pub fn enter_action(focus: &str, picker_open: bool, shift: bool,
+                    input_has_text: bool) -> EnterAction {
+    if picker_open { return EnterAction::SelectLanguage; }
+    match focus {
+        "tr_in" if shift => EnterAction::Newline,
+        "tr_in" if input_has_text => EnterAction::Translate,
+        "tr_in" => EnterAction::Ignore,
+        "tr_out" => EnterAction::Newline,
+        _ => EnterAction::Ignore,
+    }
+}
+
+/// Scrollbar thumb height that can never panic on tiny/animated boxes:
+/// the preferred minimum is capped by the track itself (regression:
+/// track 8px with an 18px minimum used to clamp min > max and crash).
+pub fn scrollbar_thumb(track_h: f32, visible_h: f32, content_h: f32,
+                       min_thumb: f32) -> Option<f32> {
+    if !track_h.is_finite() || !visible_h.is_finite()
+        || !content_h.is_finite() || track_h <= 0.0
+        || visible_h <= 0.0 || content_h <= visible_h {
+        return None;
+    }
+    let raw = track_h * visible_h / content_h;
+    if !raw.is_finite() { return None; }
+    Some(raw.clamp(min_thumb.min(track_h).max(0.0), track_h))
+}
+
+pub fn safe_scroll(scroll: f32, max_scroll: f32) -> f32 {
+    if !scroll.is_finite() || !max_scroll.is_finite() || max_scroll <= 0.0 {
+        return 0.0;
+    }
+    scroll.clamp(0.0, max_scroll)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1790,5 +1828,28 @@ mod tests {
         assert_eq!(copy_text(2, "Halo", None), None);
         assert_eq!(copy_text(2, "", Some("ha-lo")), None);
         assert_eq!(copy_text(3, "Halo", Some("ha-lo")), None);
+    }
+    #[test]
+    fn enter_routing() {
+        assert_eq!(enter_action("tr_in", false, false, true), EnterAction::Translate);
+        assert_eq!(enter_action("tr_in", false, true, true), EnterAction::Newline);
+        assert_eq!(enter_action("tr_in", false, false, false), EnterAction::Ignore);
+        assert_eq!(enter_action("tr_out", false, false, true), EnterAction::Newline);
+        assert_eq!(enter_action("tr_search", true, false, true), EnterAction::SelectLanguage);
+        assert_eq!(enter_action("ai", false, false, true), EnterAction::Ignore);
+    }
+
+    #[test]
+    fn scrollbar_thumb_tiny_track_regression() {
+        // v0.5.34 crash: min 18 > track 8 during small/animated box.
+        assert_eq!(scrollbar_thumb(8.0, 6.0, 40.0, 18.0), Some(8.0));
+        assert_eq!(scrollbar_thumb(0.0, 6.0, 40.0, 18.0), None);
+        assert_eq!(scrollbar_thumb(-4.0, 6.0, 40.0, 18.0), None);
+        assert_eq!(scrollbar_thumb(f32::NAN, 6.0, 40.0, 18.0), None);
+        assert_eq!(scrollbar_thumb(100.0, 50.0, 40.0, 18.0), None);
+        assert_eq!(scrollbar_thumb(100.0, 10.0, 1000.0, 18.0), Some(18.0));
+        assert_eq!(safe_scroll(f32::NAN, 10.0), 0.0);
+        assert_eq!(safe_scroll(5.0, f32::NAN), 0.0);
+        assert_eq!(safe_scroll(50.0, 10.0), 10.0);
     }
 }

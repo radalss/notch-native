@@ -2917,7 +2917,8 @@ impl State {
                     let label = "Drag out to another app";
                     let tw = self.measure_text(label, 11.5, false) + 22.0;
                     let (mx, _my) = self.full.mouse;
-                    let tx = (mx - tw / 2.0).clamp(dx + 8.0, dx + dw - tw - 8.0);
+                    let tx = (mx - tw / 2.0).clamp(dx + 8.0,
+                        (dx + dw - tw - 8.0).max(dx + 8.0));
                     let ty = if ry + 64.0 <= dy + dh {
                         ry + 34.0
                     } else {
@@ -4371,20 +4372,20 @@ impl State {
             let pad = 26.0;
             let half = (w - pad * 2.0 - 52.0) / 2.0;
             if script {
-                (pad, 48.0, 36.0, half, 52.0, 90.0, 128.0,
-                 224.0, 256.0, 32.0, 90.0, 128.0)
+                (pad, 48.0, 52.0, half, 52.0, 106.0, 108.0,
+                 220.0, 252.0, 32.0, 106.0, 108.0)
             } else {
-                (pad, 48.0, 36.0, half, 52.0, 90.0, 132.0,
-                 228.0, 256.0, 32.0, 90.0, 132.0)
+                (pad, 48.0, 52.0, half, 52.0, 106.0, 112.0,
+                 224.0, 252.0, 32.0, 106.0, 112.0)
             }
         } else {
             let pad = 20.0;
             if script {
-                (pad, 48.0, 34.0, 195.0, 44.0, 88.0, 46.0,
-                 138.0, 170.0, 30.0, 204.0, 54.0)
+                (pad, 48.0, 52.0, 195.0, 44.0, 106.0, 38.0,
+                 148.0, 180.0, 28.0, 212.0, 48.0)
             } else {
-                (pad, 48.0, 34.0, 195.0, 44.0, 90.0, 56.0,
-                 150.0, 152.0, 32.0, 190.0, 68.0)
+                (pad, 48.0, 52.0, 195.0, 44.0, 106.0, 48.0,
+                 158.0, 160.0, 30.0, 196.0, 64.0)
             }
         }
     }
@@ -4546,6 +4547,9 @@ impl State {
                         reading: &str, reading_label: &str,
                         bx: f32, by: f32, bw: f32, bh: f32,
                         scroll: &mut f32, a: f32, focused: bool) {
+        if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+            return;
+        }
         self.rrect(bx, by, bw, bh, 14.0, color(0.11, 0.11, 0.12, a));
         if focused {
             self.rrect(bx, by, bw, bh, 14.0,
@@ -4557,12 +4561,17 @@ impl State {
             self.txt(placeholder, bx + 14.0, by + 11.0, bw - 28.0,
                      13.5, false, GREY, a);
         } else {
-            let content_h = self.wrap_height(text, bw - 28.0, 14.0, false);
-            let max_scroll = (content_h - (text_h - 18.0)).max(0.0);
-            *scroll = scroll.clamp(0.0, max_scroll);
+            let content_h = self.wrap_height(text, (bw - 28.0).max(1.0),
+                                              14.0, false);
+            let visible_h = (text_h - 18.0).max(0.0);
+            let max_scroll = if content_h.is_finite() {
+                (content_h - visible_h).max(0.0)
+            } else { 0.0 };
+            *scroll = crate::translate::safe_scroll(*scroll, max_scroll);
             unsafe {
                 self.rt.PushAxisAlignedClip(
-                    &rect(bx + 6.0, by + 4.0, bw - 12.0, text_h - 8.0),
+                    &rect(bx + 6.0, by + 4.0, (bw - 12.0).max(0.0),
+                          (text_h - 8.0).max(0.0)),
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             self.text_wrap(text, bx + 14.0, by + 10.0 - *scroll,
@@ -4570,16 +4579,20 @@ impl State {
                            color(1.0, 1.0, 1.0, a));
             unsafe { self.rt.PopAxisAlignedClip(); }
             if max_scroll > 0.0 {
-                let track_h = text_h - 16.0;
-                let thumb_h = (track_h * (text_h - 18.0) / content_h)
-                    .clamp(18.0, track_h);
-                let frac = *scroll / max_scroll;
+                // Track bisa < 18 saat box kecil/animasi: thumb
+                // minimum dibatasi track (crash v0.5.34 clamp
+                // min 18 > max 8), bukan clamp buta.
+                let track_h = (text_h - 16.0).max(0.0);
+                if let Some(thumb_h) = crate::translate::scrollbar_thumb(
+                    track_h, visible_h, content_h, 18.0) {
+                let frac = (*scroll / max_scroll).clamp(0.0, 1.0);
                 self.rrect(bx + bw - 7.0, by + 8.0, 3.0, track_h, 1.5,
                            color(1.0, 1.0, 1.0, a * 0.10));
                 self.rrect(bx + bw - 7.0,
                            by + 8.0 + (track_h - thumb_h) * frac,
                            3.0, thumb_h, 1.5,
                            color(0.30, 0.85, 0.45, a * 0.8));
+                }
             }
         }
         if show_reading {
@@ -4678,11 +4691,12 @@ impl State {
         };
         let col_w = (pw - 24.0 - 8.0) / 2.0;
         let max_scroll = self.tr_picker_max_scroll(self.w);
-        self.full.tr_picker_scroll =
-            self.full.tr_picker_scroll.clamp(0.0, max_scroll);
+        self.full.tr_picker_scroll = crate::translate::safe_scroll(
+            self.full.tr_picker_scroll, max_scroll);
         unsafe {
             self.rt.PushAxisAlignedClip(
-                &rect(px + 8.0, list_y, pw - 16.0, list_h),
+                &rect(px + 8.0, list_y, (pw - 16.0).max(0.0),
+                      list_h.max(0.0)),
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         if list.is_empty() {
@@ -4721,17 +4735,49 @@ impl State {
         }
         unsafe { self.rt.PopAxisAlignedClip(); }
         if max_scroll > 0.0 {
-            let track_h = list_h - 6.0;
+            let track_h = (list_h - 6.0).max(0.0);
             let content_h = ((list.len() + 1) / 2) as f32 * 32.0;
-            let thumb_h = (track_h * list_h / content_h).clamp(24.0, track_h);
-            let frac = self.full.tr_picker_scroll / max_scroll;
+            if let Some(thumb_h) = crate::translate::scrollbar_thumb(
+                track_h, list_h, content_h, 24.0) {
+            let frac = (self.full.tr_picker_scroll / max_scroll)
+                .clamp(0.0, 1.0);
             self.rrect(px + pw - 8.0, list_y + 3.0, 3.0, track_h, 1.5,
                        color(1.0, 1.0, 1.0, a * 0.10));
             self.rrect(px + pw - 8.0,
                        list_y + 3.0 + (track_h - thumb_h) * frac,
                        3.0, thumb_h, 1.5,
                        color(0.30, 0.85, 0.45, a * 0.85));
+            }
         }
+    }
+
+    /* Kartu selector bahasa opsi B: label FROM/TO kecil, nama
+       bahasa, chevron vektor proper di kanan. Radius luar 18,
+       sisi dalam (menghadap swap) 8. */
+    fn draw_tr_selector(&mut self, label: &str, name: &str,
+                        bx: f32, by: f32, bw: f32, bh: f32,
+                        inner_right: bool, a: f32) {
+        self.pressable(bx, by, bw, bh, 18.0, (0.30, 0.85, 0.45));
+        let (mx, my) = self.full.mouse;
+        let hov = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
+        let bg = if hov { (0.13, 0.13, 0.14) } else { (0.085, 0.085, 0.09) };
+        self.rrect(bx, by, bw, bh, 18.0, color(bg.0, bg.1, bg.2, a));
+        // Kecilkan radius sisi dalam: strip sewarna di tepi dalam.
+        let strip_x = if inner_right { bx + bw - 18.0 } else { bx };
+        self.rrect(strip_x, by, 18.0, bh, 8.0,
+                   color(bg.0, bg.1, bg.2, a));
+        self.rrect_stroke(bx, by, bw, bh, 18.0,
+                          color(1.0, 1.0, 1.0, a * 0.10), 1.0);
+        self.txt(label, bx + 16.0, by + 8.0, bw - 52.0, 10.0, true,
+                 (0.45, 0.45, 0.48), a);
+        self.txt(&self.ellipsize(name, 16.0, true, bw - 56.0),
+                 bx + 16.0, by + 24.0, bw - 52.0, 16.0, true,
+                 (1.0, 1.0, 1.0), a);
+        // Chevron vektor (bukan glyph v kecil).
+        let (ccx, ccy) = (bx + bw - 24.0, by + bh / 2.0);
+        let c = color(0.65, 0.65, 0.68, a);
+        self.line(ccx - 6.0, ccy - 3.5, ccx, ccy + 3.5, 2.2, c);
+        self.line(ccx, ccy + 3.5, ccx + 6.0, ccy - 3.5, 2.2, c);
     }
     fn draw_translate(&mut self, x: f32, w: f32, a: f32, slide: f32) {
         let (pad, lang_y, lang_h, src_w, swap_w, box_y, box_h,
@@ -4749,22 +4795,23 @@ impl State {
         } else {
             from.name.to_string()
         };
-        self.btn(&format!("{} ⌄",
-                    self.ellipsize(&from_label, 13.0, true, src_w - 34.0)),
-                 cx0, lang_y, src_w, lang_h,
-                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
-        let swap_x = cx0 + src_w + (content_w - src_w * 2.0 - swap_w) / 2.0;
-        self.pressable(swap_x, lang_y, swap_w, lang_h, lang_h / 2.0,
-                       PAGE_COLORS[13]);
-        self.circle(swap_x + swap_w / 2.0, lang_y + lang_h / 2.0,
-                    lang_h / 2.0 - 1.0,
-                    color(0.05, 0.20, 0.10, a), true);
-        self.txt_c("⇄", swap_x, lang_y + lang_h / 2.0 - 11.0, swap_w,
-                   17.0, true, (0.45, 0.95, 0.60), a);
-        self.btn(&format!("{} ⌄",
-                    self.ellipsize(to.name, 13.0, true, src_w - 34.0)),
-                 cx0 + content_w - src_w, lang_y, src_w, lang_h,
-                 (0.17, 0.17, 0.18), (1.0, 1.0, 1.0), a);
+        let _ = swap_w;
+        let card_w = (content_w - 44.0) / 2.0;
+        self.draw_tr_selector("FROM", &from_label, cx0, lang_y,
+                              card_w, lang_h, true, a);
+        self.draw_tr_selector("TO", to.name, cx0 + card_w + 44.0,
+                              lang_y, card_w, lang_h, false, a);
+        // Swap lingkaran hijau tegas + ring gelap di tengah.
+        let swap_cx = cx0 + card_w + 22.0;
+        let swap_cy = lang_y + lang_h / 2.0;
+        self.pressable(swap_cx - 22.0, swap_cy - 22.0, 44.0, 44.0,
+                       22.0, PAGE_COLORS[13]);
+        self.circle(swap_cx, swap_cy, 24.0,
+                    color(0.02, 0.02, 0.02, a), true);
+        self.circle(swap_cx, swap_cy, 21.0,
+                    color(0.09, 0.64, 0.29, a), true);
+        self.txt_c("⇄", swap_cx - 22.0, swap_cy - 12.0, 44.0,
+                   18.0, true, (1.0, 1.0, 1.0), a);
         // Kotak input/output.
         let (in_x, in_w, out_x, out_w) = if self.page_full {
             (cx0, src_w, cx0 + content_w - src_w, src_w)
@@ -5826,19 +5873,22 @@ impl State {
                     self.tr_close_picker();
                     return true;
                 }
-                // Source / swap / target
-                if hit(cx, cy, cx0, lang_y, src_w, lang_h) {
-                    self.tr_open_picker(1);
-                    return true;
-                }
-                let swap_x = cx0 + src_w
-                    + (content_w - src_w * 2.0 - swap_w) / 2.0;
-                if hit(cx, cy, swap_x, lang_y, swap_w, lang_h) {
+                // Source / swap / target (kartu From/To opsi B)
+                let _ = swap_w;
+                let card_w = (content_w - 44.0) / 2.0;
+                let swap_cx = cx0 + card_w + 22.0;
+                let swap_cy = lang_y + lang_h / 2.0;
+                if hit(cx, cy, swap_cx - 22.0, swap_cy - 22.0,
+                       44.0, 44.0) {
                     self.tr_swap();
                     return true;
                 }
-                if hit(cx, cy, cx0 + content_w - src_w, lang_y,
-                       src_w, lang_h) {
+                if hit(cx, cy, cx0, lang_y, card_w, lang_h) {
+                    self.tr_open_picker(1);
+                    return true;
+                }
+                if hit(cx, cy, cx0 + card_w + 44.0, lang_y,
+                       card_w, lang_h) {
                     self.tr_open_picker(2);
                     return true;
                 }
@@ -6710,6 +6760,19 @@ impl State {
                     if ch == '\n' || ch == '\r' {
                         if self.full.focus == "ai" {
                             self.full_char(' ' as u32);
+                        } else if ch == '\n'
+                            && self.full.focus == "tr_in" {
+                            // Paste multi-baris tidak boleh
+                            // memicu Enter=Translate di tengah.
+                            self.full.tr_in.push('\n');
+                            self.full.tr_in_reading.clear();
+                            self.full.tr_detected.clear();
+                        } else if ch == '\n'
+                            && self.full.focus == "tr_out" {
+                            self.full.tr_out.push('\n');
+                            if !self.full.tr_out_reading.is_empty() {
+                                self.full.tr_reading_stale = true;
+                            }
                         } else if ch == '\n' {
                             self.full_key(0x0D);
                         }
@@ -6777,9 +6840,21 @@ impl State {
                         self.full.save();
                     }
                     "tr_in" => {
-                        self.full.tr_in.push('\n');
-                        self.full.tr_in_reading.clear();
-                        self.full.tr_detected.clear();
+                        // Enter = Translate; Shift+Enter = baris
+                        // baru; kosong = tidak apa-apa. Ctrl+Enter
+                        // ikut Translate (shift tetap newline).
+                        match crate::translate::enter_action(
+                            "tr_in", false, shift,
+                            !self.full.tr_in.trim().is_empty()) {
+                            crate::translate::EnterAction::Translate =>
+                                self.do_translate(),
+                            crate::translate::EnterAction::Newline => {
+                                self.full.tr_in.push('\n');
+                                self.full.tr_in_reading.clear();
+                                self.full.tr_detected.clear();
+                            }
+                            _ => {}
+                        }
                     }
                     "tr_out" => {
                         self.full.tr_out.push('\n');
