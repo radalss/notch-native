@@ -104,6 +104,7 @@ mod attachments;
 mod dragout;
 mod droptarget;
 mod full;
+mod media_clock;
 mod translate;
 mod update;
 const IDLE_W: f32 = 210.0; // lebar minimum pill idle preview
@@ -417,6 +418,7 @@ struct State {
     media: MediaInfo,
     media_rx: Receiver<MediaInfo>,
     media_at: u64,
+    media_pending_seek: Option<media_clock::PendingSeek>,
     volume: f32,
     eq_smooth: [f32; 4], // level bar EQ hasil smoothing peak WASAPI
     eq_tick: u64,
@@ -767,6 +769,13 @@ fn spawn_media_poll() -> Receiver<MediaInfo> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut art_key = String::new();
         let mut art_cache: Option<Arc<Art>> = None;
+        // Deteksi EndTime=Position (plugin AIMP): durasi ikut naik
+        // persis mengikuti posisi, sisa waktu selalu ~0.
+        let mut tl_key = String::new();
+        let mut tl_prev_pos = 0.0f64;
+        let mut tl_prev_dur = 0.0f64;
+        let mut tl_track_count = 0u32;
+        let mut tl_duration_unknown = false;
         loop {
             let mut info = MediaInfo::default();
             if let Some(session) = media_session() {
@@ -788,31 +797,56 @@ fn spawn_media_poll() -> Receiver<MediaInfo> {
                     info.playing = pb.PlaybackStatus().map(|s| s == St::Playing).unwrap_or(false);
                 }
                 if let Ok(tl) = session.GetTimelineProperties() {
-                    info.position = tl.Position().map(|p| p.Duration as f64 / 1e7).unwrap_or(0.0);
+                    let raw_pos = tl.Position().map(|p| p.Duration as f64 / 1e7).unwrap_or(0.0);
                     let start = tl.StartTime().map(|p| p.Duration as f64 / 1e7).unwrap_or(0.0);
                     let end = tl.EndTime().map(|p| p.Duration as f64 / 1e7).unwrap_or(0.0);
-                    info.duration = (end - start).max(0.0);
-                    info.position = (info.position - start).clamp(0.0, info.duration.max(0.0));
                     /* Position adalah snapshot per LastUpdatedTime, dan
                        banyak app (Chrome/Spotify) hanya memperbaruinya
-                       sesekali. Tanpa koreksi umur snapshot, ekstrapolasi
-                       di UI lari ke depan lalu reset mundur tiap poll
-                       (sawtooth) — baris lirik aktif flip-flop antara
-                       dua baris. Tambahkan umur snapshot saat playing. */
-                    if info.playing {
-                        if let Ok(updated) = tl.LastUpdatedTime() {
+                       sesekali. Umur snapshot ditambahkan di
+                       normalize_timeline. Timeline rusak dari plugin
+                       (EndTime kosong / = posisi / sangat kecil) jadi
+                       durasi tidak diketahui (0) dan posisi TIDAK
+                       dijepit ke 0 — itu penyebab lirik AIMP
+                       maju-mundur-maju (sawtooth tiap poll). */
+                    let age = if info.playing {
+                        tl.LastUpdatedTime().ok().map(|updated| {
                             // DateTime: 100ns sejak 1601-01-01 UTC.
                             let updated_unix =
                                 updated.UniversalTime as f64 / 1e7 - 11_644_473_600.0;
                             let now_unix = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                            let age = now_unix - updated_unix;
-                            if (0.0..=30.0).contains(&age) {
-                                info.position = (info.position + age)
-                                    .clamp(0.0, info.duration.max(0.0));
-                            }
+                            now_unix - updated_unix
+                        })
+                    } else { None };
+                    let norm = media_clock::normalize_timeline(
+                        raw_pos, start, end, info.playing, age);
+                    info.position = norm.position;
+                    info.duration = norm.duration;
+                    let key = format!("{}|{}|{}", info.title, info.artist, info.album);
+                    if key != tl_key {
+                        tl_key = key;
+                        tl_prev_pos = 0.0;
+                        tl_prev_dur = 0.0;
+                        tl_track_count = 0;
+                        tl_duration_unknown = false;
+                    }
+                    if tl_duration_unknown {
+                        info.duration = 0.0;
+                    } else if media_clock::duration_tracks_position(
+                        tl_prev_pos, tl_prev_dur, info.position, info.duration)
+                    {
+                        tl_track_count += 1;
+                        if tl_track_count >= 2 {
+                            tl_duration_unknown = true;
+                            info.duration = 0.0;
                         }
+                    } else {
+                        tl_track_count = 0;
+                    }
+                    tl_prev_pos = info.position;
+                    if norm.duration > 0.0 {
+                        tl_prev_dur = norm.duration;
                     }
                 }
                 if info.title.is_empty() && info.artist.is_empty() {
@@ -2872,7 +2906,7 @@ impl State {
             && self.lyric_last_active < idx.len()
         {
             let last_t = self.lyric_lines[idx[self.lyric_last_active]].0;
-            if pos > last_t - 2.5 {
+            if pos > last_t - 4.0 {
                 active = self.lyric_last_active;
             }
         }
@@ -3023,11 +3057,16 @@ impl State {
                   color(0.62, 0.62, 0.66, a), DWRITE_TEXT_ALIGNMENT_LEADING);
         // Seek + waktu.
         let pos = self.media_position();
-        let frac = if m.duration > 0.0 { (pos / m.duration) as f32 } else { 0.0 };
+        let frac = if m.duration > 0.0 { ((pos / m.duration) as f32).clamp(0.0, 1.0) } else { 0.0 };
         self.text(&fmt_time(pos), x + 40.0, g.seek.1 - 10.0, 48.0, 14.0, false,
                   color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_LEADING);
         self.slider(g.seek.0, g.seek.1, g.seek.2, frac, a);
-        self.text(&format!("-{}", fmt_time((m.duration - pos).max(0.0))),
+        let remaining = if m.duration > 0.0 {
+            format!("-{}", fmt_time((m.duration - pos).max(0.0)))
+        } else {
+            "--:--".to_string()
+        };
+        self.text(&remaining,
                   x + w - 88.0, g.seek.1 - 10.0, 48.0, 14.0, false,
                   color(1.0, 1.0, 1.0, a), DWRITE_TEXT_ALIGNMENT_TRAILING);
         // Kontrol tengah + volume kanan (slider selalu tampil).
@@ -4244,23 +4283,26 @@ impl State {
             self.esc_down = esc;
         }
         while let Ok(info) = self.media_rx.try_recv() {
-            /* Anti-sawtooth: lagu sama + tetap playing, posisi poll
-               yang mundur sedikit dari ekstrapolasi jangan langsung
-               dipakai (itu yang membuat lirik flip-flop); geser
-               mundur pelan-pelan saja. Mundur jauh = seek sungguhan,
-               langsung diterima. */
-            let same = info.playing && self.media.playing
+            /* Jam playback monoton (media_clock): selama lagu sama
+               dan tetap playing, posisi tampil tidak pernah mundur
+               karena snapshot plugin yang stale/reset/beku. Seek
+               besar sungguhan diterima setelah terkonfirmasi poll
+               berikutnya yang ikut bergerak. */
+            let same_track = info.available && self.media.available
+                && !info.title.is_empty()
                 && info.title == self.media.title
                 && info.artist == self.media.artist;
             let prev_pos = self.media_position();
+            let prev_playing = self.media.playing;
+            let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+            let (pos, pending) = media_clock::reconcile_position(
+                prev_pos, same_track, prev_playing,
+                info.position, info.playing, now,
+                self.media_pending_seek);
             self.media = info;
-            self.media_at = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-            if same {
-                let back = prev_pos - self.media.position;
-                if back > 0.25 && back < 3.0 {
-                    self.media.position = prev_pos - 0.2;
-                }
-            }
+            self.media.position = pos;
+            self.media_at = now;
+            self.media_pending_seek = pending;
         }
         /* Lirik hanya dicari setelah toggle dinyalakan (aturan
            toggle-only), dan dicari ulang tiap lagu ganti. */
@@ -4852,6 +4894,7 @@ impl State {
                 if self.media.duration > 0.0 {
                     let f = ((cx - g.seek.0) / g.seek.2).clamp(0.0, 1.0) as f64;
                     self.media.position = f * self.media.duration;
+                    self.media_pending_seek = None;
                     self.media_at = unsafe {
                         windows::Win32::System::SystemInformation::GetTickCount64()
                     };
@@ -4920,6 +4963,7 @@ impl State {
                 if cy >= y && cy <= y + rh {
                     let t = self.lyric_lines[i].0;
                     self.media.position = t;
+                    self.media_pending_seek = None;
                     self.media_at = unsafe {
                         windows::Win32::System::SystemInformation::GetTickCount64()
                     };
@@ -5849,6 +5893,7 @@ fn run() -> std::result::Result<(), String> {
                 media: MediaInfo::default(),
                 media_rx: spawn_media_poll(),
                 media_at: 0,
+                media_pending_seek: None,
                 volume: volume_get().unwrap_or(0.59),
                 eq_smooth: [0.0; 4],
                 eq_tick: 0,
