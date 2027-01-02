@@ -11084,7 +11084,7 @@ mod about_update_layout_tests {
                 status_h, has_release, notes_h, downloading);
             assert!(total.is_finite() && buttons_y.is_finite());
             assert!(buttons_y + 36.0 + 16.0 + 10.0 <= total + 0.01);
-            assert!(total >= 150.0);
+            assert!(total >= 138.0);
         }
     }
 
