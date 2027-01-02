@@ -8462,15 +8462,64 @@ pub fn update_notes_short(notes: &str) -> String {
             continue;
         }
         lines.push(line);
-        if lines.len() >= 5 {
+        if lines.len() >= 4 {
             break;
         }
     }
-    let mut out = lines.join("\n");
-    if out.chars().count() > 520 {
-        out = out.chars().take(517).collect::<String>() + "…";
+    let out = lines.join("\n");
+    clamp_display_text(&out, 420)
+}
+
+/* Teks status/error update bisa panjang; potong dengan ellipsis
+   supaya kartu tidak tumbuh tanpa batas. Yang digambar selalu
+   hasil clamp ini, dan tinggi kartu diukur dari teks yang sama. */
+pub fn clamp_display_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
     }
-    out
+    let keep = max_chars.saturating_sub(1);
+    text.chars().take(keep).collect::<String>().trim_end().to_string() + "…"
+}
+
+/* Geometri kartu Software update, satu sumber untuk tinggi kartu,
+   posisi tombol, draw, klik, dan scroll Settings.
+   Urutan vertikal (relatif ry):
+     12 judul / Current
+     38 status (status_h)
+     +4, lalu baris Last checked 22
+     [judul rilis 22 + notes (notes_h) + 6]
+     [progress download 26]
+     +12 gap, tombol 36, padding bawah 16
+   Return (tinggi_total_termasuk_gap_bawah_10, offset_y_tombol).
+   Tidak ada cap tinggi teks di sini: cap lama (status 54, notes 86)
+   membuat teks panjang digambar melewati tombol dan kartu
+   berikutnya (bug screenshot About v0.5.37). */
+pub fn update_card_metrics(status_h: f32, has_release: bool,
+                           notes_h: f32, downloading: bool)
+    -> (f32, f32) {
+    let status_h = if status_h.is_finite() { status_h.max(0.0) } else { 0.0 };
+    let notes_h = if notes_h.is_finite() { notes_h.max(0.0) } else { 0.0 };
+    let mut cy = 38.0 + status_h + 4.0 + 22.0;
+    if has_release {
+        cy += 22.0;
+        if notes_h > 0.0 {
+            cy += notes_h + 6.0;
+        }
+    }
+    if downloading {
+        cy += 26.0;
+    }
+    let buttons_y = cy + 12.0;
+    let card_h = buttons_y + 36.0 + 16.0;
+    (card_h + 10.0, buttons_y)
+}
+
+/* Tinggi kartu toggle dari tinggi deskripsi ter-wrap.
+   Deskripsi digambar wrap selebar 392 (sebelum switch di x691),
+   bukan satu baris terpotong di bawah switch. */
+pub fn toggle_card_height(desc_h: f32) -> f32 {
+    let desc_h = if desc_h.is_finite() { desc_h.max(0.0) } else { 0.0 };
+    (33.0 + desc_h + 10.0).max(62.0)
 }
 
 fn update_now_display() -> String {
@@ -8836,31 +8885,54 @@ fn sha256_file(path: &std::path::Path)
 }
 
 impl State {
+    /* Teks status yang benar-benar digambar (ter-clamp), supaya
+       pengukuran tinggi dan draw memakai string yang sama. */
+    pub fn update_status_display(&self) -> String {
+        clamp_display_text(&self.full.update_status, 420)
+    }
+
     pub fn update_card_height(&self) -> f32 {
-        let mut h = 118.0;
-        h += self.wrap_height(&self.full.update_status, 460.0, 12.5, false)
-            .min(54.0);
-        if let Some(rel) = &self.full.update_release {
-            if crate::update::is_newer(&rel.version, crate::VERSION) {
-                h += 22.0;
+        let status_h = self.wrap_height(
+            &self.update_status_display(), 460.0, 12.5, false);
+        let (has_release, notes_h) = match &self.full.update_release {
+            Some(rel) if crate::update::is_newer(
+                &rel.version, crate::VERSION) => {
                 let notes = update_notes_short(&rel.notes);
-                if !notes.is_empty() {
-                    h += self.wrap_height(&notes, 460.0, 12.0, false)
-                        .min(86.0) + 6.0;
-                }
+                let nh = if notes.is_empty() { 0.0 } else {
+                    self.wrap_height(&notes, 460.0, 12.0, false)
+                };
+                (true, nh)
             }
-        }
-        if self.full.update_downloading {
-            h += 26.0;
-        }
-        h
+            _ => (false, 0.0),
+        };
+        update_card_metrics(status_h, has_release, notes_h,
+                            self.full.update_downloading).0
+    }
+
+    pub fn toggle_row_height(&self, desc: &str) -> f32 {
+        toggle_card_height(
+            self.wrap_height(desc, 392.0, 12.5, false)) + 10.0
     }
 
     /* Tombol update satu sumber draw+klik:
        (action, label, rect, primary). */
     pub fn update_buttons(&self, ry: f32)
         -> Vec<(&'static str, String, (f32, f32, f32, f32), bool)> {
-        let by = ry + self.update_card_height() - 56.0;
+        let status_h = self.wrap_height(
+            &self.update_status_display(), 460.0, 12.5, false);
+        let (has_release, notes_h) = match &self.full.update_release {
+            Some(rel) if crate::update::is_newer(
+                &rel.version, crate::VERSION) => {
+                let notes = update_notes_short(&rel.notes);
+                (true, if notes.is_empty() { 0.0 } else {
+                    self.wrap_height(&notes, 460.0, 12.0, false)
+                })
+            }
+            _ => (false, 0.0),
+        };
+        let by = ry + update_card_metrics(
+            status_h, has_release, notes_h,
+            self.full.update_downloading).1;
         let mut out: Vec<(&'static str, String,
                           (f32, f32, f32, f32), bool)> = Vec::new();
         let mut x = 283.0f32;
@@ -9629,7 +9701,8 @@ impl State {
             // keluar tepi bawah window.
             let content_h: f32 = rows.iter().map(|row| match row {
                 Row::Cycle(_, key, options) => self.chooser_height(key, options),
-                Row::Toggle(..) | Row::Seg(..) => 72.0,
+                Row::Toggle(_, desc, _) => self.toggle_row_height(desc),
+                Row::Seg(..) => 72.0,
                 Row::Action(..) => 52.0,
                 Row::AiProvider => 96.0,
                 Row::AiModel => 176.0,
@@ -9651,22 +9724,24 @@ impl State {
                         // Kartu 263..763, toggle berakhir 743:
                         // margin kanan 53px dari tepi window 816,
                         // tidak kepotong di scaling 125% (v0.4.2).
-                        self.rrect(263.0, ry, 500.0, 62.0, 16.0,
+                        let th = self.toggle_row_height(desc) - 10.0;
+                        self.rrect(263.0, ry, 500.0, th, 16.0,
                                    color(1.0, 1.0, 1.0, 0.05));
-                        self.txt(label, 283.0, ry + 9.0, 380.0, 15.0, true,
+                        self.txt(label, 283.0, ry + 9.0, 392.0, 15.0, true,
                                  (1.0, 1.0, 1.0), a);
-                        self.txt(desc, 283.0, ry + 33.0, 400.0, 12.5, false, GREY, a);
+                        self.text_wrap(desc, 283.0, ry + 33.0, 392.0, 12.5,
+                                       false, color(GREY.0, GREY.1, GREY.2, a));
                         let on = self.full.on(key);
                         // Switch: knob geser halus (toggle_knob).
                         let (knob_x, prog) = self.toggle_knob(
                             key, 743.0 - 37.0, 743.0 - 15.0, on);
-                        self.rrect(743.0 - 52.0, ry + 16.0, 52.0, 30.0, 15.0,
+                        self.rrect(743.0 - 52.0, ry + (th - 30.0) / 2.0, 52.0, 30.0, 15.0,
                                    color(0.30 + (0.19 - 0.30) * prog,
                                          0.30 + (0.82 - 0.30) * prog,
                                          0.32 + (0.35 - 0.32) * prog, a));
-                        self.circle(knob_x, ry + 31.0, 12.0,
+                        self.circle(knob_x, ry + th / 2.0, 12.0,
                                     color(1.0, 1.0, 1.0, a), true);
-                        ry += 72.0;
+                        ry += th + 10.0;
                     }
                     Row::Cycle(label, key, options) => {
                         // Chooser: label di atas, semua pilihan
@@ -9821,10 +9896,10 @@ impl State {
                                    543.0, ry + 13.0, 200.0, 12.5, false,
                                    GREY, a);
                         let mut cy = ry + 38.0;
+                        let status_text = self.update_status_display();
                         let status_h = self.wrap_height(
-                            &self.full.update_status, 460.0, 12.5, false)
-                            .min(54.0);
-                        self.text_wrap(&self.full.update_status.clone(),
+                            &status_text, 460.0, 12.5, false);
+                        self.text_wrap(&status_text,
                                        283.0, cy, 460.0, 12.5, false,
                                        color(0.88, 0.88, 0.90, a));
                         cy += status_h + 4.0;
@@ -9847,7 +9922,7 @@ impl State {
                                 let notes = update_notes_short(&rel.notes);
                                 if !notes.is_empty() {
                                     let nh = self.wrap_height(
-                                        &notes, 460.0, 12.0, false).min(86.0);
+                                        &notes, 460.0, 12.0, false);
                                     self.text_wrap(&notes, 283.0, cy,
                                                    460.0, 12.0, false,
                                                    color(GREY.0, GREY.1,
@@ -9984,8 +10059,9 @@ impl State {
         let mut ry = 118.0 - self.full.settings_scroll;
         for row in &rows {
             match row {
-                Row::Toggle(_, _, key) => {
-                    if hit(cx, cy, 263.0, ry, 500.0, 62.0) {
+                Row::Toggle(_, desc, key) => {
+                    let th = self.toggle_row_height(desc) - 10.0;
+                    if hit(cx, cy, 263.0, ry, 500.0, th) {
                         let now = !self.full.on(key);
                         self.full.set.insert(key.to_string(), now);
                         self.full.toggle_anim = Some((
@@ -9994,7 +10070,7 @@ impl State {
                         self.apply_setting(key, now);
                         return;
                     }
-                    ry += 72.0;
+                    ry += th + 10.0;
                 }
                 Row::Cycle(_, key, options) => {
                     for (i, (ox, oy, ow)) in self.chooser_layout(key, options).iter().enumerate() {
@@ -10969,5 +11045,66 @@ pub fn ai_request_multimodal(
                 None => Err("Could not reach Ollama at localhost:11434. Is it running? Attachments stay in the tray.".into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod about_update_layout_tests {
+    use super::{clamp_display_text, toggle_card_height,
+                update_card_metrics, update_notes_short};
+
+    #[test]
+    fn long_changelog_buttons_below_text_no_overlap() {
+        // Screenshot bug: notes ter-wrap jauh melewati cap lama 86px.
+        let status_h = 17.0;
+        let notes_h = 150.0;
+        let (total, buttons_y) =
+            update_card_metrics(status_h, true, notes_h, false);
+        let notes_bottom = 38.0 + status_h + 4.0 + 22.0 + 22.0 + notes_h + 6.0;
+        assert!(buttons_y >= notes_bottom + 12.0,
+                "buttons {buttons_y} must clear notes bottom {notes_bottom}");
+        // Kartu berikutnya (Sources) mulai sesudah total; tombol
+        // 36px + padding bawah 16 + gap 10 tidak boleh melewatinya.
+        assert!(buttons_y + 36.0 + 16.0 + 10.0 <= total);
+    }
+
+    #[test]
+    fn all_update_states_fit() {
+        for (status_h, has_release, notes_h, downloading) in [
+            (17.0, false, 0.0, false),   // idle / up to date
+            (34.0, false, 0.0, false),   // checking / error panjang
+            (17.0, true, 0.0, false),    // available tanpa notes
+            (17.0, true, 120.0, false),  // available notes panjang
+            (17.0, true, 120.0, true),   // downloading + progress
+            (68.0, true, 180.0, true),   // status+notes sangat panjang
+            (0.0, false, 0.0, false),
+            (f32::NAN, true, f32::INFINITY, true),
+        ] {
+            let (total, buttons_y) = update_card_metrics(
+                status_h, has_release, notes_h, downloading);
+            assert!(total.is_finite() && buttons_y.is_finite());
+            assert!(buttons_y + 36.0 + 16.0 + 10.0 <= total + 0.01);
+            assert!(total >= 150.0);
+        }
+    }
+
+    #[test]
+    fn notes_and_status_are_clamped_with_ellipsis() {
+        let long = (0..12).map(|i| format!("- Baris changelog nomor {i} yang cukup panjang untuk membungkus beberapa baris di kartu About"))
+            .collect::<Vec<_>>().join("\n");
+        let short = update_notes_short(&long);
+        assert!(short.chars().count() <= 420);
+        assert!(short.lines().count() <= 4);
+        let status = clamp_display_text(&"x".repeat(900), 420);
+        assert_eq!(status.chars().count(), 420);
+        assert!(status.ends_with('…'));
+        assert_eq!(clamp_display_text("pendek", 420), "pendek");
+    }
+
+    #[test]
+    fn toggle_card_grows_for_wrapped_description() {
+        assert_eq!(toggle_card_height(17.0), 62.0);
+        assert!(toggle_card_height(34.0) > 62.0);
+        assert_eq!(toggle_card_height(f32::NAN), 62.0);
     }
 }
